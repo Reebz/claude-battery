@@ -832,13 +832,6 @@ public partial class App : Application
             return;
         }
 
-        // The icon was on the taskbar and is gone: Explorer restarted, and the library tries only once
-        // to add it again. Without this the app would run on with no icon until it was restarted.
-        if (_trayRegistration is { IsRegistered: true } && !_trayIcon.TrayIcon.IsCreated)
-        {
-            TryRegisterTrayIcon(_trayIcon);
-        }
-
         var state = ResolveTrayState();
         var theme = _themeWatcher.CurrentTrayBucket;
         var reading = _usageService?.LatestReading;
@@ -879,6 +872,15 @@ public partial class App : Application
             tray.Icon = icon;
             return tray.TrayIcon.Icon == icon.Handle;
         });
+
+        // The icon was on the taskbar and is gone: Explorer restarted, and the library tries only once
+        // to add it again. Without this the app would run on with no icon until it was restarted. This
+        // comes last so that the icon is added with the image set above. The library keeps the last image
+        // the old Explorer took, and if that Explorer refused a newer one, the kept one is disposed.
+        if (_trayRegistration is { IsRegistered: true } && !tray.TrayIcon.IsCreated)
+        {
+            TryRegisterTrayIcon(tray);
+        }
     }
 
     /// <summary>
