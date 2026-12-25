@@ -982,6 +982,109 @@ public sealed class UsageServiceTests : IDisposable
         Assert.False(rig.Panel().HasFailureCard);
     }
 
+    // MARK: - A failed answer on an account without a 5-hour limit, or without any
+
+    private const string BothDials = "Session 90%, Weekly 80%"; // what the server says when a test does not
+    private const string WeeklyDial = "Weekly 5%";
+    private const string NoLimits = "Claude is not reporting usage limits for this account.";
+
+    /// What the user sees: the failure card, the dials or the card in place of them, and the icon.
+    private static (string? Card, string Dials, string Icon) Shown(SignInRig rig)
+    {
+        var panel = rig.Panel();
+        var dials = new List<string>();
+        if (panel.ShowBothDials)
+        {
+            dials.Add($"Session {panel.SessionCard!.PercentLabel}, Weekly {panel.WeeklyCard!.PercentLabel}");
+        }
+        if (panel.ShowWeeklyOnly) dials.Add($"Weekly {panel.WeeklyCard!.PercentLabel}");
+        if (panel.ShowNoPlanLimits) dials.Add(FlyoutViewModel.NoPlanLimitsText);
+        return (CardOn(panel), string.Join(" and ", dials), rig.Icon());
+    }
+
+    [Theory]
+    // the last good answer, the one after it, the card, what stays below it, icon, tooltip
+    [InlineData(UsageAnswers.NoFiveHourLimit, "region block", Region, WeeklyDial, "battery", "Claude Battery - Weekly 5%")]
+    [InlineData(UsageAnswers.NoFiveHourLimit, "Cloudflare check", Blocked, WeeklyDial, "battery", "Claude Battery - Weekly 5%")]
+    [InlineData(UsageAnswers.NoFiveHourLimit, "404 not_found_error", NotVisible, "", "!", "Claude Battery")]
+    [InlineData(UsageAnswers.Enterprise, "region block", Region, NoLimits, "-", "Claude Battery - No usage limits reported")]
+    [InlineData(UsageAnswers.Enterprise, "Cloudflare check", Blocked, NoLimits, "-", "Claude Battery - No usage limits reported")]
+    [InlineData(UsageAnswers.Enterprise, "500", null, NoLimits, "-", "Claude Battery - No usage limits reported")]
+    // The user has to act on these two, so the icon is "!" whatever is kept below.
+    [InlineData(UsageAnswers.Enterprise, "403", NoPlan, NoLimits, "!", "Claude Battery - No usage limits reported")]
+    [InlineData(UsageAnswers.Enterprise, "401", Expired, "", "!", "Claude Battery")]
+    public async Task AReadingKeptThroughAFailure_StillShowsOnlyTheLimitsItHas(
+        string lastGood, string answer, string? card, string below, string icon, string tooltip)
+    {
+        var rig = Launch(Alice(answer == "403" ? ApiOnly : Plan));
+        rig.Server.UsageOf["org-a"] = UsageAnswers.Json(lastGood);
+        await rig.RunScheduledPollAsync();
+
+        AnswerUsageWith(rig, answer);
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal((card, below, icon), Shown(rig));
+        Assert.Equal(tooltip, App.BuildTooltip(rig.Usage.LatestReading, countdown: ""));
+    }
+
+    [Theory]
+    [InlineData("its account is opened again")]
+    [InlineData("a sign-in")]
+    public async Task AnAnswerWithoutLimits_IsAGoodAnswer_AndEndsAnExpiredSession(string after)
+    {
+        var rig = Launch(Alice(Plan));
+        rig.Server.Capabilities["org-a"] = Plan;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((null, BothDials, "battery"), Shown(rig));
+        AnswerUsageWith(rig, "401");
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((Expired, "", "!"), Shown(rig));
+
+        AnswerUsageWith(rig, null);
+        rig.Server.UsageOf["org-a"] = UsageAnswers.Json(UsageAnswers.Enterprise);
+        if (after == "a sign-in")
+        {
+            rig.Server.Knows("sk-ALICE2", "alice@example.com", "org-a");
+            await rig.SignInThroughTheWindowAsync("sk-ALICE2");
+        }
+        else
+        {
+            rig.Store.SwitchTo(rig.Store.ActiveAccountId!.Value);
+        }
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal((null, NoLimits, "-"), Shown(rig));
+        Assert.Equal((null, false), (rig.Usage.Refusal, rig.Usage.IsFailing));
+        Assert.True(rig.IsPollScheduled);
+    }
+
+    [Theory]
+    [InlineData("region block", Region, true)]
+    [InlineData("region block", Region, false)]
+    [InlineData("Cloudflare check", Blocked, true)]
+    [InlineData("Cloudflare check", Blocked, false)]
+    public async Task OpeningAnAccountWithOtherLimitsDuringABlock_LeavesNothingOfTheFirstOneOnScreen(
+        string block, string card, bool fromOneWithAFiveHourLimit)
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        rig.Server.UsageOf[fromOneWithAFiveHourLimit ? "org-b" : "org-a"] = UsageAnswers.Json(UsageAnswers.NoFiveHourLimit);
+        var (first, second) = fromOneWithAFiveHourLimit ? (BothDials, WeeklyDial) : (WeeklyDial, BothDials);
+        await rig.RunScheduledPollAsync();
+        AnswerUsageWith(rig, block);
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((card, first, "battery"), Shown(rig));
+
+        rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+        Assert.Equal((null, "", "..."), Shown(rig)); // nobody has asked about this one yet
+
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((card, "", "!"), Shown(rig));
+
+        AnswerUsageWith(rig, null);
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((null, second, "battery"), Shown(rig));
+    }
+
     // MARK: - Credits degradation
 
     [Fact]

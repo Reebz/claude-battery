@@ -39,6 +39,10 @@ internal sealed class FakeClaudeServer
     /// "api" is the API. One that is not in here is listed without it.
     public Dictionary<string, string[]> Capabilities { get; } = new();
 
+    /// The usage answer of an organization. One that is not in here has used 10% of its 5-hour limit and
+    /// 20% of its week.
+    public Dictionary<string, string> UsageOf { get; } = new();
+
     /// Holds back the answers to one path, and lets the others through.
     public (string Path, Task Until)? Holds { get; set; }
 
@@ -95,8 +99,8 @@ internal sealed class FakeClaudeServer
                     email_address = "billing@example.com",
                     capabilities = Capabilities.GetValueOrDefault(o),
                 })),
-            _ when path.EndsWith("/usage", StringComparison.Ordinal) =>
-                """{ "five_hour": { "utilization": 10 }, "seven_day": { "utilization": 20 } }""",
+            _ when path.EndsWith("/usage", StringComparison.Ordinal) => UsageOf.GetValueOrDefault(
+                path.Split('/')[^2], """{ "five_hour": { "utilization": 10 }, "seven_day": { "utilization": 20 } }"""),
             _ => "{}",
         });
     }
@@ -171,6 +175,7 @@ internal sealed class SignInRig
 
     private readonly FakeClock _clock = new();
     private readonly LaunchOwnerCheck _launchCheck;
+    private readonly FlyoutViewModel _panel;
     private string _transportUserAgent;
 
     /// What the last change in the poll's state led to.
@@ -203,6 +208,7 @@ internal sealed class SignInRig
     public SignInRig(AccountStore store, CookieContainer jar)
     {
         Store = store;
+        _panel = new FlyoutViewModel(() => _clock.Now);
         _transportUserAgent = App.ResolveSeedUserAgent(store.ActiveAccount);
         var api = new SwappableClaudeApi(Server.Connect(jar, _transportUserAgent));
 
@@ -274,17 +280,22 @@ internal sealed class SignInRig
         await _afterPoll;
     }
 
-    /// The panel as it is now, filled from the services the way the app fills it.
-    public FlyoutViewModel Panel() => new(() => _clock.Now)
+    /// The panel as it is now, filled from the services the way the app fills it. It is the same one every
+    /// time, as in the app, so what an earlier state left on it shows.
+    public FlyoutViewModel Panel()
     {
-        IsAuthenticated = Store.IsAuthenticated,
-        Accounts = Store.Accounts,
-        ActiveAccountId = Store.ActiveAccountId,
-        LoginState = Manager.LoginState,
-        LatestReading = Usage.LatestReading,
-        Refusal = Usage.Refusal,
-        IsFailing = Usage.IsFailing,
-    };
+        using (_panel.SuspendRefresh())
+        {
+            _panel.IsAuthenticated = Store.IsAuthenticated;
+            _panel.Accounts = Store.Accounts;
+            _panel.ActiveAccountId = Store.ActiveAccountId;
+            _panel.LoginState = Manager.LoginState;
+            _panel.LatestReading = Usage.LatestReading;
+            _panel.Refusal = Usage.Refusal;
+            _panel.IsFailing = Usage.IsFailing;
+        }
+        return _panel;
+    }
 
     /// What the tray icon shows now: "!", "...", "-" or "battery".
     public string Icon() => TrayRenderState.Resolve(

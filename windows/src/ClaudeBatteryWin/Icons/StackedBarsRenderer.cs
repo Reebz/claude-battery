@@ -142,9 +142,9 @@ public abstract record TrayRenderState
     /// <summary>
     /// Pure mapping from polling/auth state to the tray render branch. A refusal the user has to act on
     /// shows "!" even while an old reading is kept. Anything else can pass by itself, so a PRESENT
-    /// snapshot renders the battery, however old it is - the open flyout shows the same reading, and a
-    /// known value must never be hidden (issue #9). Extracted from <c>App</c> so the branch order is
-    /// unit-testable.
+    /// snapshot renders the battery, or "-" when it holds no limits, however old it is - the open flyout
+    /// shows the same reading, and a known value must never be hidden (issue #9). Extracted from
+    /// <c>App</c> so the branch order is unit-testable.
     /// </summary>
     /// <param name="serviceReady">Whether the polling service exists yet (false very early in startup).</param>
     /// <param name="refusal">See <see cref="UsageService.Refusal"/>.</param>

@@ -537,7 +537,10 @@ internal static class UsageAnswers
     /// The limits the app may show for an answer: none, weekly only, or both.
     public static string Expected(string name) => All[name].Shown;
 
+    /// The answer as Claude sends it.
+    public static string Json(string name) => All[name].Json;
+
     /// The answer as the app reads it.
     public static UsageSnapshot Read(string name) =>
-        UsageSnapshotResolver.Resolve(UsageResponseParser.Parse(All[name].Json), credits: null);
+        UsageSnapshotResolver.Resolve(UsageResponseParser.Parse(Json(name)), credits: null);
 }

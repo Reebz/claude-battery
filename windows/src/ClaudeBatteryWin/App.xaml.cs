@@ -939,7 +939,8 @@ public partial class App : Application
     /// <summary>
     /// Map the polling/auth state to the tray render branch. The branch logic lives in the pure,
     /// unit-tested <see cref="TrayRenderState.Resolve"/>: a refusal the user has to act on -> faded "!";
-    /// an account with a usable snapshot -> the battery (even when old, matching the flyout, issue #9);
+    /// an account with a usable snapshot -> the battery, or "-" when Claude reported no limits (even when
+    /// old, matching the flyout, issue #9);
     /// no account -> the hollow outline; with no snapshot, a failure -> "!", an in-flight first poll ->
     /// a solid "...".
     /// </summary>
