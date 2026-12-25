@@ -75,6 +75,8 @@ internal sealed class FakeClaudeServer
             Content = new StreamContent(new CutOffStream()) { Headers = { ContentType = new("application/json") } },
         },
         "Cloudflare check" => Page(HttpStatusCode.Forbidden),
+        "a balance of $5" => Json(HttpStatusCode.OK, "{\"amount\":500,\"currency\":\"USD\"}"),
+        "a balance of $0" => Json(HttpStatusCode.OK, "{\"amount\":0,\"currency\":\"USD\"}"),
         "timeout" => throw new TaskCanceledException(),
         "no connection" => throw new HttpRequestException(),
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
@@ -143,6 +145,7 @@ internal sealed class FakeClaudeServer
             // A real browser's name is stored as several values, one for each of its products.
             server.Requests.Add((path, sessionKey, string.Join(" ", request.Headers.GetValues("User-Agent"))));
             server.WhileAnswering?.Invoke(path);
+            await Task.Yield(); // the caller has gone on by the time a real answer arrives
             if (server.Holds is { } held && held.Path == path)
             {
                 await held.Until;
@@ -285,6 +288,23 @@ internal sealed class SignInRig
     /// Whether the timer is set for another poll. It is not once polling has stopped.
     public bool IsPollScheduled => _clock.IsArmed;
 
+    /// How long until the poll the timer is set for.
+    public TimeSpan NextPollIn => _clock.Due - _clock.Now;
+
+    /// Lets time pass, and runs every poll that comes due with everything it leads to.
+    public async Task LetPassAsync(TimeSpan time)
+    {
+        var end = _clock.Now + time;
+        while (_clock.IsArmed && _clock.Due <= end)
+        {
+            _clock.Advance(NextPollIn);
+            _clock.Fire();
+            await Usage.WaitForRearmAfterFireAsync();
+            await _afterPoll;
+        }
+        _clock.Advance(end - _clock.Now);
+    }
+
     /// The poll the timer is set for, which sets it again unless polling stops, and everything it leads to.
     public async Task RunScheduledPollAsync()
     {
@@ -307,6 +327,7 @@ internal sealed class SignInRig
             _panel.LatestReading = Usage.LatestReading;
             _panel.Refusal = Usage.Refusal;
             _panel.IsFailing = Usage.IsFailing;
+            _panel.IsRequestRunning = Usage.IsRequestRunning;
         }
         return _panel;
     }

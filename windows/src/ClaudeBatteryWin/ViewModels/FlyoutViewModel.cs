@@ -51,6 +51,12 @@ public enum FlyoutContentState
 public sealed record FailureCard(string Icon, string Title, string Message, bool CanRetry, bool CanSignIn)
 {
     /// <summary>
+    /// False while a request is out already. Pressing the button again would then do nothing, and look as
+    /// if the app had not noticed.
+    /// </summary>
+    public bool IsRetryEnabled { get; init; } = true;
+
+    /// <summary>
     /// The card for what the last poll came to, or null when there is nothing the user can do: an ordinary
     /// failure passes by itself, so while there are numbers they are enough.
     /// </summary>
@@ -321,6 +327,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     private string _signInConfirmation = string.Empty;
     private AuthFailureKind? _refusal;
     private bool _isFailing;
+    private bool _isRequestRunning;
     private DateTimeOffset? _lastSuccessfulFetch;
     private IReadOnlyList<Account> _accounts = Array.Empty<Account>();
     private Guid? _activeAccountId;
@@ -643,6 +650,13 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         set { if (_isFailing != value) { _isFailing = value; MaybeRefresh(); } }
     }
 
+    /// <inheritdoc cref="UsageService.IsRequestRunning"/>
+    public bool IsRequestRunning
+    {
+        get => _isRequestRunning;
+        set { if (_isRequestRunning != value) { _isRequestRunning = value; MaybeRefresh(); } }
+    }
+
     public DateTimeOffset? LastSuccessfulFetch
     {
         get => _lastSuccessfulFetch;
@@ -828,9 +842,10 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     {
         State = ResolveState(_loginState, _isAuthenticated, _latestReading?.Snapshot, _isFailing, _securityDataUnreadable);
         LoginErrorMessage = _loginState.Kind == LoginStateKind.Error ? _loginState.Message ?? string.Empty : string.Empty;
-        FailureCard = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed
+        var card = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed
             ? FailureCard.For(_refusal, hasReading: State == FlyoutContentState.Authenticated)
             : null;
+        FailureCard = card is null ? null : card with { IsRetryEnabled = !_isRequestRunning };
 
         // An edit whose account has gone (removed, or signed out) has nothing left to rename.
         if (_editingAccountId is { } editing && !_accounts.Any(a => a.Id == editing))

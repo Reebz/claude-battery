@@ -241,6 +241,7 @@ public class PollingSuspendTests
     {
         public bool IsAvailable => true;
         public event EventHandler? AvailabilityChanged { add { } remove { } }
+        public event EventHandler? AddressChanged { add { } remove { } }
     }
 
     /// <summary>A scheduler that stores the callback instead of firing it, so a test drives polls

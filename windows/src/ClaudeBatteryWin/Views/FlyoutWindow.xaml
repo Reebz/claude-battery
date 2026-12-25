@@ -208,6 +208,7 @@
                                         Padding="12,5"
                                         FontSize="13"
                                         Command="{Binding DataContext.RetryCommand, RelativeSource={RelativeSource AncestorType={x:Type ContentControl}}}"
+                                        IsEnabled="{Binding IsRetryEnabled}"
                                         Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}"
                                         AutomationProperties.Name="Retry fetching usage now" />
                                 <Button Content="Sign In Again"

@@ -687,6 +687,12 @@ internal sealed class FakeOrgPicker : IOrgPicker
     public TaskCompletionSource<Organization?>? Gate { get; set; }
 
     public bool WasAsked { get; private set; }
+
+    /// Completes once the picker is up. A sign-in does nothing more until it is answered.
+    public Task Asked => _asked.Task;
+
+    private readonly TaskCompletionSource _asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     public IReadOnlyList<Organization>? PresentedOrgs { get; private set; }
 
     /// The organizations the picker was told to mark as already added.
@@ -698,6 +704,7 @@ internal sealed class FakeOrgPicker : IOrgPicker
         IReadOnlyList<Organization> orgs, IReadOnlyCollection<string> storedOrgIds, CancellationToken cancellationToken)
     {
         WasAsked = true;
+        _asked.TrySetResult();
         PresentedOrgs = orgs;
         MarkedOrgIds = storedOrgIds;
 

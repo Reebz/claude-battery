@@ -300,6 +300,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         rig.Server.Knows("sk-DAN", "dan@example.com", "org-2", "org-3");
         rig.Picker.Gate = new TaskCompletionSource<Organization?>();
         var signIn = rig.SignInThroughTheWindowAsync("sk-DAN");
+        await rig.Picker.Asked;
         Assert.Equal(LoginStateKind.Picker, rig.Manager.LoginState.Kind);
 
         await rig.PollAsync();

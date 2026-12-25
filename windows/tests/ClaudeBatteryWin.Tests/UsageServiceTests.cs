@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.ViewModels;
@@ -43,8 +44,11 @@ public sealed class UsageServiceTests : IDisposable
     {
         var clock = new FakeClock();
         var net = new FakeNetwork { IsAvailable = true };
-        // Online hard failures (the transport throws while the adapter reports up).
-        var api = new FakeApi { UsageBehavior = _ => throw new HttpRequestExceptionLike() };
+        // Online hard failures (claude.ai answers, and with an error).
+        var api = new FakeApi
+        {
+            UsageBehavior = _ => throw new HttpRequestException(null, null, HttpStatusCode.InternalServerError),
+        };
 
         using var service = new UsageService(api, net, clock);
         service.StartPolling(Org);
@@ -1001,6 +1005,307 @@ public sealed class UsageServiceTests : IDisposable
         Assert.False(rig.Usage.IsFailing); // the first for this account
     }
 
+    // MARK: - Asking again before the wait is over
+
+    private static int UsageRequests(SignInRig rig) =>
+        rig.Server.Requests.Count(r => r.Path.EndsWith("/usage", StringComparison.Ordinal));
+
+    /// Lets time pass, with the network up throughout, until this many failures have been counted.
+    private static async Task FailAsync(SignInRig rig, string answer, int failures)
+    {
+        AnswerUsageWith(rig, answer);
+        while (rig.Usage.ConsecutiveFailures < failures)
+        {
+            await rig.LetPassAsync(rig.NextPollIn);
+        }
+    }
+
+    /// What a user or Windows does that can bring the next poll forward.
+    private static void Ask(SignInRig rig, string how)
+    {
+        switch (how)
+        {
+            case "opening the panel": rig.Usage.RetryIfFailing(); break;
+            case "Retry Now": rig.Usage.RetryNow(); break;
+            case "an address change": rig.Network.RaiseAddressChanged(); break;
+            default: throw new ArgumentOutOfRangeException(nameof(how), how, null);
+        }
+    }
+
+    [Theory]
+    [InlineData("no connection", 300)]
+    [InlineData("region block", 1800)]
+    [InlineData("500", 1800)]
+    public async Task OpeningThePanelAfterTenFailures_AsksAtOnce(string answer, int wait)
+    {
+        var rig = Launch(Alice(Plan));
+        await rig.LetPassAsync(TimeSpan.Zero);
+        await FailAsync(rig, answer, failures: 10);
+        Assert.Equal(TimeSpan.FromSeconds(wait), rig.NextPollIn);
+        await rig.LetPassAsync(TimeSpan.FromMinutes(1));
+        var asked = UsageRequests(rig);
+
+        AnswerUsageWith(rig, null); // the VPN is back
+        rig.Usage.RetryIfFailing();
+        await rig.LetPassAsync(TimeSpan.Zero);
+
+        Assert.Equal(asked + 1, UsageRequests(rig));
+        Assert.False(rig.Usage.IsFailing);
+        Assert.Equal(TimeSpan.FromMinutes(2), rig.NextPollIn);
+    }
+
+    [Theory]
+    // what happens, how many seconds after the last request, and how many seconds later the next one goes
+    // out, which without it is 300 seconds after the last one
+    [InlineData("opening the panel", 3, 12)]
+    [InlineData("opening the panel", 15, 0)]
+    [InlineData("Retry Now", 3, 0)]
+    [InlineData("an address change", 3, 57)]
+    [InlineData("an address change", 58, 5)]
+    [InlineData("an address change", 200, 5)]
+    [InlineData("an address change", 298, 2)]
+    public async Task TheNextPollComesSooner_ButNotRightAfterTheLastRequest(string how, int after, int next)
+    {
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "500", failures: 3);
+        await rig.LetPassAsync(TimeSpan.FromSeconds(after));
+
+        Ask(rig, how);
+
+        Assert.Equal(TimeSpan.FromSeconds(next), rig.NextPollIn);
+    }
+
+    [Fact]
+    public async Task ABurstOfAddressChanges_SendsOneRequest_FiveSecondsAfterTheFirst()
+    {
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "no connection", failures: 3);
+        await rig.LetPassAsync(TimeSpan.FromSeconds(70));
+        var asked = UsageRequests(rig);
+
+        for (var second = 0; second < 5; second++)
+        {
+            rig.Network.RaiseAddressChanged();
+            Assert.Equal(asked, UsageRequests(rig));
+            await rig.LetPassAsync(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(asked + 1, UsageRequests(rig));
+        await rig.LetPassAsync(TimeSpan.FromMinutes(1));
+        Assert.Equal(asked + 1, UsageRequests(rig));
+    }
+
+    [Theory]
+    [InlineData("an address change", 9, 11)]
+    [InlineData("opening the panel", 38, 41)]
+    public async Task TenMinutesOfFailureWithOneOfTheseEverySecond_StaysAtAFewRequests(string how, int least, int most)
+    {
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "no connection", failures: 10);
+        var asked = UsageRequests(rig);
+
+        for (var second = 0; second < 600; second++)
+        {
+            Ask(rig, how);
+            await rig.LetPassAsync(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.InRange(UsageRequests(rig) - asked, least, most);
+    }
+
+    [Theory]
+    [InlineData("opening the panel")]
+    [InlineData("Retry Now")]
+    [InlineData("an address change")]
+    public async Task AskingSooner_NeverForgivesTheNextFailure(string how)
+    {
+        // Otherwise a user who keeps opening the panel would keep the waits from growing.
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, "500");
+        await rig.LetPassAsync(TimeSpan.Zero);
+        Assert.Equal((true, 0), (rig.Usage.IsFailing, rig.Usage.ConsecutiveFailures)); // the first is not counted
+
+        for (var failures = 1; failures <= 10; failures++)
+        {
+            await rig.LetPassAsync(TimeSpan.FromSeconds(60));
+            Ask(rig, how);
+            Assert.InRange(rig.NextPollIn, TimeSpan.Zero, TimeSpan.FromSeconds(5));
+            await rig.LetPassAsync(rig.NextPollIn);
+            Assert.Equal(failures, rig.Usage.ConsecutiveFailures);
+        }
+
+        Assert.Equal(TimeSpan.FromMinutes(30), rig.NextPollIn);
+    }
+
+    [Theory]
+    [InlineData("the last request worked")]
+    [InlineData("the session has ended")]
+    [InlineData("a sign-in is running")]
+    [InlineData("no account is left")]
+    public async Task NothingIsAskedSooner_When(string reason)
+    {
+        var rig = Launch(Alice(Plan));
+        await rig.LetPassAsync(TimeSpan.Zero);
+        switch (reason)
+        {
+            case "the session has ended":
+                AnswerUsageWith(rig, "401");
+                await rig.LetPassAsync(TimeSpan.FromMinutes(2));
+                break;
+            case "a sign-in is running":
+                await FailAsync(rig, "500", failures: 3);
+                await rig.Usage.SuspendPollingAsync();
+                break;
+            case "no account is left":
+                await FailAsync(rig, "500", failures: 3);
+                rig.Usage.ClearAccount();
+                break;
+        }
+        var asked = rig.Server.Requests.Count;
+
+        for (var i = 0; i < 50; i++)
+        {
+            rig.Usage.RetryIfFailing();
+            rig.Usage.RetryNow();
+            rig.Network.RaiseAddressChanged();
+            await rig.LetPassAsync(TimeSpan.FromSeconds(2));
+        }
+
+        Assert.Equal(asked, rig.Server.Requests.Count);
+        Assert.Equal(reason == "the last request worked", rig.IsPollScheduled); // 20 seconds from now
+    }
+
+    [Fact]
+    public async Task WhileARequestRuns_NothingIsAskedBesideItOrRightAfterIt()
+    {
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "500", failures: 3);
+        var answer = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
+        var asked = UsageRequests(rig);
+        var poll = rig.RunScheduledPollAsync();
+
+        rig.Usage.RetryIfFailing();
+        rig.Usage.RetryNow();
+        rig.Network.RaiseAddressChanged();
+
+        Assert.False(rig.IsPollScheduled);
+        answer.SetResult();
+        await poll;
+        Assert.Equal(asked + 1, UsageRequests(rig));
+        Assert.Equal(TimeSpan.FromMinutes(5), rig.NextPollIn);
+    }
+
+    [Fact]
+    public async Task WhileARequestRuns_RetryNowIsOff_AndItIsOnAgainWhenThatFails()
+    {
+        // Pressed again it would do nothing, and that would look as if the app had not noticed.
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, "500");
+        await rig.LetPassAsync(TimeSpan.Zero);
+        Assert.True(rig.Panel().FailureCard!.IsRetryEnabled);
+        var answer = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
+        var published = 0;
+        rig.Usage.StateChanged += (_, _) => published++;
+
+        rig.Usage.RetryNow();
+        var poll = rig.LetPassAsync(TimeSpan.Zero);
+
+        var card = rig.Panel().FailureCard;
+        Assert.NotNull(card); // the reason stays up meanwhile
+        Assert.Equal((true, false), (card.CanRetry, card.IsRetryEnabled));
+        Assert.Equal(1, published); // so a panel that is open shows it
+
+        answer.SetResult();
+        await poll;
+        Assert.True(rig.Panel().FailureCard!.IsRetryEnabled);
+        Assert.Equal(2, published);
+    }
+
+    [Fact]
+    public async Task ThePanelOpens_WhileWindowsLooksForAProxy()
+    {
+        // The request starts with that search, which can take seconds and does not let anything else run.
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "500", failures: 3);
+        var searching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var found = new ManualResetEventSlim();
+        rig.Server.WhileConnecting = _ =>
+        {
+            searching.TrySetResult();
+            found.Wait();
+        };
+        var poll = Task.Run(rig.RunScheduledPollAsync);
+        await searching.Task;
+
+        try
+        {
+            await Task.Run(rig.Usage.RetryIfFailing).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            found.Set();
+        }
+        await poll;
+    }
+
+    [Fact]
+    public async Task ARetryThatIsCutOffWithoutAnAnswer_LeavesRetryNowOn()
+    {
+        // The computer wakes up and drops the request that was out, and the network is not back yet.
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, "500");
+        await rig.LetPassAsync(TimeSpan.Zero);
+        var answer = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
+        rig.Usage.RetryNow();
+        var poll = rig.LetPassAsync(TimeSpan.Zero);
+        var enabledWhenPublished = new List<bool>();
+        rig.Usage.StateChanged += (_, _) => enabledWhenPublished.Add(rig.Panel().FailureCard!.IsRetryEnabled);
+
+        rig.Network.IsAvailable = false;
+        rig.Usage.HandleResume();
+        answer.SetResult();
+        await poll;
+
+        Assert.True(enabledWhenPublished.LastOrDefault());
+    }
+
+    [Theory]
+    // what 12 polls in a row came to, what the 13th comes to, the wait after that
+    [InlineData("no connection", "no connection", 300)]
+    [InlineData("timeout", "timeout", 300)]
+    [InlineData("500", "500", 1800)]
+    [InlineData("500", "timeout", 300)]
+    [InlineData("no connection", "500", 1800)]
+    [InlineData("no connection", "region block", 1800)]
+    public async Task TheWaitGrowsPastFiveMinutes_OnlyWhileClaudeAnswers(string before, string last, int wait)
+    {
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, before, failures: 12);
+
+        await FailAsync(rig, last, failures: 13);
+
+        Assert.Equal(TimeSpan.FromSeconds(wait), rig.NextPollIn);
+    }
+
+    [Fact]
+    public async Task AFinishedPollOfTheAccountBefore_LeavesTheFirstPollOfTheNewOneAlone()
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        var answer = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
+        var poll = rig.RunScheduledPollAsync();
+        rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+
+        answer.SetResult();
+        await poll;
+
+        Assert.True(rig.IsPollScheduled);
+        Assert.Equal(TimeSpan.Zero, rig.NextPollIn); // not after one wait of the other's
+    }
+
     // MARK: - A failed answer on an account without a 5-hour limit, or without any
 
     private const string BothDials = "Session 90%, Weekly 80%"; // what the server says when a test does not
@@ -1104,7 +1409,7 @@ public sealed class UsageServiceTests : IDisposable
         Assert.Equal((null, second, "battery"), Shown(rig));
     }
 
-    // MARK: - Credits degradation
+    // MARK: - Credits, which are asked for after the usage
 
     [Fact]
     public async Task CreditsFetch_ReturnsNull_DegradesToNull_WithoutFailingPoll()
@@ -1136,6 +1441,96 @@ public sealed class UsageServiceTests : IDisposable
 
         Assert.NotNull(service.LatestUsage);
         Assert.Equal(0, service.ConsecutiveFailures);
+    }
+
+    private const string Balance = "/api/organizations/org-a/prepaid/credits";
+
+    [Theory]
+    [InlineData("nothing")]
+    [InlineData("a switch")]
+    [InlineData("a sign-in")]
+    public async Task ASlowBalance_DoesNotHoldBackTheReading_AndWhatComesAfterAChangeIsDropped(string meanwhile)
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        var answer = new TaskCompletionSource();
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Server.Holds = (Balance, answer.Task);
+        rig.Server.WhileAnswering = path =>
+        {
+            if (path == Balance) asked.TrySetResult();
+        };
+        rig.Server.AnswersInstead = (path, _) => path == Balance ? FakeClaudeServer.Answer("a balance of $5") : null;
+
+        var poll = rig.RunScheduledPollAsync();
+        await asked.Task;
+
+        Assert.False(poll.IsCompleted);
+        Assert.Equal((null, BothDials, "battery"), Shown(rig));
+        Assert.NotNull(rig.Usage.LastSuccessfulFetch);
+        Assert.Null(rig.Usage.LatestUsage!.Credits);
+
+        Task? signIn = null;
+        if (meanwhile == "a switch")
+        {
+            rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+        }
+        else if (meanwhile == "a sign-in")
+        {
+            signIn = rig.Usage.SuspendPollingAsync();
+            Assert.False(signIn.IsCompleted); // that request reads the cookies too
+        }
+        var published = 0;
+        rig.Usage.StateChanged += (_, _) => published++;
+        answer.SetResult();
+        await poll;
+        await (signIn ?? Task.CompletedTask);
+
+        Assert.Equal(meanwhile == "nothing" ? 5 : null, rig.Usage.LatestUsage?.Credits?.BalanceMajor);
+        Assert.Equal(meanwhile == "nothing" ? 1 : 0, published);
+        Assert.Equal(meanwhile == "a switch", rig.Usage.LatestReading is null);
+    }
+
+    [Theory]
+    [InlineData("500")]
+    [InlineData("403")]
+    [InlineData("no connection")]
+    [InlineData("timeout")]
+    [InlineData("200 web page")]
+    public async Task ABalanceThatCannotBeRead_LeavesTheLastOne_ForThisAccountOnly(string answer)
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        var balance = "a balance of $5";
+        rig.Server.AnswersInstead = (path, _) =>
+            path.EndsWith("/prepaid/credits", StringComparison.Ordinal) ? FakeClaudeServer.Answer(balance) : null;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(5, rig.Usage.LatestUsage!.Credits!.BalanceMajor);
+
+        balance = answer;
+        rig.Server.UsageOf["org-a"] = """{ "five_hour": { "utilization": 30 }, "seven_day": { "utilization": 40 } }""";
+        var balances = new List<double?>();
+        rig.Usage.StateChanged += (_, _) => balances.Add(rig.Usage.LatestUsage?.Credits?.BalanceMajor);
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(70, rig.Usage.LatestUsage!.SessionRemaining); // a new reading
+        Assert.Equal(new double?[] { 5 }, balances); // and the balance was there all the time
+
+        rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+        await rig.RunScheduledPollAsync();
+        Assert.NotNull(rig.Usage.LatestUsage);
+        Assert.Null(rig.Usage.LatestUsage.Credits);
+    }
+
+    [Fact]
+    public async Task ABalanceThatWasUsedUp_Goes()
+    {
+        var rig = Launch(Alice(Plan));
+        var balance = "a balance of $5";
+        rig.Server.AnswersInstead = (path, _) => path == Balance ? FakeClaudeServer.Answer(balance) : null;
+        await rig.RunScheduledPollAsync();
+
+        balance = "a balance of $0";
+        await rig.RunScheduledPollAsync();
+
+        Assert.Null(rig.Usage.LatestUsage!.Credits);
     }
 
     // MARK: - Switch / cancellation concurrency
@@ -1756,20 +2151,21 @@ internal sealed class FakeApi : IClaudeApi
     /// When true, throws so the service classifies a returned-body resolution failure as hard.
     public bool ThrowResolverFailure { get; set; }
 
-    public Task<UsageApiResponse> GetUsageAsync(string organizationId, CancellationToken cancellationToken)
+    public async Task<UsageApiResponse> GetUsageAsync(string organizationId, CancellationToken cancellationToken)
     {
         UsageCallCount++;
         cancellationToken.ThrowIfCancellationRequested();
+        await Task.Yield(); // the caller has gone on by the time a real answer arrives
         if (ThrowResolverFailure) throw new ResolverFailureSignal();
-        if (UsageBehavior is not null) return Task.FromResult(UsageBehavior(organizationId));
-        return Task.FromResult(new UsageApiResponse
+        if (UsageBehavior is not null) return UsageBehavior(organizationId);
+        return new UsageApiResponse
         {
             Limits = new[]
             {
                 new UsageLimit { Kind = "session", Percent = 10 },
                 new UsageLimit { Kind = "weekly_all", Percent = 20 },
             },
-        });
+        };
     }
 
     public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
@@ -1809,6 +2205,11 @@ internal sealed class FakeNetwork : INetworkAvailability
     }
 
     public event EventHandler? AvailabilityChanged;
+
+    public event EventHandler? AddressChanged;
+
+    /// An adapter got or lost an address, as when a VPN connects over a Wi-Fi that stayed up.
+    public void RaiseAddressChanged() => AddressChanged?.Invoke(this, EventArgs.Empty);
 }
 
 internal sealed class FakeClock : ISchedulerClock
@@ -1819,9 +2220,16 @@ internal sealed class FakeClock : ISchedulerClock
     public DateTimeOffset Now => _now;
     public bool IsArmed => _pending is not null;
 
+    /// When the timer was last set for.
+    public DateTimeOffset Due { get; private set; }
+
     public void Advance(TimeSpan by) => _now = _now.Add(by);
 
-    public void Arm(TimeSpan delay, Action onFire) => _pending = onFire;
+    public void Arm(TimeSpan delay, Action onFire)
+    {
+        _pending = onFire;
+        Due = _now + delay;
+    }
 
     public void Disarm() => _pending = null;
 

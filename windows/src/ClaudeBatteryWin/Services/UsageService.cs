@@ -78,6 +78,19 @@ public sealed class UsageService : IDisposable
     /// Polls in a row that were skipped because there was no network. Guarded by _gate.
     private int _skippedPolls;
 
+    /// Whether the last failure came without an HTTP answer. Guarded by _gate.
+    private bool _unanswered;
+
+    /// When the timer will start the next poll. Null while it is not set: a poll is running, a sign-in
+    /// holds polling, the session has ended or there is no account. Guarded by _gate.
+    private DateTimeOffset? _nextPollAt;
+
+    /// When the last usage request went out. Guarded by _gate.
+    private DateTimeOffset _lastRequestAt;
+
+    /// What claude.ai last answered about the prepaid balance of the account being polled. Guarded by _gate.
+    private Credits? _balance;
+
     /// Drives the chained restart: the in-flight poll task whose completion the next poll awaits,
     /// preventing the race where a new poll is silently dropped (Mac <c>restartPolling</c>).
     private Task _currentPoll = Task.CompletedTask;
@@ -171,6 +184,7 @@ public sealed class UsageService : IDisposable
         _persistMeasurement = persistMeasurement;
         _diagnostics = diagnostics;
         _network.AvailabilityChanged += OnNetworkAvailabilityChanged;
+        _network.AddressChanged += OnNetworkAddressChanged;
     }
 
     // MARK: - Observable state (mirrors the Mac @Published properties)
@@ -208,6 +222,11 @@ public sealed class UsageService : IDisposable
     /// </summary>
     public bool IsFailing { get; private set; }
 
+    /// <summary>
+    /// True while a usage request is out. Asking again would do nothing until it ends, so Retry Now is off.
+    /// </summary>
+    public bool IsRequestRunning { get; private set; }
+
     /// Raised when a state-bearing field changes, so the icon/flyout can re-render. Mirrors the
     /// Mac <c>@Published</c> notifications collapsed into one event.
     public event EventHandler? StateChanged;
@@ -217,13 +236,15 @@ public sealed class UsageService : IDisposable
     public event EventHandler? AuthFailureDetected;
 
     /// Current poll interval in seconds, stepped by the consecutive-failure count. Mirrors the
-    /// Mac <c>pollInterval</c> exactly: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800.
+    /// Mac <c>pollInterval</c> exactly: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800. It stops at 300
+    /// while nothing answers: a connection can come back at any moment without Windows saying so, and
+    /// nobody is spared by asking less often.
     public double PollIntervalSeconds
     {
         get
         {
             if (ConsecutiveFailures < Constants.StaleFailureThreshold) return Constants.BaseInterval;
-            if (ConsecutiveFailures < Constants.BackoffThreshold2) return Constants.BackoffInterval1;
+            if (ConsecutiveFailures < Constants.BackoffThreshold2 || _unanswered) return Constants.BackoffInterval1;
             if (ConsecutiveFailures < Constants.ErrorFailureThreshold) return Constants.BackoffInterval2;
             return Constants.MaxBackoffInterval;
         }
@@ -296,7 +317,7 @@ public sealed class UsageService : IDisposable
             _suspendEpoch++;
             _suspendCount++;
             _pollCts?.Cancel();
-            _clock.Disarm();
+            ClearTimer();
             chained = _currentPoll;
             inFlight = _inFlightPoll?.Task;
         }
@@ -358,7 +379,7 @@ public sealed class UsageService : IDisposable
         {
             _pollCts?.Cancel();
             _pollCts = null;
-            _clock.Disarm();
+            ClearTimer();
         }
     }
 
@@ -384,6 +405,7 @@ public sealed class UsageService : IDisposable
             _organizationId = null;
             _account = null;
             LatestReading = null;
+            _balance = null;
             LastSuccessfulFetch = null;
             ConsecutiveFailures = 0;
             Refusal = null;
@@ -410,6 +432,7 @@ public sealed class UsageService : IDisposable
             changed = LatestReading is not null || LastSuccessfulFetch is not null
                       || ConsecutiveFailures != 0 || IsFailing;
             LatestReading = null;
+            _balance = null;
             LastSuccessfulFetch = null;
             ConsecutiveFailures = 0;
             if (!AuthFailed || !IsSameSession(before, _account))
@@ -446,7 +469,7 @@ public sealed class UsageService : IDisposable
             if (_disposed) return;
             _pollCts?.Cancel();
             _pollCts = new CancellationTokenSource();
-            _clock.Disarm();
+            ClearTimer();
         }
         // Immediate first poll = a zero-delay scheduler fire (real timer fires near-instantly; the
         // test scheduler stores the callback for deterministic, explicit firing).
@@ -466,8 +489,22 @@ public sealed class UsageService : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            _clock.Arm(TimeSpan.Zero, OnTimerFired);
+            SetTimer(TimeSpan.Zero);
         }
+    }
+
+    /// Set the one timer, in place of whatever it was set for. MUST be called inside the _gate lock, like
+    /// <see cref="ClearTimer"/>.
+    private void SetTimer(TimeSpan delay)
+    {
+        _nextPollAt = _clock.Now + delay;
+        _clock.Arm(delay, OnTimerFired);
+    }
+
+    private void ClearTimer()
+    {
+        _nextPollAt = null;
+        _clock.Disarm();
     }
 
     /// Arm the scheduler to fire the next poll after <see cref="PollIntervalSeconds"/>. The
@@ -475,13 +512,16 @@ public sealed class UsageService : IDisposable
     /// <c>scheduleNextPoll</c> recursion. Guards against re-arming a stopped poller: a 401/403 sets
     /// <see cref="AuthFailed"/> and <see cref="StopPolling"/> nulls the CTS, so this is a no-op after
     /// an auth failure (U3) - "stops polling" stays true instead of leaking a no-op timer cycle.
-    private void ArmNext()
+    ///
+    /// Only the polling that <paramref name="fired"/> may set the next poll. A restart in the meantime has
+    /// set its own immediate one, and this would put it off by a whole interval.
+    private void ArmNext(CancellationToken fired)
     {
         lock (_gate)
         {
             if (_disposed || AuthFailed) return;
-            if (_pollCts is null || _pollCts.IsCancellationRequested) return;
-            _clock.Arm(TimeSpan.FromSeconds(PollIntervalSeconds), OnTimerFired);
+            if (fired.IsCancellationRequested || _pollCts is null || _pollCts.Token != fired) return;
+            SetTimer(TimeSpan.FromSeconds(PollIntervalSeconds));
         }
     }
 
@@ -492,6 +532,7 @@ public sealed class UsageService : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
+            _nextPollAt = null;
             previous = _currentPoll;
             token = _pollCts?.Token ?? CancellationToken.None;
             _currentPoll = ChainAsync(previous, token);
@@ -499,11 +540,9 @@ public sealed class UsageService : IDisposable
         // Re-arm after the chained poll completes, matching the Mac sequencing. Awaiting the
         // previous task before the next poll prevents the dropped-poll race the Mac documents. The
         // re-arm is skipped when THIS generation's token was cancelled mid-poll (a 401/403 stop, an
-        // account switch, or shutdown) - otherwise the continuation would resurrect a stopped poller
-        // (U3). ArmNext re-checks AuthFailed/CTS under the lock as a second line of defense.
-        _rearmAfterFire = _currentPoll.ContinueWith(
-            _ => { if (!token.IsCancellationRequested) ArmNext(); },
-            TaskScheduler.Default);
+        // account switch, or shutdown) - otherwise the continuation would resurrect a stopped poller.
+        // ArmNext checks that inside the lock, so nothing can change in between.
+        _rearmAfterFire = _currentPoll.ContinueWith(_ => ArmNext(token), TaskScheduler.Default);
     }
 
     /// <summary>
@@ -535,6 +574,7 @@ public sealed class UsageService : IDisposable
         {
             string? org;
             Account? account;
+            Credits? balance;
             int dispatchGeneration;
             int dispatchSuspendEpoch;
             lock (_gate)
@@ -545,6 +585,7 @@ public sealed class UsageService : IDisposable
                 // (A1), never from the AccountStore: this runs on a thread-pool thread.
                 org = _organizationId;
                 account = _account;
+                balance = _balance;
                 // Stamp this poll with the generation current at dispatch; every state write below
                 // re-reads the live generation under the lock and discards if it has advanced (U2).
                 dispatchGeneration = _currentGeneration?.Invoke() ?? 0;
@@ -575,12 +616,17 @@ public sealed class UsageService : IDisposable
             // Past the gate: a request is about to be issued. Consume the first-post-resume flag
             // here so exactly one real attempt after resume/autostart is penalty-free.
             bool tolerateNoNetwork;
+            bool retryIsOffered;
             lock (_gate)
             {
                 tolerateNoNetwork = _firstPollAfterResume;
                 _firstPollAfterResume = false;
                 _skippedPolls = 0;
+                _lastRequestAt = _clock.Now;
+                IsRequestRunning = true;
+                retryIsOffered = IsFailing;
             }
+            if (retryIsOffered) RaiseStateChanged();
 
             UsageApiResponse response;
             try
@@ -628,28 +674,11 @@ public sealed class UsageService : IDisposable
 
             if (cancellationToken.IsCancellationRequested) return;
 
-            // Credits is a separate, optional endpoint: it degrades silently to null and never
-            // fails the poll (R13). IClaudeApi.GetCreditsAsync swallows non-2xx/decode internally.
-            Credits? credits = null;
-            try
-            {
-                credits = await _api.GetCreditsAsync(org, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch
-            {
-                credits = null; // belt-and-suspenders: never let credits sink the poll
-            }
-
-            if (cancellationToken.IsCancellationRequested) return;
-
             UsageSnapshot snapshot;
             try
             {
-                snapshot = UsageSnapshotResolver.Resolve(response, credits);
+                // The last balance stands in until there is a new one below.
+                snapshot = UsageSnapshotResolver.Resolve(response, balance);
             }
             catch
             {
@@ -694,6 +723,7 @@ public sealed class UsageService : IDisposable
                 ConsecutiveFailures = 0;
                 Refusal = null;
                 IsFailing = false;
+                IsRequestRunning = false;
 
                 // Carry the new measurement forward in this service's own snapshot, so the next poll
                 // folds onto it without reading the store back. Only when the pair is still the one
@@ -728,17 +758,51 @@ public sealed class UsageService : IDisposable
             }
 
             RaiseStateChanged(); // snapshot itself changed; always notify
+
+            // Credits is a separate, optional endpoint: it never fails the poll, and a slow answer does
+            // not hold back the reading above. IClaudeApi.GetCreditsAsync answers null for every failure,
+            // which says nothing about the balance and so leaves the last one on screen.
+            Credits? newBalance;
+            try
+            {
+                newBalance = await _api.GetCreditsAsync(org, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                return; // cancelled, or belt-and-suspenders: never let credits sink the poll
+            }
+            if (newBalance is null) return;
+
+            var credits = UsageSnapshotResolver.Resolve(response, newBalance).Credits;
+            lock (_gate)
+            {
+                if (cancellationToken.IsCancellationRequested
+                    || IsSupersededGeneration(dispatchGeneration)
+                    || IsSupersededBySignIn(dispatchSuspendEpoch))
+                {
+                    return;
+                }
+                _balance = newBalance;
+                if (credits == snapshot.Credits) return;
+                LatestReading = reading with { Snapshot = snapshot with { Credits = credits } };
+            }
+            RaiseStateChanged();
         }
         finally
         {
             TaskCompletionSource? finished;
+            bool retryIsOfferedAgain;
             lock (_gate)
             {
                 _isPolling = false;
                 finished = _inFlightPoll;
                 _inFlightPoll = null;
+                // Still set only when the request was dropped before anything came of it.
+                retryIsOfferedAgain = IsRequestRunning && IsFailing;
+                IsRequestRunning = false;
             }
             finished?.TrySetResult();
+            if (retryIsOfferedAgain) RaiseStateChanged();
         }
     }
 
@@ -856,9 +920,12 @@ public sealed class UsageService : IDisposable
             ConsecutiveFailures++;
             Refusal = AuthFailureKind.Session;
             IsFailing = true;
+            IsRequestRunning = false;
             LatestReading = null;
+
+            // In the same lock: an account opened right after it would otherwise have its polling stopped.
+            StopPolling();
         }
-        StopPolling();
         RaiseStateChanged();
         AuthFailureDetected?.Invoke(this, EventArgs.Empty);
     }
@@ -884,6 +951,8 @@ public sealed class UsageService : IDisposable
             }
             if (counted) ConsecutiveFailures++;
             IsFailing = true;
+            _unanswered = !answered;
+            IsRequestRunning = false;
 
             // A region or Cloudflare block comes before anybody looks at the session, and a server error
             // says nothing about it either, so an ended session stays ended.
@@ -951,6 +1020,44 @@ public sealed class UsageService : IDisposable
         RestartPolling();
     }
 
+    /// <summary>
+    /// The panel was opened, so the user is looking now. After a failure the next poll can be half an hour
+    /// away, and goes out at once instead, but not right behind the last request.
+    /// </summary>
+    public void RetryIfFailing() => BringNextPollForward(TimeSpan.Zero, sinceLastRequest: TimeSpan.FromSeconds(15));
+
+    /// <summary>The user pressed Retry Now.</summary>
+    public void RetryNow() => BringNextPollForward(TimeSpan.Zero, sinceLastRequest: TimeSpan.Zero);
+
+    /// An adapter got or lost an address. That is all there is to see of a VPN that connects over a Wi-Fi
+    /// that stayed up: Windows calls the network available the whole time. These come in bursts, so a few
+    /// seconds are left for them to settle.
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+        => BringNextPollForward(TimeSpan.FromSeconds(5), sinceLastRequest: TimeSpan.FromSeconds(60));
+
+    /// <summary>
+    /// Move the next poll forward when the last one failed. The timer is only ever set for an earlier time,
+    /// so a burst of calls sends one request, and a stream of them can neither put it off nor send many.
+    /// Polling is not restarted for this: that also answers a wake, where the next failure is not counted,
+    /// and the waits would never grow for a user who keeps opening the panel.
+    /// </summary>
+    private void BringNextPollForward(TimeSpan delay, TimeSpan sinceLastRequest)
+    {
+        // Asked before the lock is taken: a poll starts its request inside it, and that can take seconds
+        // where Windows first looks for a proxy. The panel has to open meanwhile.
+        if (IsRequestRunning) return;
+
+        lock (_gate)
+        {
+            if (!IsFailing || _nextPollAt is not { } planned) return;
+
+            var now = _clock.Now;
+            var due = now + delay;
+            if (due < _lastRequestAt + sinceLastRequest) due = _lastRequestAt + sinceLastRequest;
+            if (due < planned) SetTimer(due - now);
+        }
+    }
+
     private void OnNetworkAvailabilityChanged(object? sender, EventArgs e)
     {
         // Coming back online: re-poll immediately rather than waiting out a long backoff window
@@ -970,9 +1077,10 @@ public sealed class UsageService : IDisposable
             if (_disposed) return;
             _disposed = true;
             _pollCts?.Cancel();
-            _clock.Disarm();
+            ClearTimer();
         }
         _network.AvailabilityChanged -= OnNetworkAvailabilityChanged;
+        _network.AddressChanged -= OnNetworkAddressChanged;
     }
 }
 
@@ -980,13 +1088,16 @@ public sealed class UsageService : IDisposable
 
 /// <summary>
 /// Connectivity probe for the poll gate. The production implementation wraps
-/// <see cref="NetworkInterface.GetIsNetworkAvailable"/> and <c>NetworkChange.NetworkAvailabilityChanged</c>;
+/// <see cref="NetworkInterface.GetIsNetworkAvailable"/> and the two <c>NetworkChange</c> events;
 /// tests provide a fake so the offline-deferral path is exercised without a real adapter.
 /// </summary>
 public interface INetworkAvailability
 {
     bool IsAvailable { get; }
     event EventHandler? AvailabilityChanged;
+
+    /// An adapter got or lost an address, whether or not that changed <see cref="IsAvailable"/>.
+    event EventHandler? AddressChanged;
 }
 
 /// <summary>
@@ -998,16 +1109,25 @@ public sealed class SystemNetworkAvailability : INetworkAvailability, IDisposabl
     public SystemNetworkAvailability()
     {
         NetworkChange.NetworkAvailabilityChanged += OnChanged;
+        NetworkChange.NetworkAddressChanged += OnAddressChanged;
     }
 
     public bool IsAvailable => NetworkInterface.GetIsNetworkAvailable();
 
     public event EventHandler? AvailabilityChanged;
 
+    public event EventHandler? AddressChanged;
+
     private void OnChanged(object? sender, NetworkAvailabilityEventArgs e)
         => AvailabilityChanged?.Invoke(this, EventArgs.Empty);
 
-    public void Dispose() => NetworkChange.NetworkAvailabilityChanged -= OnChanged;
+    private void OnAddressChanged(object? sender, EventArgs e) => AddressChanged?.Invoke(this, EventArgs.Empty);
+
+    public void Dispose()
+    {
+        NetworkChange.NetworkAvailabilityChanged -= OnChanged;
+        NetworkChange.NetworkAddressChanged -= OnAddressChanged;
+    }
 }
 
 // MARK: - Scheduler abstraction

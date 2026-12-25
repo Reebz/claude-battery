@@ -418,9 +418,8 @@ public partial class App : Application
         _flyoutViewModel.SwitchAccountRequested += id => _accountStore?.SwitchTo(id);
         // Renaming from the panel writes through the same store call Settings uses (R36).
         _flyoutViewModel.RenameAccountRequested += (id, name) => _accountStore?.UpdateNickname(id, name);
-        // The failure card: retry now, or sign in again. HandleResume restarts polling with the one-shot
-        // no-network grace and is a no-op when auth has failed or nothing is being polled.
-        _flyoutViewModel.RetryRequested += () => _usageService?.HandleResume();
+        // The failure card: retry now, or sign in again.
+        _flyoutViewModel.RetryRequested += () => _usageService?.RetryNow();
         _flyoutViewModel.SignInRequested += BeginLogin;
     }
 
@@ -1001,6 +1000,7 @@ public partial class App : Application
             return; // the click that just dismissed the flyout; not a request to reopen it
         }
 
+        _usageService?.RetryIfFailing();
         SyncViewModelFromServices();
         _flyout.ApplyTheme(_themeWatcher?.CurrentAppBucket ?? ThemeBucket.Light);
         _flyout.ShowAtTray();
@@ -1074,6 +1074,7 @@ public partial class App : Application
                 _flyoutViewModel.LatestReading = svc.LatestReading;
                 _flyoutViewModel.Refusal = svc.Refusal;
                 _flyoutViewModel.IsFailing = svc.IsFailing;
+                _flyoutViewModel.IsRequestRunning = svc.IsRequestRunning;
                 _flyoutViewModel.LastSuccessfulFetch = svc.LastSuccessfulFetch;
             }
 

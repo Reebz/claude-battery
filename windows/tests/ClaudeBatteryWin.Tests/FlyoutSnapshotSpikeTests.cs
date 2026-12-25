@@ -377,6 +377,14 @@ public class FlyoutSnapshotSpikeTests
         Assert.Equal(buttons, string.Join(", ", shown.Select(b => b.Content)));
         shown.ForEach(b => b.Command.Execute(b.CommandParameter));
         Assert.Equal(buttons, string.Join(", ", asked));
+
+        // While a request is out only Retry Now is off.
+        Assert.All(shown, b => Assert.True(b.IsEnabled));
+        vm.IsRequestRunning = true;
+        var (whileAsking, _) = RenderPanel(vm, scale: 1);
+        Assert.All(
+            Visible<Button>(whileAsking).Where(b => b.Content is "Retry Now" or "Sign In Again"),
+            b => Assert.Equal(b.Content is "Sign In Again", b.IsEnabled));
     }
 
     /// <summary>The window expects an Application instance to resolve its resources through. The
