@@ -138,6 +138,51 @@ public sealed class LoginWindowTests
     }
 
     [WpfFact]
+    public async Task TheSessionIsGoneFromTheBrowserOnceItsDeletionHasEnded()
+    {
+        // A real browser. It opens no page, so it asks claude.ai nothing.
+        var window = new LoginWindow();
+        try
+        {
+            window.Show();
+            for (var i = 0; i < 300 && window.UserAgent is null; i++)
+            {
+                await Task.Delay(100);
+            }
+            var cookies = window.WebView.CoreWebView2.CookieManager;
+            async Task<string[]> InTheBrowserAsync() => (await cookies.GetCookiesAsync(null))
+                .Select(c => $"{c.Name} of {c.Domain}").Order(StringComparer.Ordinal).ToArray();
+            foreach (var (name, domain) in new[]
+            {
+                // Two of the session, with the domain claude.ai gives them. The others have to stay.
+                ("sessionKey", ".claude.ai"), ("sessionKeyV2", ".claude.ai"),
+                ("cf_clearance", ".claude.ai"), ("sessionKey", ".example.com"),
+            })
+            {
+                var cookie = cookies.CreateCookie(name, "invented", domain, "/");
+                cookie.IsSecure = true;
+                cookie.IsHttpOnly = true;
+                cookies.AddOrUpdateCookie(cookie);
+            }
+            for (var i = 0; i < 100 && (await InTheBrowserAsync()).Length < 4; i++)
+            {
+                await Task.Delay(100);
+            }
+            Assert.Equal(4, (await InTheBrowserAsync()).Length);
+
+            var left = await window.DeleteClaudeCookiesAsync(new[] { "sessionKey", "sessionKeyV2" });
+
+            Assert.Empty(left!);
+            Assert.Equal(new[] { "cf_clearance of .claude.ai", "sessionKey of .example.com" }, await InTheBrowserAsync());
+        }
+        finally
+        {
+            window.Dispose();
+            window.Close(); // Dispose closes only a window that has finished loading
+        }
+    }
+
+    [WpfFact]
     public async Task APageThatDoesNotLoad_IsReportedWithTheNameOfTheError_AndTheStatusWhenAnAnswerCame()
     {
         // A real browser. The page is on this PC, so it asks claude.ai nothing.

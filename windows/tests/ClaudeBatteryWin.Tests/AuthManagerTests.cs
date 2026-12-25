@@ -613,14 +613,43 @@ internal sealed class FakeLoginWebView : ILoginWebView
     /// The names of the cookies the last page load went out with.
     public string[] CookiesSentWithNavigation { get; private set; } = Array.Empty<string>();
 
+    /// How many pages the window was told to open.
+    public int NavigationCount { get; private set; }
+
+    /// The browser process has ended. Its own event, <see cref="RaiseInitFailed"/>, comes later.
+    public bool BrowserHasEnded { get; set; }
+
     public void Navigate(string url)
     {
+        if (BrowserHasEnded)
+        {
+            throw new InvalidOperationException();
+        }
+
+        NavigationCount++;
         LastNavigatedUrl = url;
         CookiesSentWithNavigation = Profile.Select(c => c.Name).ToArray();
     }
 
-    public void DeleteClaudeCookies(IReadOnlyCollection<string> names) =>
-        Profile.RemoveAll(c => names.Contains(c.Name));
+    /// How long the browser takes to delete cookies. None unless a test says so.
+    public Task Deleting { get; set; } = Task.CompletedTask;
+
+    /// The browser is told to delete cookies and still has them afterwards.
+    public bool KeepsItsCookies { get; set; }
+
+    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(IReadOnlyCollection<string> names)
+    {
+        await Deleting;
+        if (BrowserHasEnded)
+        {
+            return null;
+        }
+        if (!KeepsItsCookies)
+        {
+            Profile.RemoveAll(c => names.Contains(c.Name));
+        }
+        return Profile.Select(c => c.Name).Where(names.Contains).ToArray();
+    }
 
     /// True once a blocked popup navigation retired the popup.
     public bool PopupClosed { get; private set; }

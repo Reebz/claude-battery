@@ -64,6 +64,9 @@ public sealed class AuthManager
     private CancellationTokenSource? _orgDiscoveryCts;
     private CancellationTokenSource? _timeoutCts;
 
+    /// The Try again that is still waiting for the browser to delete the refused session.
+    private CancellationTokenSource? _retryCts;
+
     /// Exactly-once capture latch (Mac <c>hasCapturedSession</c>, critical pattern #3). Every failure
     /// edge resets it; the capture funnel and every navigation/cookie trigger guard on it.
     private bool _hasCapturedSession;
@@ -86,9 +89,12 @@ public sealed class AuthManager
     /// comes before that is about a page, so a session that turns up later is still worth taking.
     private bool _sessionTried;
 
-    /// The last session taken from this window was refused, or it reaches no Claude plan. Try again then
-    /// has to start without it.
-    private bool _sessionUseless;
+    /// The last session taken from this window when it was refused or reaches no Claude plan, or null. Try
+    /// again has to start without it. It is not taken again either: a read of the cookies that was under way
+    /// at that click still brings it, and the browser may not have deleted it. A new sign-in gets another one.
+    private string? _refusedSessionKey;
+
+    private const string LoginPage = ClaudeApi.BaseUrl + "/login";
 
     /// The cookies that keep a browser signed in to claude.ai. The key comes under three names, and two
     /// of them have a date beside them.
@@ -581,7 +587,7 @@ public sealed class AuthManager
         _loginInitFailed = false;
         _pageLoaded = false;
         _sessionTried = false;
-        _sessionUseless = false;
+        _refusedSessionKey = null;
 
         var webView = _loginWebViewFactory.Create();
         _loginWebView = webView;
@@ -602,7 +608,7 @@ public sealed class AuthManager
         webView.Show();
         // Start the cookie poll + load the login page. The fake webview in tests is driven manually.
         webView.StartCookiePolling();
-        webView.Navigate("https://claude.ai/login");
+        webView.Navigate(LoginPage);
     }
 
     /// <summary>
@@ -627,6 +633,10 @@ public sealed class AuthManager
         _orgDiscoveryCts?.Cancel();
         _orgDiscoveryCts?.Dispose();
         _orgDiscoveryCts = null;
+
+        _retryCts?.Cancel();
+        _retryCts?.Dispose();
+        _retryCts = null;
 
         var webView = _loginWebView;
         _loginWebView = null;
@@ -670,6 +680,10 @@ public sealed class AuthManager
     /// Reset capture state and reload claude.ai/login in the existing login WebView (the error
     /// surface's "Try again"). Re-arms the inactivity clock so a stale near-expiry timeout cannot
     /// tear the window down mid-retry. Mirrors the Mac <c>retryLogin</c>.
+    ///
+    /// After a refused session the page opens a moment later, see
+    /// <see cref="OpenLoginPageWithoutTheRefusedSessionAsync"/>. The card is gone at once all the same, so
+    /// that it cannot be clicked again.
     /// </summary>
     public void RetryLogin()
     {
@@ -697,12 +711,48 @@ public sealed class AuthManager
         }
 
         ArmLoginTimeout();
-        if (_sessionUseless)
+        if (_refusedSessionKey is null)
         {
-            // Left in the browser, it would be taken again at once, with the same result.
-            _loginWebView.DeleteClaudeCookies(SessionCookieNames);
+            _loginWebView.Navigate(LoginPage);
+            return;
         }
-        _loginWebView.Navigate("https://claude.ai/login");
+
+        _retryCts?.Cancel(); // a second click on the same card. Only the last one opens the page.
+        _retryCts?.Dispose();
+        _retryCts = new CancellationTokenSource();
+        _ = OpenLoginPageWithoutTheRefusedSessionAsync(_loginWebView, _retryCts.Token);
+    }
+
+    /// <summary>
+    /// Opens the login page as soon as the browser no longer has the refused session. The page would be sent
+    /// that session otherwise, and claude.ai may then not ask the user to sign in at all.
+    /// </summary>
+    private async Task OpenLoginPageWithoutTheRefusedSessionAsync(ILoginWebView webView, CancellationToken token)
+    {
+        var left = await webView.DeleteClaudeCookiesAsync(SessionCookieNames).ConfigureAwait(true);
+        if (token.IsCancellationRequested)
+        {
+            return; // the window is gone, or a later click opens the page
+        }
+
+        try
+        {
+            webView.Navigate(LoginPage);
+        }
+        catch (Exception)
+        {
+            // The browser has ended meanwhile. The window may not have reported it yet.
+            OnLoginInitFailed(BrowserStoppedMessage);
+            return;
+        }
+
+        if (left is not { Count: 0 })
+        {
+            _diagnostics.EmitMilestone("session-cookie-left", () => new Dictionary<string, object?>
+            {
+                ["names"] = left is null ? null : string.Join(", ", left), // null when the browser never said
+            });
+        }
     }
 
     /// <summary>
@@ -736,6 +786,9 @@ public sealed class AuthManager
     /// <summary>What a sign-in says when Cloudflare stops the request before claude.ai sees it.</summary>
     public const string ConnectionBlockedMessage =
         "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.";
+
+    /// <summary>What the sign-in window says when its browser process has ended.</summary>
+    public const string BrowserStoppedMessage = "The sign-in browser stopped working. Please try again.";
 
     /// <summary>The last blocked navigation recorded, so a page retrying the same hop writes once.</summary>
     private (string Host, NavigationBlockKind Kind)? _lastBlockedNavigation;
@@ -1152,7 +1205,7 @@ public sealed class AuthManager
             return;
         }
 
-        var session = cookies.FirstOrDefault(IsCapturableSessionCookie);
+        var session = cookies.FirstOrDefault(c => IsCapturableSessionCookie(c) && c.Value != _refusedSessionKey);
         if (session is null)
         {
             return;
@@ -1187,7 +1240,7 @@ public sealed class AuthManager
 
         _hasCapturedSession = true;
         _sessionTried = true;
-        _sessionUseless = false;
+        _refusedSessionKey = null;
         _pendingSessionKey = sessionCookie.Value;
 
         // Build the full .claude.ai Cookie header so the org-discovery request carries the whole set
@@ -1301,7 +1354,7 @@ public sealed class AuthManager
                     break;
 
                 default:
-                    _sessionUseless = true;
+                    _refusedSessionKey = sessionKey;
                     HandleOrgDiscoveryFailure("Sign-in failed. Please try again.");
                     break;
             }
@@ -1330,7 +1383,7 @@ public sealed class AuthManager
             var plans = orgs.Where(o => !o.IsApiOnly).ToList();
             if (plans.Count == 0)
             {
-                _sessionUseless = true;
+                _refusedSessionKey = sessionKey;
                 HandleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.");
                 return;
             }
@@ -1613,8 +1666,13 @@ public interface ILoginWebView : IDisposable
     /// Navigate the main frame to <paramref name="url"/>.
     void Navigate(string url);
 
-    /// Delete claude.ai's cookies with these names from the window's own browser profile.
-    void DeleteClaudeCookies(IReadOnlyCollection<string> names);
+    /// <summary>
+    /// Delete claude.ai's cookies with these names from the window's own browser profile. Ends once the
+    /// browser no longer has them, or after a short time in which it did not get that far. Never throws,
+    /// also when the browser or the window ends meanwhile.
+    /// </summary>
+    /// <returns>The names of those that are still there. Null when the browser never said.</returns>
+    Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(IReadOnlyCollection<string> names);
 
     /// Begin polling cookies on the 0.2s timer while the window is open.
     void StartCookiePolling();

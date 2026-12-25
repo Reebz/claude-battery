@@ -49,6 +49,9 @@ public partial class LoginWindow : Window, ILoginWebView
     private const string LoginUdfRoot = "login-udf";
     private static readonly TimeSpan CookiePollInterval = TimeSpan.FromMilliseconds(200);
 
+    /// How long Try again waits for the browser to delete the old session before it opens the login page.
+    private static readonly TimeSpan CookieRemovalLimit = TimeSpan.FromSeconds(2);
+
     private readonly string _userDataFolder;
     private readonly DispatcherTimer _cookiePollTimer;
 
@@ -304,17 +307,22 @@ public partial class LoginWindow : Window, ILoginWebView
         _pendingNavigation.Set(url);
     }
 
-    public void DeleteClaudeCookies(IReadOnlyCollection<string> names)
+    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(IReadOnlyCollection<string> names)
     {
-        if (WebView.CoreWebView2 is not { } core)
+        // The same list the session is taken from, so what is gone from it cannot be taken again. Asked for
+        // anew each time, because the control throws once its browser has ended.
+        async Task<IReadOnlyCollection<CoreWebView2Cookie>> ReadAsync()
         {
-            return; // no page has been opened yet, so there are none
+            var all = await WebView.CoreWebView2.CookieManager.GetCookiesAsync(null).ConfigureAwait(true);
+            return all.Where(c => names.Contains(c.Name) && AuthManager.IsClaudeCookieDomain(c.Domain)).ToList();
         }
 
-        foreach (var name in names)
-        {
-            core.CookieManager.DeleteCookies(name, ClaudeApi.BaseUrl);
-        }
+        // Each cookie goes back as it was read, because only its exact domain finds it. The session belongs
+        // to ".claude.ai", and DeleteCookies(name, uri) can pass it over: the address says "claude.ai".
+        var left = await CookieRemoval.RunAsync(
+            ReadAsync, cookie => WebView.CoreWebView2.CookieManager.DeleteCookie(cookie), CookieRemovalLimit)
+            .ConfigureAwait(true);
+        return left?.Select(c => c.Name).ToList();
     }
 
     void ILoginWebView.Show() => Show();
@@ -450,7 +458,7 @@ public partial class LoginWindow : Window, ILoginWebView
         // new window with a new browser can go on, which is also what a browser that never started needs.
         _cookiePollTimer.Stop();
         ClosePopup(); // it was a page of the same browser, and it would lie blank over the card
-        RaiseInitFailed("The sign-in browser stopped working. Please try again.");
+        RaiseInitFailed(AuthManager.BrowserStoppedMessage);
     }
 
     private void OnCoreNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
