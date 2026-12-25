@@ -177,6 +177,30 @@ public class WebView2RuntimeTests
     }
 
     [Fact]
+    public async Task EnsureRuntime_DuringAnInstall_JoinsIt_AndStartsAnotherOnlyAfterItEnded()
+    {
+        var first = new TaskCompletionSource<bool>();
+        var second = new TaskCompletionSource<bool>();
+        var bootstrapper = new HeldBootstrapper(first.Task, second.Task);
+        var runtime = new WebView2Runtime(new FakeProbe(initialVersion: null), bootstrapper);
+
+        var fromTheClosedWindow = runtime.EnsureRuntimeAsync();
+        var fromTheNextSignIn = runtime.EnsureRuntimeAsync();
+        Assert.Equal(1, bootstrapper.Started);
+        Assert.True(runtime.IsInstalling);
+
+        first.SetResult(false);
+        Assert.Equal(RuntimeBootstrapResult.Failed, await fromTheClosedWindow);
+        Assert.Equal(RuntimeBootstrapResult.Failed, await fromTheNextSignIn);
+        Assert.False(runtime.IsInstalling);
+
+        var retry = runtime.EnsureRuntimeAsync();
+        Assert.Equal(2, bootstrapper.Started);
+        second.SetResult(false);
+        Assert.Equal(RuntimeBootstrapResult.Failed, await retry);
+    }
+
+    [Fact]
     public async Task EnsureRuntime_PropagatesCancellation()
     {
         // A cancelled install is distinct from a failed one: it must surface as cancellation so the
@@ -511,9 +535,9 @@ public class WebView2RuntimeTests
     /// <summary>A bootstrapper whose attempts, taken in order, end when the test ends them.</summary>
     private sealed class HeldBootstrapper(params Task<bool>[] attempts) : IWebView2Bootstrapper
     {
-        private int _next;
+        public int Started { get; private set; }
 
-        public Task<bool> InstallAsync(CancellationToken cancellationToken) => attempts[_next++];
+        public Task<bool> InstallAsync(CancellationToken cancellationToken) => attempts[Started++];
     }
 
     /// <summary>
@@ -607,6 +631,39 @@ public class WebView2RuntimeTests
 
         Assert.True(window.ShowDialog());
         Assert.True(window.RuntimeReady);
+    }
+
+    [WpfFact]
+    public void InstallWindow_OpenedDuringAnInstall_ShowsItsProgress_AndUnblocksSignInWhenItSucceeds()
+    {
+        // What the next Sign In opens after "Not now" closed the first window.
+        var probe = new FakeProbe(initialVersion: null);
+        var install = new TaskCompletionSource<bool>();
+        var bootstrapper = new HeldBootstrapper(install.Task);
+        var runtime = new WebView2Runtime(probe, bootstrapper);
+        _ = runtime.EnsureRuntimeAsync();
+        var window = new RuntimeMissingWindow(runtime);
+
+        var progress = Visibility.Collapsed;
+        var installOffered = true;
+        window.ContentRendered += (_, _) =>
+        {
+            progress = window.InstallProgress.Visibility;
+            installOffered = window.InstallButton.IsEnabled;
+            probe.Version = "120.0.0.0";
+            install.SetResult(true);
+        };
+        // Closes a window that did not join the install; without this a regression would hang here.
+        var giveUp = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        giveUp.Tick += (_, _) => window.Close();
+        giveUp.Start();
+        window.ShowDialog();
+        giveUp.Stop();
+
+        Assert.Equal(Visibility.Visible, progress);
+        Assert.False(installOffered);
+        Assert.True(window.RuntimeReady);
+        Assert.Equal(1, bootstrapper.Started);
     }
 
     [WpfFact]

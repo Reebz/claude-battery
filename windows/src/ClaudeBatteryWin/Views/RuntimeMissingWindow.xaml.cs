@@ -54,6 +54,17 @@ public partial class RuntimeMissingWindow : Window
                 Close();
             };
         }
+        else
+        {
+            // "Not now" leaves an install running. Show that one, instead of offering another.
+            Loaded += async (_, _) =>
+            {
+                if (_runtime.IsInstalling)
+                {
+                    await RunBootstrapAsync();
+                }
+            };
+        }
     }
 
     private async void OnInstallClicked(object sender, RoutedEventArgs e)
@@ -64,7 +75,7 @@ public partial class RuntimeMissingWindow : Window
     private void OnCancelClicked(object sender, RoutedEventArgs e)
     {
         // Also closes the window during an install, which carries on without it. The next sign-in
-        // looks for the runtime again, so nothing is lost.
+        // looks for the runtime again, and its window joins an install that still runs.
         RuntimeReady = _runtime.IsAvailable();
         DialogResult = RuntimeReady;
         Close();

@@ -30,6 +30,9 @@ public sealed class WebView2Runtime
     private readonly IWebView2RuntimeProbe _probe;
     private readonly IWebView2Bootstrapper _bootstrapper;
 
+    // The install that was started last, which can outlive the window that started it. UI-thread only.
+    private Task<RuntimeBootstrapResult>? _install;
+
     public WebView2Runtime(IWebView2RuntimeProbe? probe = null, IWebView2Bootstrapper? bootstrapper = null)
     {
         _probe = probe ?? new CoreWebView2RuntimeProbe();
@@ -51,10 +54,17 @@ public sealed class WebView2Runtime
     public string? AvailableVersion() => _probe.GetAvailableVersion();
 
     /// <summary>
+    /// True while an install is running. <see cref="EnsureRuntimeAsync"/> joins it, so a window that
+    /// opens now can show its progress without starting a second download.
+    /// </summary>
+    public bool IsInstalling => _install is { IsCompleted: false };
+
+    /// <summary>
     /// Ensure the runtime is present, installing it via the Evergreen bootstrapper if it is not.
     /// Idempotent: returns <see cref="RuntimeBootstrapResult.AlreadyInstalled"/> immediately when a
-    /// runtime is already available (so a retry after a successful install is a no-op), runs the
-    /// silent bootstrapper otherwise, and re-probes afterward to confirm.
+    /// runtime is already available (so a retry after a successful install is a no-op), joins an
+    /// install that is still running, runs the silent bootstrapper otherwise, and re-probes afterward
+    /// to confirm.
     ///
     /// Never throws for an install failure (an unobtainable bootstrapper, an offline download, a
     /// non-zero exit, or an OS error): those map to <see cref="RuntimeBootstrapResult.Failed"/> so the caller
@@ -67,6 +77,16 @@ public sealed class WebView2Runtime
             return RuntimeBootstrapResult.AlreadyInstalled;
         }
 
+        if (!IsInstalling)
+        {
+            _install = InstallAsync(cancellationToken);
+        }
+
+        return await _install!.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<RuntimeBootstrapResult> InstallAsync(CancellationToken cancellationToken)
+    {
         bool installed;
         try
         {
