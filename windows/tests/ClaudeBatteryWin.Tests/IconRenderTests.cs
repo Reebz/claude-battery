@@ -739,13 +739,35 @@ public class IconRenderTests
         foreach (ThemeBucket theme in new[] { ThemeBucket.Light, ThemeBucket.Dark })
         {
             using Bitmap noLimits = Draw(style, new TrayRenderState.NoPlanLimits(), theme, size);
+            using Bitmap signedOut = Draw(style, new TrayRenderState.Unauthenticated(), theme, size);
+
+            // The "-": a solid block in the middle, twice as wide as high at least. As text it was three
+            // faint pixels in a 16 px cell.
+            Color ink = theme == ThemeBucket.Dark ? Color.White : Color.Black;
+            var dash = Pixels(noLimits).Zip(Pixels(signedOut))
+                .Where(p => p.First.Color != p.Second.Color).Select(p => p.First).ToList();
+            Assert.True(dash.Count > 0, $"{style}, {size} px, {theme} taskbar: nothing tells it from signed out.");
+            int left = dash.Min(p => p.X), right = dash.Max(p => p.X), top = dash.Min(p => p.Y), bottom = dash.Max(p => p.Y);
+            int width = right - left + 1, height = bottom - top + 1;
+            string found = $"{style}, {size} px, {theme} taskbar: {dash.Count} pixels in columns {left}-{right} and rows "
+                + $"{top}-{bottom}, faintest {dash.Min(p => p.Color.A)}.";
+            Assert.True(
+                dash.Count == width * height && dash.All(p => p.Color.ToArgb() == ink.ToArgb()),
+                "the dash should be one solid block in the colour of the icon. " + found);
+            Assert.True(
+                width >= size * 5 / 16 && width <= size / 2 && height >= size / 8 && width >= 2 * height,
+                "the dash is too small to read, or not a dash. " + found);
+            Assert.True(
+                Math.Abs(left + right - (size - 1)) <= 2 && Math.Abs(top + bottom - (size - 1)) <= 2,
+                "the dash should be in the middle. " + found);
+
             foreach (string other in new[] { "unauthenticated", "statusloading", "authfailed", "weekly-only-0" })
             {
                 using Bitmap bitmap = Draw(style, StateNamed(other), theme, size);
                 int different = Pixels(noLimits).Zip(Pixels(bitmap))
                     .Count(p => Math.Abs(p.First.Color.A - p.Second.Color.A) > 60 || IsRed(p.Second.Color));
                 Assert.True(
-                    different >= 2,
+                    different >= 8,
                     $"{style}, {size} px, {theme} taskbar: only {different} pixels differ clearly from {other}. "
                         + $"No limits: {Describe(noLimits)}. {other}: {Describe(bitmap)}.");
             }

@@ -1,4 +1,7 @@
+using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Xml.Linq;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.ViewModels;
@@ -864,6 +867,43 @@ public class FlyoutStateTests
         Assert.Equal(
             Names(body, "<Button x:Name=\"(\\w+)\""),
             Names(app, "HookButton\\(flyout, \"(\\w+)\""));
+    }
+
+    [Fact]
+    public void EverySymbolTheAppShows_IsOneOfTheIconFonts()
+    {
+        // The icon fonts keep their symbols in the private use range. With only these fonts to choose from,
+        // the failure cards drew any other symbol as an empty box.
+        var shown = SymbolsShown();
+
+        Assert.Contains(shown, s => s.Place == "failure card");
+        Assert.Empty(shown
+            .Where(s => s.Fonts != "Segoe Fluent Icons, Segoe MDL2 Assets"
+                || s.Symbol.EnumerateRunes().Single().Value is < 0xE000 or > 0xF8FF)
+            .Select(s => $"{s.Place}: {s.Symbol} (U+{char.ConvertToUtf32(s.Symbol, 0):X4}) with {s.Fonts ?? "the text font"}"));
+    }
+
+    /// <summary>Every symbol in the app's windows and on its failure cards, and the fonts it is drawn with.</summary>
+    internal static List<(string Place, string Symbol, string? Fonts)> SymbolsShown()
+    {
+        var cards = Enum.GetValues<AuthFailureKind>().Cast<AuthFailureKind?>().Append(null)
+            .Select(refusal => FailureCard.For(refusal, hasReading: false, noAnswerCame: false)!);
+        var shown = new List<(string Place, string Symbol, string? Fonts)>();
+        foreach (var view in Directory.GetFiles(Path.Combine(FindSourceDir(), "Views"), "*.xaml"))
+        {
+            foreach (var element in XDocument.Load(view).Descendants())
+            {
+                var fonts = element.Attribute("FontFamily")?.Value;
+                var text = element.Attribute("Text")?.Value ?? element.Attribute("Content")?.Value ?? "";
+                shown.AddRange(text == "{Binding Icon}"
+                    ? cards.Select(card => ("failure card", card.Icon, fonts))
+                    : text.EnumerateRunes()
+                        .Where(r => Rune.GetUnicodeCategory(r) is UnicodeCategory.OtherSymbol or UnicodeCategory.PrivateUse)
+                        .Select(r => (Path.GetFileName(view), r.ToString(), fonts)));
+            }
+        }
+
+        return shown;
     }
 
     [Fact]

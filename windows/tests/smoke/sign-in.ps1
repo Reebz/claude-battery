@@ -388,7 +388,7 @@ try {
   # The request that is still waiting gets this answer.
   Set-StandIn 'answers/failing'
   Confirm-Panel 'unreachable-panel' ($always + $retryNow,
-    'Unable to reach Claude', 'The app may need an update.') ('*%', $signInAgain)
+    'Unable to reach Claude', 'Claude did not answer as expected. Retrying automatically.') ('*%', $signInAgain)
 
   Set-StandIn 'answers/weekly-only'
   Press-InPanel $retryNow

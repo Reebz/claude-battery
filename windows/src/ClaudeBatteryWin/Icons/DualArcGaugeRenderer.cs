@@ -80,7 +80,7 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
             TrayRenderState.AuthFailed => MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusError => MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusLoading => MakeStatusBitmap("...", baseColor, 1.0, size),
-            TrayRenderState.NoPlanLimits => MakeStatusBitmap("-", baseColor, 1.0, size),
+            TrayRenderState.NoPlanLimits => TrayPalette.WithDash(MakeEmptyBitmap(baseColor, size), baseColor),
             _ => throw new ArgumentOutOfRangeException(nameof(state)),
         };
 

@@ -255,7 +255,8 @@ public partial class FlyoutWindow : Window
         var workArea = GetWorkAreaForPoint(AnchorPoint(_openAnchor.Value), dpi.DpiScaleX, dpi.DpiScaleY);
         MaxHeight = FlyoutPlacement.MaxHeightDips(workArea, dpi.DpiScaleY);
 
-        if (!IsVisible)
+        var opening = !IsVisible;
+        if (opening)
         {
             Show();
         }
@@ -267,6 +268,13 @@ public partial class FlyoutWindow : Window
 
         Topmost = true;
         Activate();
+
+        // It may have been closed while it was scrolled down, and the numbers are at the top. Last, because
+        // the button that gets the keyboard back can scroll itself into view.
+        if (opening)
+        {
+            PanelScroller.ScrollToTop();
+        }
     }
 
     /// <summary>

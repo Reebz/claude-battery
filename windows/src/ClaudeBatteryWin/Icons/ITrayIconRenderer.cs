@@ -55,6 +55,24 @@ public static class TrayPalette
         var clamped = Math.Max(0, Math.Min(100, remainingPercent));
         return clamped < LowRemainingThreshold ? Color.Red : baseColor;
     }
+
+    /// <summary>
+    /// Puts the "-" of an account without limits on an icon that shows no level. It is a block on whole
+    /// pixels, because the character of a font is three faint pixels in a 16 px cell.
+    /// </summary>
+    internal static Bitmap WithDash(Bitmap icon, Color color)
+    {
+        int size = icon.Width;
+        int width = (int)Math.Round(size * 6 / 16f);
+        int height = (int)Math.Round(size * 2 / 16f);
+
+        // No smoothing is set, so the edges stay sharp. An odd rest goes to the left and the top, because
+        // the smoothed shapes around the block come out half a pixel right and low.
+        using var g = Graphics.FromImage(icon);
+        using var brush = new SolidBrush(color);
+        g.FillRectangle(brush, (size - width + 1) / 2, (size - height + 1) / 2, width, height);
+        return icon;
+    }
 }
 
 /// <summary>The tray icon styles a user can choose between (R39, KD11).</summary>

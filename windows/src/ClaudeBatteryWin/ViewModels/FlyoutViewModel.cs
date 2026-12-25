@@ -44,8 +44,8 @@ public enum FlyoutContentState
 /// Why there is no fresh usage, and what the user can do about it. It stands above the numbers while the
 /// last ones are kept, and alone when there are none.
 /// </summary>
-/// <param name="Icon">One character. The card's font has the network one, and Windows draws the others
-/// from its symbol fonts.</param>
+/// <param name="Icon">One character that Segoe Fluent Icons and Segoe MDL2 Assets both have. The card is
+/// drawn with these fonts only, and any other character comes out as an empty box.</param>
 /// <param name="CanRetry">Whether asking again now can help.</param>
 /// <param name="CanSignIn">Whether signing in again can help.</param>
 public sealed record FailureCard(string Icon, string Title, string Message, bool CanRetry, bool CanSignIn)
@@ -71,29 +71,31 @@ public sealed record FailureCard(string Icon, string Title, string Message, bool
             "Check your VPN. Retrying automatically.",
             CanRetry: true, CanSignIn: false),
         AuthFailureKind.CloudflareBlock => new(
-            "\u26A0",
+            "\uE7BA", // Warning
             "Claude is blocking this connection",
             "This can happen on a VPN or shared network.",
             CanRetry: true, CanSignIn: true),
         AuthFailureKind.NoPlanUsage => new(
-            "🔑",
+            "\uE8D7", // Permissions, a key
             "This organization has no plan usage",
             "It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings.",
             CanRetry: false, CanSignIn: true),
         AuthFailureKind.OrganizationNotVisible => new(
-            "🔑",
+            "\uE8D7", // Permissions, a key
             "This sign-in can no longer see this organization",
             "Sign in again if you still belong to it, or remove this account in Settings.",
             CanRetry: false, CanSignIn: true),
         AuthFailureKind.Session => new(
-            "🔑",
+            "\uE8D7", // Permissions, a key
             "Session expired",
             "Please sign in again to continue.",
             CanRetry: false, CanSignIn: true),
         _ => hasReading ? null : new(
-            "\u26A0",
+            "\uE7BA", // Warning
             "Unable to reach Claude",
-            noAnswerCame ? "Check your connection. Retrying automatically." : "The app may need an update.",
+            noAnswerCame
+                ? "Check your connection. Retrying automatically."
+                : "Claude did not answer as expected. Retrying automatically.",
             CanRetry: true, CanSignIn: false),
     };
 }

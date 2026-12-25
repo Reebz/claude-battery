@@ -15,10 +15,10 @@ namespace ClaudeBatteryWin.Services;
 /// Windows-specific deltas from the Mac (the platform reasons each one is here):
 /// <list type="bullet">
 ///   <item><b>Connectivity gate.</b> <c>HttpClient</c> has no <c>waitsForConnectivity</c> equivalent,
-///   so an offline poll is detected (<see cref="INetworkAvailability"/>) and deferred before any
-///   request is issued. A deferral is not a failure: it does not advance backoff and never sets
-///   <see cref="AuthFailed"/>. This is the "transport throw is a soft failure" case the plan names -
-///   when there is no network, the poll never escalates backoff and never false-flags auth.</item>
+///   so an offline poll is detected (<see cref="INetworkAvailability"/>) and skipped before any
+///   request is issued. The first in a row passes without a word. From the second on it is a failure
+///   that the panel and the icon show (<see cref="IsFailing"/>), but no skipped poll advances backoff
+///   or sets <see cref="AuthFailed"/>.</item>
 ///   <item><b>Soft vs hard failure.</b> SOFT (no escalation, never <see cref="AuthFailed"/>): an
 ///   offline poll (gated out above), and the first poll after resume/autostart even if it throws
 ///   (the network stack may not be up yet). HARD (advances backoff): an online poll whose request
@@ -622,9 +622,9 @@ public sealed class UsageService : IDisposable
             }
             if (org is null) return; // no active account; mirror the Mac "Poll skipped" guard
 
-            // Connectivity gate: offline polls are DEFERRED, not failed. They do not advance
-            // backoff and never set authFailed. HttpClient has no waitsForConnectivity, so this
-            // is the explicit Windows analog. An offline deferral does NOT consume the
+            // Connectivity gate: an offline poll sends nothing. It does not advance backoff and
+            // never sets authFailed. HttpClient has no waitsForConnectivity, so this
+            // is the explicit Windows analog. A skipped poll does NOT consume the
             // first-post-resume tolerance below - that tolerance is for the first poll that
             // actually issues a request, so a "woke up offline" sequence still gets one
             // penalty-free attempt once the network is back.

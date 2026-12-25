@@ -298,7 +298,7 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
             TrayRenderState.StatusLoading =>
                 MakeStatusBitmap("...", baseColor, 1.0, size),
             TrayRenderState.NoPlanLimits =>
-                MakeStatusBitmap("-", baseColor, 1.0, size),
+                TrayPalette.WithDash(MakeUnauthenticatedBitmap(baseColor, size), baseColor),
             _ => throw new ArgumentOutOfRangeException(nameof(state))
         };
 

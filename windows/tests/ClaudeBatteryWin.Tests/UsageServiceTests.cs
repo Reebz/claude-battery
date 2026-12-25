@@ -684,7 +684,7 @@ public sealed class UsageServiceTests : IDisposable
     private const string NotVisible = "This sign-in can no longer see this organization / "
         + "Sign in again if you still belong to it, or remove this account in Settings.";
     /// claude.ai answered with an error or something unreadable, so the user's connection works.
-    private const string Unusable = "Unable to reach Claude / The app may need an update.";
+    private const string Unusable = "Unable to reach Claude / Claude did not answer as expected. Retrying automatically.";
     private const string NoAnswer = "Unable to reach Claude / Check your connection. Retrying automatically.";
 
     private static string? CardOn(FlyoutViewModel panel) =>

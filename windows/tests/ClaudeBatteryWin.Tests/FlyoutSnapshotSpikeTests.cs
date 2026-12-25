@@ -335,7 +335,29 @@ public class FlyoutSnapshotSpikeTests
         Assert.InRange(Place(rows[^1], root).Bottom, Place(scroller, root).Top, Place(scroller, root).Bottom + 1);
     }
 
-    /// <summary>The window keeps to the screen by itself. This many accounts are too high for any screen.</summary>
+    /// <summary>
+    /// The icon fonts of this Windows have every symbol the app shows, so none is drawn as an empty box.
+    /// Windows 10 has only one of the two fonts, so neither may lack a symbol.
+    /// </summary>
+    [WpfFact]
+    public void EverySymbolTheAppShows_IsInTheIconFontsOfThisPC()
+    {
+        var fonts = Fonts.SystemFontFamilies.Where(f => f.Source is "Segoe Fluent Icons" or "Segoe MDL2 Assets").ToList();
+        Assert.NotEmpty(fonts);
+
+        foreach (var font in fonts)
+        {
+            Assert.True(font.GetTypefaces().First().TryGetGlyphTypeface(out var glyphs), $"{font.Source} cannot be read");
+            Assert.Empty(FlyoutStateTests.SymbolsShown()
+                .Where(s => !glyphs.CharacterToGlyphMap.ContainsKey(char.ConvertToUtf32(s.Symbol, 0)))
+                .Select(s => $"{font.Source} lacks U+{char.ConvertToUtf32(s.Symbol, 0):X4}, used in {s.Place}"));
+        }
+    }
+
+    /// <summary>
+    /// The window keeps to the screen by itself, and always opens at its top. This many accounts are too high
+    /// for any screen.
+    /// </summary>
     [WpfFact]
     public void APanelTooTallForTheScreen_OpensInsideIt()
     {
@@ -348,6 +370,18 @@ public class FlyoutSnapshotSpikeTests
             var screen = SystemParameters.WorkArea;
             Assert.InRange(window.ActualHeight, screen.Height / 2, screen.Height);
             Assert.InRange(window.Top, screen.Top, screen.Bottom - window.ActualHeight + 1);
+
+            // Closed while it is scrolled down, with the keyboard on the last account, as after a click on it.
+            var scroller = Visible<ScrollViewer>(window).First();
+            Visible<Button>(window).Last(b => AutomationProperties.GetName(b).StartsWith("person", StringComparison.Ordinal)).Focus();
+            scroller.ScrollToEnd();
+            window.UpdateLayout();
+            Assert.True(scroller.VerticalOffset > 0, "the panel did not scroll, so this proves nothing");
+            window.Hide();
+
+            window.ShowAtTray();
+            window.UpdateLayout();
+            Assert.Equal(0, scroller.VerticalOffset);
         }
         finally
         {
