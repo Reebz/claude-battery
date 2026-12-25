@@ -213,6 +213,42 @@ public sealed class LaunchOwnerCheckTests : IDisposable
             new[] { "org-1: bob@example.com with sk-BOB", "org-2: cat@example.com with sk-CAT" }, rig.StoredEntries());
     }
 
+    [Fact]
+    public async Task ASessionThatIsNeverReached_IsAskedAboutFiveTimes_AndItsEntryIsStillNotTakenOver()
+    {
+        // Cloudflare refuses that entry's old cookies every time. The entry has Alice's address and somebody
+        // else's session, so hers cannot go on it, however often she is named.
+        var before = new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"));
+        SignInRig.StoreTogether(before, "org-1", ("alice@example.com", "sk-BOB"), ("Account 2", "sk-ALICE"));
+        var rig = Launch();
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-1");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, sessionKey) =>
+            path == "/api/account" && sessionKey == "sk-BOB" ? FakeClaudeServer.Answer("Cloudflare check") : null;
+
+        // A sign-in begins while the first one is asked about, so hers is asked about for the last time
+        // when that one has been given up already.
+        Task? signIn = null;
+        rig.Server.WhileAnswering = path =>
+        {
+            if (path == "/api/account") signIn ??= rig.Usage.SuspendPollingAsync();
+        };
+        await rig.PollAsync();
+        await signIn!;
+        rig.Usage.ResumePolling();
+        Assert.Equal(new[] { "sk-BOB" }, rig.SessionsAskedAbout());
+
+        for (var i = 0; i < 12; i++)
+        {
+            await rig.PollAsync();
+        }
+
+        Assert.Equal(5, rig.SessionsAskedAbout().Count(s => s == "sk-BOB"));
+        Assert.Equal(5, rig.SessionsAskedAbout().Count(s => s == "sk-ALICE"));
+        Assert.Equal(
+            new[] { "org-1: Account 2 with sk-ALICE", "org-1: alice@example.com with sk-BOB" }, rig.StoredEntries());
+    }
+
     [Theory]
     [InlineData("200 without an address")]
     [InlineData("404")]

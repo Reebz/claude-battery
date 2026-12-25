@@ -62,7 +62,8 @@ public sealed record FailureCard(string Icon, string Title, string Message, bool
     /// </summary>
     /// <param name="refusal">Why claude.ai refuses, or null when it does not.</param>
     /// <param name="hasReading">Whether there are numbers to show.</param>
-    public static FailureCard? For(AuthFailureKind? refusal, bool hasReading) => refusal switch
+    /// <param name="noAnswerCame">Whether the user's own connection can be the reason.</param>
+    public static FailureCard? For(AuthFailureKind? refusal, bool hasReading, bool noAnswerCame) => refusal switch
     {
         AuthFailureKind.RegionUnavailable => new(
             "\uF384", // NetworkOffline
@@ -92,7 +93,7 @@ public sealed record FailureCard(string Icon, string Title, string Message, bool
         _ => hasReading ? null : new(
             "\u26A0",
             "Unable to reach Claude",
-            "Check your connection. Retrying automatically.",
+            noAnswerCame ? "Check your connection. Retrying automatically." : "The app may need an update.",
             CanRetry: true, CanSignIn: false),
     };
 }
@@ -327,6 +328,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     private string _signInConfirmation = string.Empty;
     private AuthFailureKind? _refusal;
     private bool _isFailing;
+    private bool _noAnswerCame;
     private bool _isRequestRunning;
     private DateTimeOffset? _lastSuccessfulFetch;
     private IReadOnlyList<Account> _accounts = Array.Empty<Account>();
@@ -650,6 +652,13 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         set { if (_isFailing != value) { _isFailing = value; MaybeRefresh(); } }
     }
 
+    /// <inheritdoc cref="UsageService.NoAnswerCame"/>
+    public bool NoAnswerCame
+    {
+        get => _noAnswerCame;
+        set { if (_noAnswerCame != value) { _noAnswerCame = value; MaybeRefresh(); } }
+    }
+
     /// <inheritdoc cref="UsageService.IsRequestRunning"/>
     public bool IsRequestRunning
     {
@@ -843,7 +852,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         State = ResolveState(_loginState, _isAuthenticated, _latestReading?.Snapshot, _isFailing, _securityDataUnreadable);
         LoginErrorMessage = _loginState.Kind == LoginStateKind.Error ? _loginState.Message ?? string.Empty : string.Empty;
         var card = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed
-            ? FailureCard.For(_refusal, hasReading: State == FlyoutContentState.Authenticated)
+            ? FailureCard.For(_refusal, hasReading: State == FlyoutContentState.Authenticated, _noAnswerCame)
             : null;
         FailureCard = card is null ? null : card with { IsRetryEnabled = !_isRequestRunning };
 

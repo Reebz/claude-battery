@@ -100,7 +100,7 @@ public sealed class LoginWindowTests
     }
 
     [WpfFact]
-    public async Task ABrowserProcessThatEnds_IsReported_AndTheWindowCanStillShowTheCardAndClose()
+    public async Task TheBrowserHasItsNameOnceItIsUp_AndWhenItsProcessEnds_TheWindowCanStillShowTheCardAndClose()
     {
         // The only test here with a real browser. It opens no page, so it asks claude.ai nothing.
         var window = new LoginWindow();
@@ -109,11 +109,12 @@ public sealed class LoginWindowTests
         try
         {
             window.Show();
-            for (var i = 0; i < 300 && window.WebView.CoreWebView2 is null && !reported.Task.IsCompleted; i++)
+            for (var i = 0; i < 300 && window.UserAgent is null && !reported.Task.IsCompleted; i++)
             {
                 await Task.Delay(100);
             }
-            Assert.NotNull(window.WebView.CoreWebView2);
+            // Its name is known before it opens a page, so no session can be found without it.
+            Assert.StartsWith("Mozilla/5.0", window.UserAgent);
 
             using (var browser = Process.GetProcessById((int)window.WebView.CoreWebView2.BrowserProcessId))
             {

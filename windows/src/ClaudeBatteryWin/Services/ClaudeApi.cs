@@ -75,8 +75,8 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     /// <param name="cookieJar">The process-wide shared cookie container primed at the account
     /// activation boundary (U5). Must be the same instance the AccountStore primes, so cookie
     /// rotation and account switches are reflected here.</param>
-    /// <param name="userAgent">The WebView2 session User-Agent captured after the first
-    /// <c>NavigationCompleted</c> (U6) and handed in here. UA match is necessary (not sufficient)
+    /// <param name="userAgent">The WebView2 session User-Agent, read as soon as the sign-in
+    /// browser is up and handed in here. UA match is necessary (not sufficient)
     /// for Cloudflare; it must equal the login session's UA verbatim.</param>
     public ClaudeApi(CookieContainer cookieJar, string userAgent)
         : this(cookieJar, userAgent, CreateHandler)

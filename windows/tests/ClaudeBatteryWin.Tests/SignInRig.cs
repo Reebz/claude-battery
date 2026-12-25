@@ -143,7 +143,11 @@ internal sealed class FakeClaudeServer
             server.WhileConnecting?.Invoke(path);
             var sessionKey = SignInRig.SessionKeyIn(jar);
             // A real browser's name is stored as several values, one for each of its products.
-            server.Requests.Add((path, sessionKey, string.Join(" ", request.Headers.GetValues("User-Agent"))));
+            var userAgent = string.Join(" ", request.Headers.GetValues("User-Agent"));
+            lock (server.Requests) // a poll asks for the balance while the check after it asks about the entries
+            {
+                server.Requests.Add((path, sessionKey, userAgent));
+            }
             server.WhileAnswering?.Invoke(path);
             await Task.Yield(); // the caller has gone on by the time a real answer arrives
             if (server.Holds is { } held && held.Path == path)
@@ -195,7 +199,7 @@ internal sealed class SignInRig
     private readonly FlyoutViewModel _panel;
     private string _transportUserAgent;
 
-    /// What the last change in the poll's state led to.
+    /// What the changes in the poll's state led to.
     private Task _afterPoll = Task.CompletedTask;
 
     public FakeClaudeServer Server { get; } = new();
@@ -222,7 +226,7 @@ internal sealed class SignInRig
     /// The session and User-Agent polling would go out with, each time it was resumed.
     public List<(string? SessionKey, string UserAgent)> Resumes { get; } = new();
 
-    public SignInRig(AccountStore store, CookieContainer jar)
+    public SignInRig(AccountStore store, CookieContainer jar, TimeSpan? loginTimeout = null)
     {
         Store = store;
         _panel = new FlyoutViewModel(() => _clock.Now);
@@ -258,7 +262,7 @@ internal sealed class SignInRig
                 Usage.SwitchAccount(active.OrganizationId);
             }
         };
-        Manager = new AuthManager(api, store, new FakeLoginWebViewFactory(Window), Picker)
+        Manager = new AuthManager(api, store, new FakeLoginWebViewFactory(Window), Picker, loginTimeout)
         {
             OnTransportUserAgent = ua => UseUserAgent(ua ?? App.ResolveSeedUserAgent(store.ActiveAccount)),
             OnSuspendPolling = Usage.SuspendPollingAsync,
@@ -268,7 +272,7 @@ internal sealed class SignInRig
         Manager.OnAuthSuccess = () => UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
         Paste = new ManualSignIn(api, store) { OnSuspendPolling = Usage.SuspendPollingAsync, OnResumePolling = Resumed };
         _launchCheck = new LaunchOwnerCheck(api, store, Usage, Manager) { OnCorrected = () => Corrections++ };
-        Usage.StateChanged += (_, _) => _afterPoll = _launchCheck.RunAsync();
+        Usage.StateChanged += (_, _) => _afterPoll = Task.WhenAll(_afterPoll, _launchCheck.RunAsync());
     }
 
     /// <summary>
@@ -327,6 +331,7 @@ internal sealed class SignInRig
             _panel.LatestReading = Usage.LatestReading;
             _panel.Refusal = Usage.Refusal;
             _panel.IsFailing = Usage.IsFailing;
+            _panel.NoAnswerCame = Usage.NoAnswerCame;
             _panel.IsRequestRunning = Usage.IsRequestRunning;
         }
         return _panel;
@@ -384,7 +389,7 @@ internal sealed class SignInRig
     public async Task SignInThroughTheWindowAsync(string sessionKey)
     {
         Manager.PresentLogin();
-        Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), WindowUserAgent);
+        Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
         Window.Profile.Clear();
         Window.Profile.Add(AuthManagerTests.Cookie("sessionKey", sessionKey));
         Window.Profile.Add(AuthManagerTests.Cookie("cf_clearance", "cl-" + sessionKey));

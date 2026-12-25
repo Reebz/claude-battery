@@ -393,7 +393,7 @@ public sealed class OrgDiscoveryTests : IDisposable
             new[] { "sessionKey", "sessionKeyV2", "sessionKeyV3", "sessionKeyLC", "sessionKeyV3LC", "cf_clearance", "lastActiveOrg" }
                 .Select(name => AuthManagerTests.Cookie(name, "sk-DEAD")));
         rig.Manager.PresentLogin();
-        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), SignInRig.WindowUserAgent);
+        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
         // Behind the card of a blocked page the window goes on looking for a session.
         rig.Window.RaiseNavigationStarting("https://acme.okta.com/app/sso");
 
@@ -589,18 +589,38 @@ public sealed class OrgDiscoveryTests : IDisposable
             rig.Server.Requests.ToArray());
     }
 
+    [Fact]
+    public async Task ASessionSeenBeforeTheFirstPageHasLoaded_IsCheckedAndStoredUnderTheWindowsUserAgent()
+    {
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.Knows("sk-NEW", "new@example.com", "org-b");
+
+        rig.Manager.PresentLogin();
+        rig.Window.Profile.Add(AuthManagerTests.Cookie("sessionKey", "sk-NEW"));
+        rig.Window.CheckCookies();
+        await rig.Manager.LastDiscoveryTask!;
+
+        Assert.All(rig.Server.Requests, r => Assert.Equal(("sk-NEW", SignInRig.WindowUserAgent), (r.SessionKey, r.UserAgent)));
+        Assert.Equal(SignInRig.WindowUserAgent, Assert.Single(rig.Store.Accounts).UserAgent);
+    }
+
     [Theory]
     [InlineData("refused")]
     [InlineData("closed")]
+    [InlineData("timed out")]
     [InlineData("cancelled in the picker")]
     public async Task ASignInThatDoesNotFinish_LeavesPollingOnTheActiveAccountsCookiesAndUserAgent(string ending)
     {
         var store = NewStore();
         store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
-        var rig = new SignInRig(store, _jar);
+        var rig = new SignInRig(store, _jar, ending == "timed out" ? TimeSpan.FromMilliseconds(40) : null);
         if (ending != "refused")
         {
             rig.Server.Knows("sk-NEW", "new@example.com", "org-b", "org-c");
+        }
+        if (ending == "timed out")
+        {
+            rig.Server.WhileAnswering = path => rig.Server.Holds = (path, rig.Manager.LastTimeoutTask!);
         }
         if (ending == "closed")
         {
@@ -613,6 +633,66 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.All(rig.Resumes, resume => Assert.Equal(("sk-ALICE", "UA/Alice"), resume));
         Assert.Equal(ending == "cancelled in the picker", rig.Picker.WasAsked);
         Assert.Equal("sk-ALICE", Assert.Single(store.Accounts).SessionKey);
+    }
+
+    [Theory]
+    [InlineData("closed before there was a session")]
+    [InlineData("closed before there was a session, after an earlier sign-in that worked")]
+    [InlineData("timed out before there was a session")]
+    [InlineData("the browser did not start")]
+    [InlineData("closed at the question which organization to use")]
+    [InlineData("closed after a refused session")]
+    public async Task ASignInThatEndsWithTheActiveAccountsCookiesInPlace_LeavesThemAlone(string ending)
+    {
+        // Polling goes on meanwhile. Putting the stored cookies back would take away the ones a request is
+        // about to go out with, and the newer ones claude.ai has sent since they were stored.
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        var rig = new SignInRig(
+            store, _jar, ending.StartsWith("timed out", StringComparison.Ordinal) ? TimeSpan.FromMilliseconds(40) : null);
+        var signIn = Task.CompletedTask;
+        if (ending == "closed at the question which organization to use")
+        {
+            rig.Server.Knows("sk-NEW", "new@example.com", "org-b", "org-c");
+            rig.Picker.Gate = new TaskCompletionSource<Organization?>();
+            signIn = rig.SignInThroughTheWindowAsync("sk-NEW");
+            await rig.Picker.Asked;
+        }
+        else if (ending == "closed after a refused session")
+        {
+            await rig.SignInThroughTheWindowAsync("sk-NEW");
+            Assert.True(rig.Manager.LoginState.IsError);
+        }
+        else
+        {
+            if (ending.EndsWith("that worked", StringComparison.Ordinal))
+            {
+                rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+                await rig.SignInThroughTheWindowAsync("sk-ALICE");
+            }
+            rig.Manager.PresentLogin();
+        }
+        _jar.Add(new Cookie("__cf_bm", "from-the-last-poll", "/", ".claude.ai") { Secure = true });
+        var transports = 0;
+        rig.Manager.OnTransportUserAgent = _ => transports++;
+
+        switch (ending)
+        {
+            case "timed out before there was a session":
+                await rig.Manager.LastTimeoutTask!;
+                break;
+            case "the browser did not start":
+                rig.Window.RaiseInitFailed("Could not start the sign-in browser. Please try again.");
+                break;
+            default:
+                rig.Window.RaiseClosed();
+                break;
+        }
+        await signIn;
+
+        Assert.Equal("sk-ALICE", SignInRig.SessionKeyIn(_jar));
+        Assert.Equal("from-the-last-poll", _jar.GetCookies(new Uri("https://claude.ai"))["__cf_bm"]?.Value);
+        Assert.Equal(0, transports); // nor was the transport of a running poll replaced
     }
 
     [Theory]

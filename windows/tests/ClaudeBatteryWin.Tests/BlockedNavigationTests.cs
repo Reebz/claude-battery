@@ -113,11 +113,11 @@ public sealed class BlockedNavigationTests : IDisposable
     }
 
     private static void LoginPageLoads(SignInRig rig) =>
-        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), SignInRig.WindowUserAgent);
+        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
 
     /// WebView2 also reports the end of a navigation the app cancelled.
     private static void CancelledPageEnds(SignInRig rig) =>
-        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: null, pageLoaded: false);
+        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), pageLoaded: false);
 
     private static readonly string[] BobIsStored = { "org-b: bob@example.com with sk-BOB" };
 
@@ -190,8 +190,7 @@ public sealed class BlockedNavigationTests : IDisposable
         rig.Manager.PresentLogin();
         if (before != "nothing has loaded")
         {
-            rig.Window.RaiseNavigationCompleted(
-                Array.Empty<CapturedCookie>(), SignInRig.WindowUserAgent, pageLoaded: false);
+            rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), pageLoaded: false);
         }
 
         Assert.False(rig.Window.RaiseNavigationStarting("https://claude.com/product"));

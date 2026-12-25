@@ -9,7 +9,7 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// It waits for a good poll, because right after Windows starts the network is often not up yet, and a
 /// tray app may not start again for weeks. A session that was not reached is asked about again after the
-/// next good poll.
+/// next good poll, a few times.
 ///
 /// UI thread only, like the <see cref="AccountStore"/> it reads and writes.
 /// </summary>
@@ -20,9 +20,14 @@ internal sealed class LaunchOwnerCheck
     private readonly UsageService _usage;
     private readonly AuthManager _signInWindow;
 
-    /// The sessions stored when the first good poll came in, without those claude.ai has answered about.
+    /// Cloudflare can refuse an entry's old cookies every time, and requests it refuses can make it
+    /// stricter with this user. So after this many, a session is left for the next start of the app.
+    private const int MaxTries = 5;
+
+    /// The sessions stored when the first good poll came in, without those claude.ai has answered about, and
+    /// how often each was asked about. One that is given up stays in here, because nobody knows whose it is.
     /// Null before that poll.
-    private List<string>? _unanswered;
+    private Dictionary<string, int>? _unanswered;
 
     /// The good poll last seen. A failed poll leaves the time of the one before it in place.
     private DateTimeOffset? _lastGoodPoll;
@@ -67,16 +72,22 @@ internal sealed class LaunchOwnerCheck
         _isAsking = true;
         try
         {
-            _unanswered ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToList();
+            _unanswered ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToDictionary(key => key, _ => 0);
             var waiting = new List<(string SessionKey, string Email)>();
-            foreach (var sessionKey in _unanswered.ToList())
+            foreach (var (sessionKey, tries) in _unanswered.ToList())
             {
+                if (tries == MaxTries)
+                {
+                    continue;
+                }
+
                 // Looked up now, because the user can remove or repair an entry while another is asked about.
                 if (_store.Accounts.FirstOrDefault(a => a.SessionKey == sessionKey) is not { } entry)
                 {
                     continue;
                 }
 
+                _unanswered[sessionKey] = tries + 1;
                 var owner = await _api.GetSessionOwnerAsync(
                     sessionKey, CookiesToAskWith(entry), App.ResolveSeedUserAgent(entry), CancellationToken.None)
                     .ConfigureAwait(true);
@@ -119,7 +130,7 @@ internal sealed class LaunchOwnerCheck
     /// </summary>
     private bool TakesOverAnUncheckedEntry(string sessionKey, string email) => _store.Accounts.Any(own =>
         own.SessionKey != sessionKey
-        && _unanswered!.Contains(own.SessionKey)
+        && _unanswered!.ContainsKey(own.SessionKey)
         && AccountOwner.Compare(own, email) == OwnerMatch.Same
         && _store.Accounts.Any(a => a.SessionKey == sessionKey && a.OrganizationId == own.OrganizationId));
 

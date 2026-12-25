@@ -648,10 +648,12 @@ public sealed class UsageServiceTests : IDisposable
     [InlineData("404 not_found_error", "plan", true, NotVisible, false, true, "!")]
     [InlineData("404 not_found_error", "plan", false, NotVisible, false, true, "!")]
     [InlineData("500", "plan", true, null, false, false, "battery")]
-    [InlineData("500", "plan", false, Unreachable, true, false, "!")]
-    [InlineData("200 web page", "plan", false, Unreachable, true, false, "!")]
+    [InlineData("500", "plan", false, Unusable, true, false, "!")]
+    [InlineData("200 web page", "plan", false, Unusable, true, false, "!")]
     [InlineData("no connection", "plan", true, null, false, false, "battery")]
-    [InlineData("no connection", "plan", false, Unreachable, true, false, "!")]
+    [InlineData("no connection", "plan", false, NoAnswer, true, false, "!")]
+    [InlineData("timeout", "plan", false, NoAnswer, true, false, "!")]
+    [InlineData("403 cut off", "plan", false, NoAnswer, true, false, "!")]
     public async Task EachFailedAnswer_ShowsItsCardAndItsIcon(
         string answer, string organization, bool afterAReading, string? card, bool offersRetry, bool offersSignIn, string icon)
     {
@@ -681,7 +683,9 @@ public sealed class UsageServiceTests : IDisposable
     private const string Expired = "Session expired / Please sign in again to continue.";
     private const string NotVisible = "This sign-in can no longer see this organization / "
         + "Sign in again if you still belong to it, or remove this account in Settings.";
-    private const string Unreachable = "Unable to reach Claude / Check your connection. Retrying automatically.";
+    /// claude.ai answered with an error or something unreadable, so the user's connection works.
+    private const string Unusable = "Unable to reach Claude / The app may need an update.";
+    private const string NoAnswer = "Unable to reach Claude / Check your connection. Retrying automatically.";
 
     private static string? CardOn(FlyoutViewModel panel) =>
         panel.FailureCard is { } card ? $"{card.Title} / {card.Message}" : null;
@@ -973,13 +977,34 @@ public sealed class UsageServiceTests : IDisposable
 
         await rig.RunScheduledPollAsync();
         await rig.RunScheduledPollAsync();
-        Assert.Equal((Unreachable, "!", 1), (CardOn(rig.Panel()), rig.Icon(), published));
+        Assert.Equal((NoAnswer, "!", 1), (CardOn(rig.Panel()), rig.Icon(), published));
         Assert.Equal(0, rig.Usage.ConsecutiveFailures); // the wait does not grow for this
         Assert.Empty(rig.Server.Requests);
 
         rig.Network.IsAvailable = true;
         await rig.RunScheduledPollAsync();
         Assert.Equal((FlyoutContentState.Authenticated, "battery"), (rig.Panel().State, rig.Icon()));
+    }
+
+    [Fact]
+    public async Task TheCardAsksToCheckTheConnection_OnlyWhileThatCanBeTheReason()
+    {
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, "500");
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(Unusable, CardOn(rig.Panel()));
+
+        rig.Network.IsAvailable = false;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(Unusable, CardOn(rig.Panel()));
+        var published = 0;
+        rig.Usage.StateChanged += (_, _) => published++;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((NoAnswer, 1), (CardOn(rig.Panel()), published));
+
+        rig.Network.IsAvailable = true;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(Unusable, CardOn(rig.Panel()));
     }
 
     [Fact]

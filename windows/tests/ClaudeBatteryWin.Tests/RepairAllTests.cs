@@ -159,7 +159,7 @@ public sealed class RepairAllTests : IDisposable
         var (manager, web, _, _, _) = NewManagerOn(store, api);
 
         manager.PresentLogin();
-        web.RaiseNavigationCompleted(new[] { AuthManagerTests.Cookie("__cf_bm", "cf-new") }, ua: "UA/WebView2");
+        web.UserAgent = "UA/WebView2";
         web.RaiseCookiesObserved(FreshCookies());
         await manager.LastDiscoveryTask!;
 
@@ -179,7 +179,7 @@ public sealed class RepairAllTests : IDisposable
         picker.Choice = Org("org-team");
 
         manager.PresentLogin();
-        web.RaiseNavigationCompleted(new[] { AuthManagerTests.Cookie("__cf_bm", "cf-new") }, ua: "UA/WebView2");
+        web.UserAgent = "UA/WebView2";
         web.RaiseCookiesObserved(FreshCookies());
         await manager.LastDiscoveryTask!;
 

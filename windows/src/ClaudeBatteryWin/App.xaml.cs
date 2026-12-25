@@ -295,7 +295,7 @@ public partial class App : Application
         _accountStore = new AccountStore(_cookieJar, _secretStore);
 
         // The outbound UA must equal the WebView2 session UA verbatim (necessary, not sufficient,
-        // for Cloudflare). It is captured after the first login NavigationCompleted (U6) and swapped
+        // for Cloudflare). It is read as soon as the sign-in window's browser is up and swapped
         // in via RebuildApiWithUserAgent. The transport is wrapped in a SwappableClaudeApi so the
         // UsageService/ManualSignIn can hold ONE reference while the inner transport is replaced on
         // login (without modifying those units). Until a login happens this session, the inner is a
@@ -1074,6 +1074,7 @@ public partial class App : Application
                 _flyoutViewModel.LatestReading = svc.LatestReading;
                 _flyoutViewModel.Refusal = svc.Refusal;
                 _flyoutViewModel.IsFailing = svc.IsFailing;
+                _flyoutViewModel.NoAnswerCame = svc.NoAnswerCame;
                 _flyoutViewModel.IsRequestRunning = svc.IsRequestRunning;
                 _flyoutViewModel.LastSuccessfulFetch = svc.LastSuccessfulFetch;
             }

@@ -78,9 +78,6 @@ public sealed class UsageService : IDisposable
     /// Polls in a row that were skipped because there was no network. Guarded by _gate.
     private int _skippedPolls;
 
-    /// Whether the last failure came without an HTTP answer. Guarded by _gate.
-    private bool _unanswered;
-
     /// When the timer will start the next poll. Null while it is not set: a poll is running, a sign-in
     /// holds polling, the session has ended or there is no account. Guarded by _gate.
     private DateTimeOffset? _nextPollAt;
@@ -223,6 +220,12 @@ public sealed class UsageService : IDisposable
     public bool IsFailing { get; private set; }
 
     /// <summary>
+    /// Whether the last failure came without any HTTP answer, or because there was no network. Only then can
+    /// the user's own connection be the reason.
+    /// </summary>
+    public bool NoAnswerCame { get; private set; }
+
+    /// <summary>
     /// True while a usage request is out. Asking again would do nothing until it ends, so Retry Now is off.
     /// </summary>
     public bool IsRequestRunning { get; private set; }
@@ -244,7 +247,7 @@ public sealed class UsageService : IDisposable
         get
         {
             if (ConsecutiveFailures < Constants.StaleFailureThreshold) return Constants.BaseInterval;
-            if (ConsecutiveFailures < Constants.BackoffThreshold2 || _unanswered) return Constants.BackoffInterval1;
+            if (ConsecutiveFailures < Constants.BackoffThreshold2 || NoAnswerCame) return Constants.BackoffInterval1;
             if (ConsecutiveFailures < Constants.ErrorFailureThreshold) return Constants.BackoffInterval2;
             return Constants.MaxBackoffInterval;
         }
@@ -951,7 +954,7 @@ public sealed class UsageService : IDisposable
             }
             if (counted) ConsecutiveFailures++;
             IsFailing = true;
-            _unanswered = !answered;
+            NoAnswerCame = !answered;
             IsRequestRunning = false;
 
             // A region or Cloudflare block comes before anybody looks at the session, and a server error
@@ -977,11 +980,12 @@ public sealed class UsageService : IDisposable
                 || IsSupersededGeneration(dispatchGeneration)
                 || IsSupersededBySignIn(dispatchSuspendEpoch)
                 || ++_skippedPolls < 2
-                || IsFailing)
+                || (IsFailing && NoAnswerCame))
             {
                 return;
             }
             IsFailing = true;
+            NoAnswerCame = true;
         }
         RaiseStateChanged();
     }

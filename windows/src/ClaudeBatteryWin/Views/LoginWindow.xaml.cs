@@ -35,8 +35,8 @@ namespace ClaudeBatteryWin.Views;
 /// WebView2 control outside a visual tree never finishes initialising. It gets its OWN
 /// <c>NavigationStarting</c> handler enforcing the popup allowlist so it cannot wander after the
 /// bootstrap, and it is torn down when the page calls <c>window.close()</c> or the user closes it.</item>
-/// <item><b>UA capture.</b> After the first <c>NavigationCompleted</c>, the session UA is read from
-/// <c>CoreWebView2.Settings.UserAgent</c> and handed up for the U3 outbound poll UA.</item>
+/// <item><b>UA capture.</b> As soon as the browser is up, before any page is opened, the session UA is
+/// read from <c>CoreWebView2.Settings.UserAgent</c> and handed up for the app's own requests.</item>
 /// </list>
 ///
 /// The <see cref="AuthManager"/> drives the overlay surfaces (signing-in / error) via
@@ -65,8 +65,10 @@ public partial class LoginWindow : Window, ILoginWebView
     // hold the popup's cookies where the main view's CookieManager cannot see them.
     private CoreWebView2ControllerOptions? _controllerOptions;
     private OAuthPopupWindow? _popup;
-    private bool _hasCapturedUserAgent;
     private bool _disposed;
+
+    /// <inheritdoc />
+    public string? UserAgent { get; private set; }
 
     public event Func<string, bool>? NavigationStarting;
     public event Action<NavigationCompletedInfo>? NavigationCompleted;
@@ -232,6 +234,8 @@ public partial class LoginWindow : Window, ILoginWebView
             await WebView.EnsureCoreWebView2Async(_environment, _controllerOptions).ConfigureAwait(true);
 
             var core = WebView.CoreWebView2;
+            // Kept here, because once the browser process has ended nothing can be asked of the core.
+            UserAgent = core.Settings.UserAgent;
             core.NavigationStarting += OnCoreNavigationStarting;
             core.NavigationCompleted += OnCoreNavigationCompleted;
             core.HistoryChanged += OnCoreHistoryChanged;
@@ -393,21 +397,10 @@ public partial class LoginWindow : Window, ILoginWebView
         // async void: a COM throw escaping here would crash the process mid-login, so guard fully (U7).
         try
         {
-            string? ua = null;
-            if (!_hasCapturedUserAgent && WebView.CoreWebView2 is { } core)
-            {
-                ua = core.Settings.UserAgent;
-                if (!string.IsNullOrEmpty(ua))
-                {
-                    _hasCapturedUserAgent = true;
-                }
-            }
-
             var pageLoaded = e.IsSuccess
                 && WebView.CoreWebView2?.Source.StartsWith("about:", StringComparison.Ordinal) == false;
             var cookies = await ReadCookiesAsync().ConfigureAwait(true);
-            NavigationCompleted?.Invoke(
-                new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua, PageLoaded = pageLoaded });
+            NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, PageLoaded = pageLoaded });
         }
         catch (Exception ex)
         {

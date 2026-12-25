@@ -66,7 +66,7 @@ public sealed class AuthManagerTests : IDisposable
         Assert.Equal(LoginStateKind.Idle, manager.LoginState.Kind);
 
         // First navigation: no session cookie yet (still on the login page).
-        web.RaiseNavigationCompleted(new[] { Cookie("__cf_bm", "cf"), }, ua: "UA/Test");
+        web.RaiseNavigationCompleted(new[] { Cookie("__cf_bm", "cf"), });
         Assert.False(manager.HasCapturedSession);
 
         // SPA route change after auth: the HttpOnly sessionKey now appears. HistoryChanged is the
@@ -176,11 +176,11 @@ public sealed class AuthManagerTests : IDisposable
         Assert.NotNull(first);
 
         // Each navigation re-arms: a fresh timeout task supersedes the prior one (which is cancelled).
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "UA/Test");
+        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
         var second = manager.LastTimeoutTask;
         Assert.NotSame(first, second);
 
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "UA/Test");
+        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
         var third = manager.LastTimeoutTask;
         Assert.NotSame(second, third);
     }
@@ -325,33 +325,15 @@ public sealed class AuthManagerTests : IDisposable
     // ---- UA capture ----------------------------------------------------------------------------
 
     [Fact]
-    public void UserAgent_CapturedOnceAfterFirstNavigationCompleted()
-    {
-        var (manager, web, _, _, _) = NewManager();
-        manager.PresentLogin();
-        Assert.Null(manager.CapturedUserAgent);
-
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "Mozilla/5.0 Edge/Test");
-        Assert.Equal("Mozilla/5.0 Edge/Test", manager.CapturedUserAgent);
-
-        // A later navigation with a different UA does not overwrite the first captured one.
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "Mozilla/5.0 Other");
-        Assert.Equal("Mozilla/5.0 Edge/Test", manager.CapturedUserAgent);
-    }
-
-    [Fact]
     public async Task UserAgent_CapturedAtLogin_IsPersistedOnTheAccount()
     {
-        // R1 capture->persist: the session UA captured at NavigationCompleted must ride through
-        // UpsertAccount onto the stored account, so a later cold start can seed the poll transport
-        // with it (U1/U2). CapturedUserAgent is set ONLY by NavigationCompleted - a cookies-only
-        // capture never sets a UA - so seed it via a navigation first, THEN drive discovery via the
-        // SPA history-changed sessionKey (the nav-then-history idiom).
+        // The window's own UA must ride through UpsertAccount onto the stored account, so a later cold
+        // start can seed the poll transport with it.
         var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") } };
         var (manager, web, _, _, store) = NewManager(api);
         manager.PresentLogin();
 
-        web.RaiseNavigationCompleted(new[] { Cookie("__cf_bm", "cf") }, ua: "UA/Test");
+        web.UserAgent = "UA/Test";
         web.RaiseHistoryChanged(new[] { Cookie("sessionKey", "sk-live"), Cookie("__cf_bm", "cf") });
         await manager.LastDiscoveryTask!;
 
@@ -559,6 +541,9 @@ internal sealed class FakeLoginWebView : ILoginWebView
     public bool PollingStarted { get; private set; }
     public string? LastNavigatedUrl { get; private set; }
 
+    /// The browser is up from the start, and with it its own name.
+    public string? UserAgent { get; set; } = SignInRig.WindowUserAgent;
+
     public event Func<string, bool>? NavigationStarting;
     public event Action<NavigationCompletedInfo>? NavigationCompleted;
     public event Action<IReadOnlyList<CapturedCookie>>? HistoryChanged;
@@ -641,9 +626,8 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public bool RaiseNavigationStarting(string url) => NavigationStarting!.Invoke(url);
 
-    public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, string? ua, bool pageLoaded = true) =>
-        NavigationCompleted?.Invoke(
-            new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua, PageLoaded = pageLoaded });
+    public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, bool pageLoaded = true) =>
+        NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, PageLoaded = pageLoaded });
 
     public void RaiseHistoryChanged(IReadOnlyList<CapturedCookie> cookies) => HistoryChanged?.Invoke(cookies);
 

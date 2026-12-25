@@ -433,10 +433,8 @@ public sealed class AccountStoreTests : IDisposable
     public void DuplicateOrg_Reauth_WithNullUserAgent_PreservesExistingUserAgent()
     {
         // The other half of the coalesce guard (`account.UserAgent ?? existing.UserAgent`): a
-        // re-auth that captured NO UA - reachable, since capture can complete via cookie/history
-        // events before any NavigationCompleted sets CapturedUserAgent - must never clobber a
-        // known-good persisted UA to null. (Empty string cannot reach here: AuthManager captures a
-        // UA only through a !string.IsNullOrEmpty gate.)
+        // re-auth that brings NO UA, as a paste does, must never clobber a known-good persisted UA to
+        // null. (Empty string cannot reach here: AuthManager takes an empty UA for none.)
         var store = NewStore(new CookieContainer());
         store.UpsertAccount(new Account
         {

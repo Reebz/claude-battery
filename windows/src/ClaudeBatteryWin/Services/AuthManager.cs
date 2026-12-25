@@ -84,6 +84,9 @@ public sealed class AuthManager
     /// comes before that is about a page, so a session that turns up later is still worth taking.
     private bool _sessionTried;
 
+    /// This sign-in's cookies are in the shared jar, in the place of the active account's.
+    private bool _hasSharedJar;
+
     /// The last session taken from this window was refused, or it reaches no Claude plan. Try again then
     /// has to start without it.
     private bool _sessionUseless;
@@ -168,10 +171,9 @@ public sealed class AuthManager
     public Action<string?>? OnTransportUserAgent { get; set; }
 
     /// <summary>
-    /// The WebView2 session User-Agent, read from <c>CoreWebView2.Settings.UserAgent</c> after the
-    /// first <c>NavigationCompleted</c> and asserted non-empty. Handed to U3's <see cref="ClaudeApi"/>
-    /// so the outbound poll UA equals the login session UA verbatim (necessary, not sufficient, for
-    /// Cloudflare). Null until the first navigation completes.
+    /// The User-Agent of the sign-in window's browser, taken from it together with the session. Every
+    /// request of the sign-in carries it, and so do the polls of the account it ends in, verbatim
+    /// (necessary, not sufficient, for Cloudflare). Null until a session was captured.
     /// </summary>
     public string? CapturedUserAgent { get; private set; }
 
@@ -610,6 +612,7 @@ public sealed class AuthManager
         _pageLoaded = false;
         _sessionTried = false;
         _sessionUseless = false;
+        _hasSharedJar = false;
 
         var webView = _loginWebViewFactory.Create();
         _loginWebView = webView;
@@ -1063,13 +1066,6 @@ public sealed class AuthManager
 
     private void OnNavigationCompleted(NavigationCompletedInfo info)
     {
-        // Capture the WebView2 UA exactly once, after the first completed navigation. Asserted
-        // non-empty: an empty UA would make the U3 poll's UA-match impossible.
-        if (CapturedUserAgent is null && !string.IsNullOrEmpty(info.UserAgent))
-        {
-            CapturedUserAgent = info.UserAgent;
-        }
-
         _pageLoaded |= info.PageLoaded;
 
         // Check cookies on every page load and reset the inactivity timeout (proves the user is
@@ -1210,6 +1206,7 @@ public sealed class AuthManager
                 .Where(c => IsClaudeCookieDomain(c.Domain))
                 .Select(c => $"{c.Name}={c.Value}"));
         _pendingCookieHeader = string.IsNullOrEmpty(header) ? null : header;
+        CapturedUserAgent = _loginWebView?.UserAgent is { Length: > 0 } userAgent ? userAgent : null;
 
         LoginState = LoginState.SigningIn;
         DebugLog("Session cookie captured");
@@ -1264,6 +1261,7 @@ public sealed class AuthManager
             // Only now is nothing else using the jar: the poll just waited for could still write a
             // cookie of the active account into it. The User-Agent goes with the cookies, because
             // Cloudflare ties them to the browser they were issued to.
+            _hasSharedJar = true;
             _accountStore.PrimeCookies(sessionKey, _pendingCookieHeader);
             if (CapturedUserAgent is { Length: > 0 } userAgent)
             {
@@ -1278,9 +1276,17 @@ public sealed class AuthManager
         }
     }
 
-    /// Puts the active account's cookies and its User-Agent back after a sign-in took their place.
+    /// Puts the active account's cookies and its User-Agent back after this sign-in took their place. When
+    /// it did not, or gave them back already, a poll can be running: it would lose the cookies it is about
+    /// to go out with, and the newer ones claude.ai has sent since they were stored.
     private void RestoreActiveSession()
     {
+        if (!_hasSharedJar)
+        {
+            return;
+        }
+
+        _hasSharedJar = false;
         _accountStore.RestoreActiveCookies();
         OnTransportUserAgent?.Invoke(null);
     }
@@ -1443,7 +1449,7 @@ public sealed class AuthManager
                 OrganizationName = chosenOrg.DisplayName,
                 AllCookieHeader = _pendingCookieHeader,
                 // Persist the session UA so a cold-start restore seeds the poll transport with the same
-                // UA the login captured (U1/U2). Null until the first NavigationCompleted captures it.
+                // UA the login captured.
                 UserAgent = CapturedUserAgent,
                 // A brand-new account takes its plan straight from the organization that was just
                 // fetched; an account that already existed is refreshed through UpdatePlan below, which
@@ -1605,13 +1611,10 @@ public sealed record CapturedCookie
     public bool IsHttpOnly { get; init; }
 }
 
-/// <summary>Payload of a completed navigation: the cookie snapshot plus the session UA to capture.</summary>
+/// <summary>Payload of a completed navigation: the cookie snapshot, and whether a page is up.</summary>
 public sealed record NavigationCompletedInfo
 {
     public required IReadOnlyList<CapturedCookie> Cookies { get; init; }
-
-    /// The WebView2 session User-Agent (<c>CoreWebView2.Settings.UserAgent</c>), captured once.
-    public string? UserAgent { get; init; }
 
     /// Whether this put a page on screen. WebView2 also reports the end of a navigation that failed or
     /// that the app cancelled, and of the blank page a browser starts with.
@@ -1670,6 +1673,9 @@ public sealed record NewWindowDecision
 /// </summary>
 public interface ILoginWebView : IDisposable
 {
+    /// The browser's own User-Agent. Null until the browser has started, and no cookie can be read before.
+    string? UserAgent { get; }
+
     /// Show the login window.
     void Show();
 
@@ -1698,7 +1704,7 @@ public interface ILoginWebView : IDisposable
     /// </summary>
     event Func<string, bool> NavigationStarting;
 
-    /// A navigation completed: cookie snapshot + the session UA to capture once.
+    /// A navigation completed: cookie snapshot.
     event Action<NavigationCompletedInfo> NavigationCompleted;
 
     /// An SPA route change (no full navigation): cookie snapshot.
