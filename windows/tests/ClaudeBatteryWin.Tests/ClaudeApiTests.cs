@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -677,6 +678,33 @@ public class ClaudeApiTests
     }
 
     // --- Cancellation honored ------------------------------------------------------------------
+
+    [Fact]
+    public async Task AnAnswerThatComesAfterACancel_IsDisposed()
+    {
+        // Windows can still be looking for a proxy when the user closes the window. A cancel does not end that
+        // search, and the request goes on after it.
+        var searching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var found = new ManualResetEventSlim();
+        using var body = new MemoryStream(Encoding.UTF8.GetBytes("{}"));
+        using var client = new HttpClient(new CapturingHandler(_ =>
+        {
+            searching.SetResult();
+            found.Wait(TimeSpan.FromSeconds(5));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) };
+        }));
+        var api = new ClaudeApi(client, TestUserAgent);
+        using var cts = new CancellationTokenSource();
+
+        var call = api.GetUsageAsync("org-1", cts.Token);
+        await searching.Task;
+        cts.Cancel();
+        Assert.False(call.IsCompleted);
+        found.Set();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.False(body.CanRead);
+    }
 
     [Fact]
     public async Task GetUsageAsync_CanceledToken_ThrowsOperationCanceled()

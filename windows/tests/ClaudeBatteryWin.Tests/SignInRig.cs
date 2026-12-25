@@ -45,7 +45,21 @@ internal sealed class FakeClaudeServer
     public Dictionary<string, string> UsageOf { get; } = new();
 
     /// Holds back the answers to one path, and lets the others through.
-    public (string Path, Task Until)? Holds { get; set; }
+    public (string Path, Task Until)? Holds
+    {
+        get => _holds;
+        set
+        {
+            _held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _holds = value;
+        }
+    }
+
+    private (string Path, Task Until)? _holds;
+    private TaskCompletionSource _held = new();
+
+    /// Ends once <see cref="Holds"/> has an answer to hold back.
+    public Task Held => _held.Task;
 
     /// When set, Cloudflare stops every request that does not carry this cf_clearance cookie, or that
     /// carries a __cf_bm.
@@ -160,6 +174,7 @@ internal sealed class FakeClaudeServer
             await Task.Yield(); // the caller has gone on by the time a real answer arrives
             if (server.Holds is { } held && held.Path == path)
             {
+                server._held.TrySetResult();
                 await held.Until;
             }
             // Replacing a transport cuts off whatever is still running on it.
@@ -299,12 +314,13 @@ internal sealed class SignInRig
 
     /// <summary>
     /// The next poll. Answers once the poll is over and hands back what it led to, which can still be
-    /// waiting for claude.ai.
+    /// waiting for an answer that claude.ai holds back.
     /// </summary>
     public async Task<Task> StartPollAsync()
     {
         _clock.Advance(TimeSpan.FromMinutes(2));
         await Usage.PollUsageAsync(CancellationToken.None);
+        await Task.WhenAny(_afterPoll, Server.Held); // that request leaves on a thread of its own
         return _afterPoll;
     }
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -1443,6 +1444,61 @@ public sealed class UsageServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task APollThatTakesItsTimeBeforeItsRequest_DoesNotHoldUpTheApp()
+    {
+        // The request itself starts on another thread. Everything the poll does before that is meant here, such
+        // as asking Windows for the network, or a transport that has something to do first.
+        var preparing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var ready = new ManualResetEventSlim();
+        var api = new FakeApi
+        {
+            BeforeTheRequest = () =>
+            {
+                preparing.TrySetResult();
+                ready.Wait();
+            },
+        };
+        var clock = new FakeClock();
+        using var service = new UsageService(api, new FakeNetwork { IsAvailable = true }, clock);
+        service.StartPolling(Org);
+        var poll = Task.Run(clock.Fire);
+        await preparing.Task;
+
+        try
+        {
+            await Task.Run(() => service.SwitchAccount("org-2")).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            ready.Set();
+        }
+        await poll;
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public void WhileWindowsLooksForAProxy_TheAppDoesNotHangOnTheRequestsOfASignIn(string route)
+    {
+        // Each of them starts with that search. Here it lasts until the UI thread has taken another turn. In
+        // Bob's organization there is an entry nobody is named on, so claude.ai is asked about that one too.
+        var rig = Launch(Alice(Plan), SignInRig.Stored("Account 2", "sk-OLD", "org-b"));
+        rig.Server.Knows("sk-OLD", "bob@example.com", "org-b");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        var ui = new DispatcherTurns();
+        var searches = new ConcurrentQueue<(string Path, bool AppAnswered)>();
+        rig.Server.WhileConnecting = path => searches.Enqueue((path, ui.TakesAnotherTurn(TimeSpan.FromSeconds(5))));
+
+        var signIn = Task.CompletedTask;
+        ui.Run(() => signIn = rig.SignInAsync(route, "sk-BOB"));
+        ui.RunUntil(signIn);
+
+        Assert.True(rig.SignedIn);
+        Assert.Equal(
+            new[] { ("/api/organizations", true), ("/api/account", true), ("/api/account", true) }, searches);
+    }
+
+    [Fact]
     public async Task ARetryThatIsCutOffWithoutAnAnswer_LeavesRetryNowOn()
     {
         // The computer wakes up and drops the request that was out, and the network is not back yet.
@@ -2548,9 +2604,13 @@ internal sealed class FakeApi : IClaudeApi
     /// When true, throws so the service classifies a returned-body resolution failure as hard.
     public bool ThrowResolverFailure { get; set; }
 
+    /// What the transport does on the caller's thread, before it gives back a task.
+    public Action? BeforeTheRequest { get; set; }
+
     public async Task<UsageApiResponse> GetUsageAsync(string organizationId, CancellationToken cancellationToken)
     {
         UsageCallCount++;
+        BeforeTheRequest?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
         await Task.Yield(); // the caller has gone on by the time a real answer arrives
         if (ThrowResolverFailure) throw new ResolverFailureSignal();

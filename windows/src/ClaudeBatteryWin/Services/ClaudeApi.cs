@@ -416,8 +416,12 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
         var timeoutToken = timeoutCts.Token;
 
-        using var response = await _httpClient
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutToken)
+        // Never on the caller's thread, which can be the UI thread: a request starts with Windows looking for a
+        // proxy, and that can take seconds and freezes every window meanwhile. A cancel does not end the search.
+        // This waits for it all the same, so that an answer that still comes is disposed here and no request
+        // outlives its call.
+        using var response = await Task.Run(
+            () => _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutToken), timeoutToken)
             .ConfigureAwait(false);
 
         var status = (int)response.StatusCode;

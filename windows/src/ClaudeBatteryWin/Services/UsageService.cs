@@ -554,8 +554,8 @@ public sealed class UsageService : IDisposable
             _nextPollAt = null;
             previous = _currentPoll;
             token = _pollCts?.Token ?? CancellationToken.None;
-            // Never here under the lock: a request starts with Windows looking for a proxy, which can take
-            // seconds, and the UI thread needs the lock to open another account or start a sign-in.
+            // Never here under the lock, which the UI thread needs to open another account or start a sign-in.
+            // Before its request a poll asks Windows for the network and can write a line to the log.
             _currentPoll = Task.Run(() => ChainAsync(previous, token));
         }
         // Re-arm after the chained poll completes, matching the Mac sequencing. Awaiting the

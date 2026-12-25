@@ -48,6 +48,18 @@ internal sealed class DispatcherTurns
         }
     }
 
+    /// Adds a turn, from any thread.
+    public void Post(Action turn) => _waiting.Add(turn);
+
+    /// Whether the thread takes another turn within this time, asked from work that is still going on. It takes
+    /// none while one of its turns does that work itself or waits for it.
+    public bool TakesAnotherTurn(TimeSpan within)
+    {
+        var taken = new ManualResetEventSlim();
+        Post(taken.Set);
+        return taken.Wait(within);
+    }
+
     private sealed class Turn(BlockingCollection<Action> waiting) : SynchronizationContext
     {
         public override void Post(SendOrPostCallback d, object? state) => waiting.Add(() => d(state));

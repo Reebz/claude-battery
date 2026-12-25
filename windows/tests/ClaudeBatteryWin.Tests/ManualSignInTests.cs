@@ -902,11 +902,12 @@ public sealed class ManualSignInTests : IDisposable
         var rig = new SignInRig(store, jar);
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
         rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
+        var ui = new DispatcherTurns(); // both write to the store, which only the UI thread may do
         Task<ManualSignInResult>? paste = null;
         void PasteCats(string path)
         {
             rig.Server.WhileConnecting = rig.Server.WhileAnswering = null;
-            paste = rig.Paste.SignInAsync("sessionKey=sk-CAT; __cf_bm=cf");
+            ui.Post(() => paste = rig.Paste.SignInAsync("sessionKey=sk-CAT; __cf_bm=cf"));
         }
         if (moment == "connecting")
         {
@@ -917,7 +918,10 @@ public sealed class ManualSignInTests : IDisposable
             rig.Server.WhileAnswering = PasteCats;
         }
 
-        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        var window = Task.CompletedTask;
+        ui.Run(() => window = rig.SignInThroughTheWindowAsync("sk-BOB"));
+        ui.RunUntil(window);
+        ui.RunUntil(paste!);
 
         Assert.Equal(ManualSignInResult.ResultKind.Success, (await paste!).Kind);
         Assert.Equal(
@@ -1023,12 +1027,16 @@ public sealed class ManualSignInTests : IDisposable
                 rig.ChangeAccountsWhileChecking("switch", "answered");
                 break;
             case "somebody is signing in through the window meanwhile":
+                var ui = new DispatcherTurns(); // both write to the store, which only the UI thread may do
                 rig.Server.WhileAnswering = _ =>
                 {
                     rig.Server.WhileAnswering = null;
-                    paste = PasteBobs();
+                    ui.Post(() => paste = PasteBobs());
                 };
-                await rig.SignInThroughTheWindowAsync("sk-DAN");
+                var window = Task.CompletedTask;
+                ui.Run(() => window = rig.SignInThroughTheWindowAsync("sk-DAN"));
+                ui.RunUntil(window);
+                ui.RunUntil(paste!);
                 break;
         }
 
