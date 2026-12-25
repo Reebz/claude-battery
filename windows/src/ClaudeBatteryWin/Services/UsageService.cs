@@ -554,7 +554,9 @@ public sealed class UsageService : IDisposable
             _nextPollAt = null;
             previous = _currentPoll;
             token = _pollCts?.Token ?? CancellationToken.None;
-            _currentPoll = ChainAsync(previous, token);
+            // Never here under the lock: a request starts with Windows looking for a proxy, which can take
+            // seconds, and the UI thread needs the lock to open another account or start a sign-in.
+            _currentPoll = Task.Run(() => ChainAsync(previous, token));
         }
         // Re-arm after the chained poll completes, matching the Mac sequencing. Awaiting the
         // previous task before the next poll prevents the dropped-poll race the Mac documents. The
@@ -1055,19 +1057,15 @@ public sealed class UsageService : IDisposable
         => BringNextPollForward(TimeSpan.FromSeconds(5), sinceLastRequest: TimeSpan.FromSeconds(60));
 
     /// <summary>
-    /// Move the next poll forward when the last one failed. The timer is only ever set for an earlier time,
-    /// so a burst of calls sends one request, and a stream of them can neither put it off nor send many.
+    /// Move the next poll forward when the last one failed. One that is still to come only ever gets an earlier
+    /// time, so a burst of calls sends one request, and a stream of them can neither put it off nor send many.
     /// Polling is not restarted for this: that also answers a wake, where the next failure is not counted,
     /// and the waits would never grow for a user who keeps opening the panel.
     /// </summary>
     private void BringNextPollForward(TimeSpan delay, TimeSpan sinceLastRequest)
     {
-        // Asked before the lock is taken: a poll starts its request inside it, and that can take seconds
-        // where Windows first looks for a proxy. The panel has to open meanwhile.
-        if (IsRequestRunning || !IsFailing) return;
-
         // Without a network nothing would be sent, and each try would write the same line to the log again.
-        if (!_network.IsAvailable) return;
+        if (!IsFailing || !_network.IsAvailable) return;
 
         lock (_gate)
         {
@@ -1075,7 +1073,12 @@ public sealed class UsageService : IDisposable
 
             var wait = WaitAfterLastRequest(sinceLastRequest);
             if (wait < delay) wait = delay;
-            if (_clock.Uptime + wait < planned) SetTimer(wait);
+
+            // Its time can pass without a call, because a timer stands still while the PC sleeps and the uptime
+            // does not. It then still waits for as long as it had left. A call that is only some milliseconds
+            // late is on its way.
+            var isOverdue = _clock.Uptime - planned > TimeSpan.FromSeconds(1);
+            if (isOverdue || _clock.Uptime + wait < planned) SetTimer(wait);
         }
     }
 
@@ -1165,10 +1168,11 @@ public interface ISchedulerClock
     /// What the PC's clock says. It jumps when Windows or the user sets it.
     DateTimeOffset Now { get; }
 
-    /// How long the PC has been on. Waits go by this, because it only ever moves on.
+    /// How long the PC has been on, including the time it slept. Waits go by this, because it only ever moves on.
     TimeSpan Uptime { get; }
 
-    /// Arm a single fire after <paramref name="delay"/>. Replaces any prior pending fire.
+    /// Arm a single fire after <paramref name="delay"/>, not counting time the PC sleeps. Replaces any prior
+    /// pending fire.
     void Arm(TimeSpan delay, Action onFire);
 
     /// Cancel any pending fire.

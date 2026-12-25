@@ -314,6 +314,9 @@ internal sealed class SignInRig
     /// Windows, or the user, sets the PC's clock. No time passes.
     public void SetPcClock(TimeSpan by) => _clock.SetPcClock(by);
 
+    /// The PC sleeps, and Windows does not tell the app about it.
+    public void Sleep(TimeSpan by) => _clock.Sleep(by);
+
     /// Lets time pass, and runs every poll that comes due with everything it leads to.
     public async Task LetPassAsync(TimeSpan time)
     {

@@ -954,7 +954,7 @@ public sealed class UsageServiceTests : IDisposable
         rig.Server.Holds = ($"/api/organizations/{(after == "a switch" ? "org-b" : "org-a")}/usage", answer.Task);
         AnswerUsageWith(rig, "500");
 
-        var poll = rig.RunScheduledPollAsync();
+        var poll = await UntilItAsksAsync(rig, rig.RunScheduledPollAsync);
 
         Assert.Equal(asked + 1, rig.Server.Requests.Count); // it is on its way
         Assert.False(poll.IsCompleted);
@@ -1041,6 +1041,17 @@ public sealed class UsageServiceTests : IDisposable
 
     private static int UsageRequests(SignInRig rig) =>
         rig.Server.Requests.Count(r => r.Path.EndsWith("/usage", StringComparison.Ordinal));
+
+    /// Runs a poll until its request for the usage has left, and hands back the rest of it.
+    private static async Task<Task> UntilItAsksAsync(SignInRig rig, Func<Task> run)
+    {
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Server.WhileAnswering = _ => asked.TrySetResult();
+        var poll = run();
+        await asked.Task;
+        rig.Server.WhileAnswering = null;
+        return poll;
+    }
 
     /// Lets time pass, with the network up throughout, until this many failures have been counted.
     private static async Task FailAsync(SignInRig rig, string answer, int failures)
@@ -1211,6 +1222,47 @@ public sealed class UsageServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData("opening the panel", 0)]
+    [InlineData("Retry Now", 0)]
+    [InlineData("an address change", 5)]
+    public async Task AfterASleepThatWindowsDidNotReport_AskingSoonerStillSendsOneRequest(string how, int next)
+    {
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "500", failures: 10);
+        await rig.LetPassAsync(TimeSpan.FromMinutes(1));
+        var asked = UsageRequests(rig);
+        rig.Sleep(TimeSpan.FromHours(8));
+        Assert.Equal(TimeSpan.FromMinutes(29), rig.NextPollIn);
+
+        Ask(rig, how);
+        await rig.LetPassAsync(TimeSpan.FromSeconds(next));
+
+        Assert.Equal(asked + 1, UsageRequests(rig));
+    }
+
+    [Fact]
+    public async Task AnAddressChange_NeverPutsOffAPollThatIsJustDue()
+    {
+        // A PC that wakes up reports that and gets its addresses at the same moment, and a real timer calls a
+        // few milliseconds late.
+        var clock = new FakeClock();
+        var net = new FakeNetwork { IsAvailable = true };
+        var api = new FakeApi { UsageBehavior = _ => throw new HttpRequestExceptionLike() };
+        using var service = new UsageService(api, net, clock);
+        service.StartPolling(Org);
+        clock.Fire();
+        await service.WaitForRearmAfterFireAsync();
+        clock.Advance(TimeSpan.FromSeconds(20));
+        service.HandleResume();
+        var due = clock.Due;
+
+        clock.Advance(TimeSpan.FromMilliseconds(15));
+        net.RaiseAddressChanged();
+
+        Assert.Equal(due, clock.Due);
+    }
+
+    [Theory]
     [InlineData("the timer was set again", 1)]
     [InlineData("polling has stopped", 0)]
     public async Task ATimerCallThatComesAfter_SendsNothing(string after, int requests)
@@ -1307,7 +1359,7 @@ public sealed class UsageServiceTests : IDisposable
         var answer = new TaskCompletionSource();
         rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
         var asked = UsageRequests(rig);
-        var poll = rig.RunScheduledPollAsync();
+        var poll = await UntilItAsksAsync(rig, rig.RunScheduledPollAsync);
 
         rig.Usage.RetryIfFailing();
         rig.Usage.RetryNow();
@@ -1334,7 +1386,7 @@ public sealed class UsageServiceTests : IDisposable
         rig.Usage.StateChanged += (_, _) => published++;
 
         rig.Usage.RetryNow();
-        var poll = rig.LetPassAsync(TimeSpan.Zero);
+        var poll = await UntilItAsksAsync(rig, () => rig.LetPassAsync(TimeSpan.Zero));
 
         var card = rig.Panel().FailureCard;
         Assert.NotNull(card); // the reason stays up meanwhile
@@ -1347,11 +1399,15 @@ public sealed class UsageServiceTests : IDisposable
         Assert.Equal(2, published);
     }
 
-    [Fact]
-    public async Task ThePanelOpens_WhileWindowsLooksForAProxy()
+    [Theory]
+    [InlineData("opening the panel")]
+    [InlineData("opening another account")]
+    [InlineData("removing every account")]
+    [InlineData("starting a sign-in")]
+    public async Task WhileWindowsLooksForAProxy_TheAppDoesNotHangOn(string what)
     {
         // The request starts with that search, which can take seconds and does not let anything else run.
-        var rig = Launch(Alice(Plan));
+        var rig = Launch(Alice(Plan), Bob());
         await FailAsync(rig, "500", failures: 3);
         var searching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var found = new ManualResetEventSlim();
@@ -1365,7 +1421,19 @@ public sealed class UsageServiceTests : IDisposable
 
         try
         {
-            await Task.Run(rig.Usage.RetryIfFailing).WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Run(() =>
+            {
+                switch (what)
+                {
+                    case "opening the panel": rig.Usage.RetryIfFailing(); break;
+                    case "opening another account": rig.Store.SwitchTo(rig.Store.Accounts[1].Id); break;
+                    case "removing every account":
+                        rig.Store.RemoveAccount(rig.Store.Accounts[1].Id);
+                        rig.Store.RemoveAccount(rig.Store.Accounts[0].Id);
+                        break;
+                    case "starting a sign-in": _ = rig.Usage.SuspendPollingAsync(); break;
+                }
+            }).WaitAsync(TimeSpan.FromSeconds(5));
         }
         finally
         {
@@ -1384,7 +1452,7 @@ public sealed class UsageServiceTests : IDisposable
         var answer = new TaskCompletionSource();
         rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
         rig.Usage.RetryNow();
-        var poll = rig.LetPassAsync(TimeSpan.Zero);
+        var poll = await UntilItAsksAsync(rig, () => rig.LetPassAsync(TimeSpan.Zero));
         var enabledWhenPublished = new List<bool>();
         rig.Usage.StateChanged += (_, _) => enabledWhenPublished.Add(rig.Panel().FailureCard!.IsRetryEnabled);
 
@@ -1420,7 +1488,7 @@ public sealed class UsageServiceTests : IDisposable
         var rig = Launch(Alice(Plan), Bob());
         var answer = new TaskCompletionSource();
         rig.Server.Holds = ("/api/organizations/org-a/usage", answer.Task);
-        var poll = rig.RunScheduledPollAsync();
+        var poll = await UntilItAsksAsync(rig, rig.RunScheduledPollAsync);
         rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
 
         answer.SetResult();
@@ -1455,7 +1523,7 @@ public sealed class UsageServiceTests : IDisposable
             release.SetResult();
         }
         AnswerUsageWith(rig, answer is "a good answer" or "still running" ? null : answer);
-        var poll = rig.RunScheduledPollAsync();
+        var poll = await UntilItAsksAsync(rig, rig.RunScheduledPollAsync);
         if (answer != "still running")
         {
             await poll;
@@ -1523,7 +1591,7 @@ public sealed class UsageServiceTests : IDisposable
         var release = new TaskCompletionSource();
         rig.Server.Holds = ("/api/organizations/org-b/usage", release.Task);
         rig.ClickRow("bob@example.com");
-        var poll = rig.LetPassAsync(TimeSpan.Zero);
+        var poll = await UntilItAsksAsync(rig, () => rig.LetPassAsync(TimeSpan.Zero));
         Assert.Equal(FlyoutContentState.Loading, rig.Panel().State);
         var asked = UsageRequests(rig);
 
@@ -2553,10 +2621,17 @@ internal sealed class FakeClock : ISchedulerClock
     /// What the timer will call.
     public Action Callback => _pending ?? throw new InvalidOperationException("The timer is not set.");
 
-    /// When the timer was last set for, by <see cref="Uptime"/>. A real timer does not go by the PC's clock.
+    /// When the timer will call, by <see cref="Uptime"/>. A real timer does not go by the PC's clock.
     public TimeSpan Due { get; private set; }
 
     public void Advance(TimeSpan by) => Uptime += by;
+
+    /// The PC sleeps. That counts for <see cref="Uptime"/>, and a real timer still has as long to go as before.
+    public void Sleep(TimeSpan by)
+    {
+        Uptime += by;
+        Due += by;
+    }
 
     /// Windows, or the user, sets the PC's clock. No time passes.
     public void SetPcClock(TimeSpan by) => _started += by;
