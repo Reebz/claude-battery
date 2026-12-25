@@ -81,4 +81,31 @@ public class TrayRenderStateTests
         Assert.IsType<TrayRenderState.Battery>(TrayRenderState.Resolve(
             isAuthenticated: true, serviceReady: true, refusal: null, latestUsage: Reading(), isFailing: false));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnAnswerWithoutLimits_RendersNoBattery(bool isFailing)
+    {
+        var state = TrayRenderState.Resolve(
+            isAuthenticated: true, serviceReady: true, refusal: null,
+            latestUsage: new UsageReading(UsageAnswers.Read(UsageAnswers.Enterprise), null), isFailing);
+
+        Assert.IsType<TrayRenderState.NoPlanLimits>(state);
+    }
+
+    [Fact]
+    public void LosingTheFiveHourLimit_ChangesTheRedrawKey_EvenWithEqualNumbers()
+    {
+        // An upgrade from Pro to Ultra. The icon is redrawn only when this key changes, so without the
+        // limit in it the session bar would stay in the tray.
+        var pro = Snapshot(session: 100, weekly: 60);
+        var ultra = pro with { HasSessionLimit = false };
+
+        Assert.NotEqual(Key(pro), Key(ultra));
+        Assert.Equal(Key(ultra), Key(ultra with { SessionRemaining = 40 })); // nothing drawn changed
+    }
+
+    private static RenderSignature Key(UsageSnapshot usage) =>
+        RenderSignature.For(new TrayRenderState.Battery(usage), ThemeBucket.Dark, size: 16);
 }

@@ -95,7 +95,9 @@ internal sealed class FakeClaudeServer
                     email_address = "billing@example.com",
                     capabilities = Capabilities.GetValueOrDefault(o),
                 })),
-            _ => "{}", // a poll that reads no limits is still a good one
+            _ when path.EndsWith("/usage", StringComparison.Ordinal) =>
+                """{ "five_hour": { "utilization": 10 }, "seven_day": { "utilization": 20 } }""",
+            _ => "{}",
         });
     }
 
@@ -284,12 +286,13 @@ internal sealed class SignInRig
         IsFailing = Usage.IsFailing,
     };
 
-    /// What the tray icon shows now: "!", "..." or "battery".
+    /// What the tray icon shows now: "!", "...", "-" or "battery".
     public string Icon() => TrayRenderState.Resolve(
         Store.IsAuthenticated, serviceReady: true, Usage.Refusal, Usage.LatestReading, Usage.IsFailing) switch
         {
             TrayRenderState.AuthFailed or TrayRenderState.StatusError => "!",
             TrayRenderState.StatusLoading => "...",
+            TrayRenderState.NoPlanLimits => "-",
             TrayRenderState.Battery => "battery",
             var other => other.ToString(),
         };

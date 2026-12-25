@@ -17,8 +17,8 @@ namespace ClaudeBatteryWin.Icons;
 /// point canvas to the cell the shell actually gives us.
 ///
 /// The status states carry the Mac's glyphs so they can be told apart: "!" at half strength for an
-/// account that claude.ai refuses or cannot be reached for, "..." at full strength for loading, and no
-/// glyph for signed out. The Mac draws the glyph to the right of the rings on a
+/// account that claude.ai refuses or cannot be reached for, "..." at full strength for loading, "-" when
+/// Claude reports no limits, and no glyph for signed out. The Mac draws the glyph to the right of the rings on a
 /// wider canvas; the tray cell is square, so here it sits centred over the empty rings, the same way
 /// the Stacked Bars style centres it over its hollow bar.
 /// </summary>
@@ -37,6 +37,9 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
 
     /// <summary>How faint the unfilled part of each ring is.</summary>
     private const int TrackAlpha = 38; // the Mac's 0.15 opacity
+
+    /// <summary>The ring of a side with nothing left. Strong enough to notice, fainter than a fill.</summary>
+    private const int EmptyTrackAlpha = 120;
 
     /// <summary>The status glyph's font size as a share of the cell, matching Stacked Bars.</summary>
     private const float StatusGlyphRatio = 0.55f;
@@ -77,6 +80,7 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
             TrayRenderState.AuthFailed => MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusError => MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusLoading => MakeStatusBitmap("...", baseColor, 1.0, size),
+            TrayRenderState.NoPlanLimits => MakeStatusBitmap("-", baseColor, 1.0, size),
             _ => throw new ArgumentOutOfRangeException(nameof(state)),
         };
 
@@ -94,7 +98,10 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
         using var g = NewGraphics(bitmap);
 
         DrawArc(g, size, OuterRadiusRatio, weekly, baseColor);
-        DrawArc(g, size, InnerRadiusRatio, session, baseColor);
+        if (reading.Snapshot.HasSessionLimit)
+        {
+            DrawArc(g, size, InnerRadiusRatio, session, baseColor);
+        }
         return bitmap;
     }
 
@@ -104,8 +111,8 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
         var bitmap = NewCanvas(size);
         using var g = NewGraphics(bitmap);
 
-        DrawArc(g, size, OuterRadiusRatio, 0, baseColor);
-        DrawArc(g, size, InnerRadiusRatio, 0, baseColor);
+        DrawArc(g, size, OuterRadiusRatio, percent: null, baseColor);
+        DrawArc(g, size, InnerRadiusRatio, percent: null, baseColor);
         return bitmap;
     }
 
@@ -134,25 +141,31 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
         return bitmap;
     }
 
-    private static void DrawArc(Graphics g, int size, float radiusRatio, double percent, Color baseColor)
+    /// <summary>
+    /// One ring: the faint track, and the fill over it. A side with nothing left has no fill to turn
+    /// red, so its track does, or a used-up week would be the same picture as signed out. That starts
+    /// below one percent, because the redraw key drops the fraction. Null is no reading at all.
+    /// </summary>
+    private static void DrawArc(Graphics g, int size, float radiusRatio, double? percent, Color baseColor)
     {
         var center = size / 2f;
         var radius = size * radiusRatio;
         var stroke = Math.Max(1f, size * StrokeRatio);
         var bounds = new RectangleF(center - radius, center - radius, radius * 2, radius * 2);
 
-        using (var trackPen = new Pen(Color.FromArgb(TrackAlpha, baseColor), stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        var track = percent < 1 ? Color.FromArgb(EmptyTrackAlpha, Color.Red) : Color.FromArgb(TrackAlpha, baseColor);
+        using (var trackPen = new Pen(track, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
             g.DrawArc(trackPen, bounds, StartAngle, Sweep);
         }
 
-        var fraction = (float)(Math.Max(0, Math.Min(100, percent)) / 100.0);
-        if (fraction <= 0)
+        if (percent is not > 0)
         {
             return;
         }
 
-        var fill = TrayPalette.Fill(percent, baseColor);
+        var fraction = (float)(Math.Min(100, percent.Value) / 100.0);
+        var fill = TrayPalette.Fill(percent.Value, baseColor);
         using var fillPen = new Pen(fill, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round };
         g.DrawArc(fillPen, bounds, StartAngle, Sweep * fraction);
     }

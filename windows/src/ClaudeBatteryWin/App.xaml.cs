@@ -910,9 +910,9 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// The tray tooltip: the app name alone when there is no usage snapshot, else the two remaining
-    /// percentages and, when the countdown toggle yields a value, the session reset countdown that
-    /// the square icon no longer draws. Stays well under the shell's 127-character tooltip limit.
+    /// The tray tooltip: the app name alone when there is no usage snapshot, else what is left of each
+    /// limit Claude reported and, when the countdown toggle yields a value, the session reset countdown
+    /// that the square icon no longer draws. Stays well under the shell's 127-character tooltip limit.
     /// Pure + internal so it is unit-tested directly.
     /// </summary>
     internal static string BuildTooltip(UsageReading? reading, string countdown)
@@ -922,10 +922,17 @@ public partial class App : Application
             return "Claude Battery";
         }
 
+        if (!reading.Snapshot.HasPlanLimits)
+        {
+            return "Claude Battery - No usage limits reported";
+        }
+
         // The session figure is the display value, the same one the icon draws and the panel shows.
         var session = Math.Round(reading.SessionDisplayRemaining);
         var weekly = Math.Round(reading.Snapshot.WeeklyRemaining);
-        var text = $"Claude Battery - Session {session}% - Weekly {weekly}%";
+        var text = reading.Snapshot.HasSessionLimit
+            ? $"Claude Battery - Session {session}% - Weekly {weekly}%"
+            : $"Claude Battery - Weekly {weekly}%";
         return countdown.Length > 0 ? $"{text} - resets in {countdown}" : text;
     }
 

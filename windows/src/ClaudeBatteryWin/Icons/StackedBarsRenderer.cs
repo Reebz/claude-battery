@@ -133,6 +133,9 @@ public abstract record TrayRenderState
     /// <summary>Blocked or unreachable, with no usable snapshot: faded "!".</summary>
     public sealed record StatusError : TrayRenderState;
 
+    /// <summary>Claude reports no limits for this account, so there is no level to draw: solid "-".</summary>
+    public sealed record NoPlanLimits : TrayRenderState;
+
     /// <summary>Poll in flight, no prior snapshot: solid "...".</summary>
     public sealed record StatusLoading : TrayRenderState;
 
@@ -161,7 +164,10 @@ public abstract record TrayRenderState
         }
 
         // A known reading always wins, however old (matches the flyout and the Mac).
-        if (latestUsage is { } reading) return new Battery(reading);
+        if (latestUsage is { } reading)
+        {
+            return reading.Snapshot.HasPlanLimits ? new Battery(reading) : new NoPlanLimits();
+        }
 
         return isFailing ? new StatusError() : new StatusLoading();
     }
@@ -291,6 +297,8 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
                 MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusLoading =>
                 MakeStatusBitmap("...", baseColor, 1.0, size),
+            TrayRenderState.NoPlanLimits =>
+                MakeStatusBitmap("-", baseColor, 1.0, size),
             _ => throw new ArgumentOutOfRangeException(nameof(state))
         };
 
@@ -321,8 +329,16 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
         var bitmap = NewCanvas(size, size);
         using var g = NewGraphics(bitmap);
 
-        // Session bar on top, weekly bar below; both fill left-to-right, nub on the right.
         float barHeight = (float)Math.Round(size * BarHeightRatio);
+        if (!reading.Snapshot.HasSessionLimit)
+        {
+            // No 5-hour limit: the weekly bar alone, in the middle of the cell. An odd bar height goes
+            // half a pixel up, because GDI+ draws everything half a pixel low.
+            DrawBar(g, size, y: (float)Math.Floor((size - barHeight) / 2f), height: barHeight, baseColor, percent: weeklyPercent);
+            return bitmap;
+        }
+
+        // Session bar on top, weekly bar below; both fill left-to-right, nub on the right.
         DrawBar(g, size, y: (float)Math.Round(size * TopBarYRatio), height: barHeight, baseColor, percent: sessionPercent);
         DrawBar(g, size, y: (float)Math.Round(size * BottomBarYRatio), height: barHeight, baseColor, percent: weeklyPercent);
 
@@ -333,7 +349,9 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     /// One horizontal battery bar spanning the full cell width: a rounded outline in
     /// <paramref name="color"/>, a nub on the right end, and (when <paramref name="percent"/> is
     /// given) the interior filled left-to-right by remaining percent in <see cref="BatteryColor"/>,
-    /// clipped to the inside of the outline so the fill never bleeds past the rounded corners.
+    /// clipped to the inside of the outline so the fill never bleeds past the rounded corners. A bar
+    /// with nothing left has no fill to turn red, so its outline and nub do. Null is no reading at all,
+    /// and stays in <paramref name="color"/>.
     /// </summary>
     private static void DrawBar(Graphics g, int size, float y, float height, Color color, int? percent)
     {
@@ -341,11 +359,12 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
         float nubWidth = stroke;
         float bodyWidth = size - nubWidth;
         float radius = size / 8f;
+        Color shell = percent <= 0 ? Color.Red : color;
 
         // 1. Outline. GDI+ centres the pen on the path, so inset by half the stroke to land a 1 px
         //    pen on whole pixels instead of smearing it across two.
         float half = stroke / 2f;
-        using (var pen = new Pen(color, stroke))
+        using (var pen = new Pen(shell, stroke))
         using (var outline = RoundedRect(half, y + half, bodyWidth - stroke, height - stroke, radius))
         {
             g.DrawPath(pen, outline);
@@ -353,7 +372,7 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
 
         // 2. Nub: half the bar height, vertically centred, flush against the right edge.
         float nubHeight = Math.Max(1f, (float)Math.Round(height / 2f));
-        using (var nubBrush = new SolidBrush(color))
+        using (var nubBrush = new SolidBrush(shell))
         {
             g.FillRectangle(nubBrush, bodyWidth, y + (height - nubHeight) / 2f, nubWidth, nubHeight);
         }

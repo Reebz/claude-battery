@@ -53,6 +53,17 @@ public class AppHelpersTests
     }
 
     [Theory]
+    [InlineData(UsageAnswers.NoFiveHourLimit, "Claude Battery - Weekly 5%")]
+    [InlineData(UsageAnswers.Enterprise, "Claude Battery - No usage limits reported")]
+    // Nothing used in the 5-hour window, and nothing left of the week.
+    [InlineData(UsageAnswers.IdleFiveHourWindow, "Claude Battery - Session 0% - Weekly 0%")]
+    public void BuildTooltip_NamesOnlyTheLimitsClaudeReported(string answer, string expected)
+    {
+        // Max 20x is what an account without the 5-hour limit still calls itself.
+        Assert.Equal(expected, App.BuildTooltip(new UsageReading(UsageAnswers.Read(answer), PlanRatio.Max20x), ""));
+    }
+
+    [Theory]
     [InlineData(0, 0, "")]
     [InlineData(100, 100, "")]
     [InlineData(100, 100, "59m")]
