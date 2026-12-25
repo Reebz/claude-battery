@@ -136,7 +136,9 @@ function Confirm-Panel([string]$picture, [string[]]$shows, [string[]]$hides) {
         $script:lastPanel = $now
         $script:wrong = @(
           $shows.Where({ -not ($names -like $_) }) | ForEach-Object { "'$_' is missing" }
-          $hides.Where({ $names -like $_ }) | ForEach-Object { "'$_' must not be there" }) -join ', '
+          $hides.Where({ $names -like $_ }) | ForEach-Object { "'$_' must not be there" }
+          # A row of a list without a name of its own is read out as its data, "AccountRow { Id = ...".
+          $names.Where({ $_ -like '* { * = *' }) | ForEach-Object { "a screen reader says '$_'" }) -join ', '
         -not $script:wrong
       }
     } | Out-Null
@@ -148,7 +150,8 @@ function Confirm-Panel([string]$picture, [string[]]$shows, [string[]]$hides) {
 }
 
 # Checks what the tray icon says when the mouse rests on it. A screen reader gets that text as the icon's
-# name. Windows keeps a new icon behind the chevron, so that is opened first, and closed with Escape.
+# name, on Windows Server 2025 with the name of the app in front of it. Windows keeps a new icon behind the
+# chevron, so that is opened first, and closed with Escape.
 function Confirm-TrayTooltip([string]$picture, [string]$tooltip) {
   $desktop = [AutomationElement]::RootElement
   $isChevron = [PropertyCondition]::new([AutomationElement]::NameProperty, $hiddenIcons)
@@ -160,7 +163,7 @@ function Confirm-TrayTooltip([string]$picture, [string]$tooltip) {
     Wait-For "The tray icon does not say '$tooltip'." {
       $script:buttons = @($desktop.FindAll([TreeScope]::Descendants, $isButton) | ForEach-Object { $_.Current.Name })
       $script:tooltips = @($script:buttons -like "$panelTitle*")
-      $script:tooltips -like "$tooltip*"
+      $script:tooltips -like "*$tooltip*"
     } 10 | Out-Null
     Write-Host "the tray icon says: $script:tooltips"
   } catch {

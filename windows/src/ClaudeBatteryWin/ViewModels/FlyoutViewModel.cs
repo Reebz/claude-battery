@@ -214,6 +214,9 @@ public sealed record ModelBarRow
     public required UsageColor Color { get; init; }
 
     public string PercentLabel => $"{(int)Math.Round(RemainingPercent)}%";
+
+    /// Windows names a row of a list by this for a screen reader.
+    public override string ToString() => $"{Name} {PercentLabel}";
 }
 
 /// <summary>
@@ -266,6 +269,9 @@ public sealed record AccountRow
     public bool IsEditing { get; init; }
 
     public bool IsNotEditing => !IsEditing;
+
+    /// Windows names a row of a list by this for a screen reader.
+    public override string ToString() => DisplayName;
 }
 
 /// <summary>

@@ -775,6 +775,34 @@ public class IconRenderTests
     }
 
     [Theory]
+    [MemberData(nameof(BothStylesBySize))]
+    public void AFailure_ShowsAMarkThatCanBeRead(TrayIconStyle style, int size)
+    {
+        foreach (ThemeBucket theme in new[] { ThemeBucket.Light, ThemeBucket.Dark })
+        {
+            foreach (string failure in new[] { "authfailed", "statuserror" })
+            {
+                using Bitmap bitmap = Draw(style, StateNamed(failure), theme, size);
+
+                // The "!": in the two middle columns, a stem, a gap and a dot, in the full colour. As text at
+                // half strength it was a grey line one pixel wide.
+                int ink = (theme == ThemeBucket.Dark ? Color.White : Color.Black).ToArgb();
+                var rows = Enumerable.Range(0, size)
+                    .Where(y => bitmap.GetPixel(size / 2 - 1, y).ToArgb() == ink && bitmap.GetPixel(size / 2, y).ToArgb() == ink)
+                    .ToList();
+                string found = $"{style}, {size} px, {theme} taskbar, {failure}: full colour in rows {string.Join(' ', rows)}.";
+                Assert.True(rows.Count >= size / 4, "the mark is too small to read. " + found);
+
+                var gaps = rows.Zip(rows.Skip(1)).Where(p => p.Second > p.First + 1).ToList();
+                Assert.True(gaps.Count == 1, "the mark should be a stem and a dot. " + found);
+                int stem = gaps[0].First - rows[0] + 1, dot = rows[^1] - gaps[0].Second + 1;
+                Assert.True(stem >= 2 * dot, "the dot should be under the stem, and smaller. " + found);
+                Assert.True(Math.Abs(rows[0] + rows[^1] - (size - 1)) <= 2, "the mark should be in the middle. " + found);
+            }
+        }
+    }
+
+    [Theory]
     [MemberData(nameof(BothStyles))]
     public void LosingTheFiveHourLimit_RedrawsTheIcon_EvenWithEqualNumbers(TrayIconStyle style)
     {

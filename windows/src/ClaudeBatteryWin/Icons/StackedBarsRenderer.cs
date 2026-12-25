@@ -116,7 +116,7 @@ public abstract record TrayRenderState
     public sealed record Unauthenticated : TrayRenderState;
 
     /// <summary>
-    /// claude.ai refuses this account until the user does something about it: faded "!" glyph.
+    /// claude.ai refuses this account until the user does something about it: "!" on a faded bar.
     /// </summary>
     public sealed record AuthFailed : TrayRenderState;
 
@@ -130,7 +130,7 @@ public abstract record TrayRenderState
         public UsageSnapshot Usage => Reading.Snapshot;
     }
 
-    /// <summary>Blocked or unreachable, with no usable snapshot: faded "!".</summary>
+    /// <summary>Blocked or unreachable, with no usable snapshot: "!" on a faded bar.</summary>
     public sealed record StatusError : TrayRenderState;
 
     /// <summary>Claude reports no limits for this account, so there is no level to draw: solid "-".</summary>
@@ -205,7 +205,7 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     private const float TopBarYRatio = 0.08f;       // session bar top
     private const float BottomBarYRatio = 0.56f;    // weekly bar top (leaves a gap between the two)
     private const float HollowBarHeightRatio = 0.5f; // the single outline bar for unauth/status
-    private const float StatusGlyphRatio = 0.55f;   // "!" / "..." font size, in px
+    private const float StatusGlyphRatio = 0.55f;   // "..." font size, in px
 
     // Mac font sizes/weights. GDI+ has no "heavy" weight, so Bold is the nearest analog; the
     // monospaced-digit family maps to a monospace font so the two battery numbers stay column-
@@ -291,12 +291,11 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
                 MakeBatteryBitmap(battery.Reading, baseColor, size),
             TrayRenderState.Unauthenticated =>
                 MakeUnauthenticatedBitmap(baseColor, size),
-            TrayRenderState.AuthFailed =>
-                MakeStatusBitmap("!", baseColor, 0.5, size),
-            TrayRenderState.StatusError =>
-                MakeStatusBitmap("!", baseColor, 0.5, size),
+            TrayRenderState.AuthFailed or TrayRenderState.StatusError =>
+                TrayPalette.WithExclamationMark(
+                    MakeUnauthenticatedBitmap(WithAlpha(baseColor, 0.5), size), baseColor),
             TrayRenderState.StatusLoading =>
-                MakeStatusBitmap("...", baseColor, 1.0, size),
+                MakeStatusBitmap("...", baseColor, size),
             TrayRenderState.NoPlanLimits =>
                 TrayPalette.WithDash(MakeUnauthenticatedBitmap(baseColor, size), baseColor),
             _ => throw new ArgumentOutOfRangeException(nameof(state))
@@ -405,21 +404,19 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     }
 
     /// <summary>
-    /// The hollow bar tinted by <paramref name="alpha"/> with the status glyph ("!" / "...")
-    /// centred over it in a font sized to the cell (about 0.55 x size px, created and disposed per
-    /// call so every cell size gets a glyph that fits).
+    /// The hollow bar with the status glyph ("...") centred over it in a font sized to the cell
+    /// (about 0.55 x size px, created and disposed per call so every cell size gets a glyph that fits).
     /// </summary>
-    private Bitmap MakeStatusBitmap(string text, Color baseColor, double alpha, int size)
+    private Bitmap MakeStatusBitmap(string text, Color baseColor, int size)
     {
-        Color tinted = WithAlpha(baseColor, alpha);
         var bitmap = NewCanvas(size, size);
         using var g = NewGraphics(bitmap);
-        DrawHollowBar(g, size, tinted);
+        DrawHollowBar(g, size, baseColor);
 
         float bodyWidth = size - OutlineWidth(size);
         using var glyphFont = new Font(_statusFont.FontFamily, size * StatusGlyphRatio, FontStyle.Regular, GraphicsUnit.Pixel);
         SizeF textSize = MeasureTight(g, text, glyphFont);
-        using (var brush = new SolidBrush(tinted))
+        using (var brush = new SolidBrush(baseColor))
         {
             // Centred over the outline body (not the nub) and the full cell height.
             g.DrawString(text, glyphFont, brush,
