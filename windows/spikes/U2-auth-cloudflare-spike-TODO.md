@@ -6,7 +6,7 @@ pass/fail signals; until it runs, the units it gates are built on an assumption,
 
 > A runnable harness for this script now exists at `./auth-spike/` (see `./auth-spike/README.md`).
 > `cd windows/spikes/auth-spike && dotnet run` on a Windows box, log in, click "Run U2 gate test".
-> It fires the load-bearing poll through the PRODUCTION `ClaudeApi` + `AccountStore.PrimeCookies`
+> It fires the load-bearing poll through the PRODUCTION `ClaudeApi` + `AccountStore.CreateCookieJar`
 > (via a project reference) and prints the 200-vs-403 verdict plus the step 3/4/6/7 observations.
 
 ## Why this gates the whole port
@@ -51,7 +51,7 @@ Build a throwaway WPF app under `windows/spikes/auth-spike/` (do NOT harden it; 
    `NavigationCompleted`.
 5. **The load-bearing test:** build a `SocketsHttpHandler` with `UseCookies = true` and a
    `CookieContainer` seeded with the captured cookies (use the production
-   `AccountStore.PrimeCookies` / `ClaudeApi` header set verbatim from
+   `AccountStore.CreateCookieJar` / `ClaudeApi` header set verbatim from
    `src/ClaudeBatteryWin/Services/ClaudeApi.cs`), set its `User-Agent` to the captured WebView2 UA,
    then fire a real `GET https://claude.ai/api/organizations/{org}/usage` and record the HTTP status.
 6. Observe what the InPrivate UDF writes to disk during the session (the crash-residual surface):

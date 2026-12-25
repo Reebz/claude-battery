@@ -157,9 +157,9 @@ public sealed class AccountStore
 
     /// <summary>
     /// A jar that holds one session and nothing else, for a question about that session alone. Filled
-    /// the way <see cref="PrimeCookies"/> fills the shared one.
+    /// the way <see cref="ActivateCookies"/> fills the shared one.
     /// </summary>
-    internal static CookieContainer CreateCookieJar(string sessionKey, string? cookieHeader)
+    public static CookieContainer CreateCookieJar(string sessionKey, string? cookieHeader)
     {
         var jar = CreateCookieJar();
         InjectCookies(jar, string.IsNullOrEmpty(cookieHeader) ? $"sessionKey={sessionKey}" : cookieHeader);
@@ -760,50 +760,13 @@ public sealed class AccountStore
     // MARK: - Cookie jar management (ported from Mac ClaudeAPI)
 
     /// <summary>
-    /// Prime the shared jar with a captured credential set BEFORE any account exists: the full captured
-    /// cookie set (including HttpOnly <c>__cf_bm</c>), not <c>sessionKey</c> alone. This is the Windows
-    /// analog of the Mac <c>ClaudeAPI.activateCookies(sessionKey:cookieHeader:)</c> the auth flow calls
-    /// right after capture: clear every claude.ai cookie first, then inject from <paramref name="cookieHeader"/>,
-    /// falling back to <c>sessionKey=&lt;value&gt;</c> when no header was captured. No account or
-    /// generation state is touched - only the jar.
-    /// </summary>
-    public void PrimeCookies(string sessionKey, string? cookieHeader)
-    {
-        ClearClaudeCookies();
-        if (!string.IsNullOrEmpty(cookieHeader))
-        {
-            InjectCookies(cookieHeader!);
-        }
-        else
-        {
-            InjectCookies($"sessionKey={sessionKey}");
-        }
-    }
-
-    /// <summary>
-    /// Re-prime the shared jar from the CURRENT active account, or clear all claude.ai cookies when
-    /// there is none. Used to undo a transient <see cref="PrimeCookies"/> done for an operation that
-    /// then failed - e.g. manual sign-in primes the pasted credential while it is checked, and on a
-    /// failed discovery the healthy active account's cookies must be restored rather than left
-    /// clobbered by the (possibly invalid) pasted credential.
-    /// </summary>
-    public void RestoreActiveCookies()
-    {
-        if (ActiveAccount is { } active)
-        {
-            ActivateCookies(active);
-        }
-        else
-        {
-            ClearClaudeCookies();
-        }
-    }
-
-    /// <summary>
     /// Replace any claude.ai cookies in the shared jar with the given account's captured set.
     /// Called at every account-becomes-active moment (load, switch, re-auth). Mirrors the Mac
     /// <c>ClaudeAPI.activateCookies</c>: clear first, then inject from <see cref="Account.AllCookieHeader"/>,
     /// falling back to <c>sessionKey=&lt;value&gt;</c> when no header was captured.
+    ///
+    /// A sign-in that is still being checked never fills this jar. The active account's newest cookies are
+    /// only here, so putting its stored ones back afterwards would lose them.
     /// </summary>
     private void ActivateCookies(Account account)
     {
@@ -822,7 +785,7 @@ public sealed class AccountStore
     /// Restore-only variant of <see cref="ActivateCookies"/>, called SOLELY by <see cref="Load"/>: it
     /// primes the active account's captured set but DROPS a stored <c>__cf_bm</c> at injection time so
     /// Cloudflare re-issues a fresh one on the first cold-start exchange (the persisted token is
-    /// commonly past its ~30-min TTL). A sibling method - not a shared flag threaded through the five
+    /// commonly past its ~30-min TTL). A sibling method - not a shared flag threaded through the
     /// full-set <see cref="ActivateCookies"/> callers - so a future edit cannot silently start
     /// dropping <c>__cf_bm</c> on a switch/re-auth (KTD5). <see cref="Account.AllCookieHeader"/> stays
     /// stored verbatim; the drop happens only here, at injection.

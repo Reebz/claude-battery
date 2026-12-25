@@ -297,8 +297,8 @@ public sealed class LaunchOwnerCheckTests : IDisposable
     [InlineData("paste")]
     public async Task AnAnswerThatArrivesDuringASignIn_WaitsForTheNextGoodPoll(string route)
     {
-        // Giving the session to the entry its person has already puts that entry's cookies in the shared
-        // jar, which is the sign-in's until it ends.
+        // The sign-in asks whose the entries are too, and writes them. A correction in between would join
+        // these two behind its back.
         var rig = Launch(
             SignInRig.Stored("alice@example.com", "sk-BOB", "org-1"),
             SignInRig.Stored("bob@example.com", "sk-BOB-2", "org-1"));
@@ -316,7 +316,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         await check;
 
         Assert.Equal(before, rig.StoredEntries());
-        Assert.Equal("sk-DAN", SignInRig.SessionKeyIn(_jar));
+        Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(_jar)); // the open account's, not the sign-in's
         Assert.Equal(new[] { "sk-BOB" }, rig.SessionsAskedAbout()); // and the other one was left for later
 
         organizations.SetResult();

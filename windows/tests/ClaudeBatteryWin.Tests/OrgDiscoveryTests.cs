@@ -252,13 +252,11 @@ public sealed class OrgDiscoveryTests : IDisposable
     }
 
     [Fact]
-    public async Task RequestTimeout_DuringDiscovery_IsAFailure_NotACancel_AndRestoresActiveCookies()
+    public async Task RequestTimeout_DuringDiscovery_IsAFailure_NotACancel_AndLeavesTheActiveAccountsCookies()
     {
-        // B1: ClaudeApi's own 30s deadline throws TaskCanceledException while the discovery token is
+        // ClaudeApi's own 30s deadline throws TaskCanceledException while the discovery token is
         // NOT cancelled. The old unfiltered catch read that as a teardown and returned silently: the
-        // spinner stayed up until the inactivity timer, the capture guard stayed set, and the jar kept
-        // the NEW identity's cookies while polling resumed, so the healthy active account polled with
-        // the wrong cookies and read "Session expired".
+        // spinner stayed up until the inactivity timer, and the capture guard stayed set.
         var api = new FakeClaudeApi { OrganizationsThrows = new TaskCanceledException("request timed out") };
         var (manager, web, _, store) = NewManager(api);
         store.UpsertAccount(new Account { Email = "a@x.com", SessionKey = "sk-ACTIVE", OrganizationId = "org-active" });
@@ -669,63 +667,160 @@ public sealed class OrgDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData("closed before there was a session")]
-    [InlineData("closed before there was a session, after an earlier sign-in that worked")]
-    [InlineData("timed out before there was a session")]
-    [InlineData("the browser did not start")]
-    [InlineData("closed at the question which organization to use")]
-    [InlineData("closed after a refused session")]
-    public async Task ASignInThatEndsWithTheActiveAccountsCookiesInPlace_LeavesThemAlone(string ending)
+    [InlineData("window", "refused")]
+    [InlineData("window", "asks which organization to use")]
+    [InlineData("window", "closed before there was a session")]
+    [InlineData("window", "timed out before there was a session")]
+    [InlineData("window", "the browser did not start")]
+    [InlineData("paste", "refused")]
+    [InlineData("paste", "asks which organization to use")]
+    public async Task ASignInThatStoresNothing_LeavesTheCookiesThatPollsBroughtBack(string route, string ending)
     {
-        // Polling goes on meanwhile. Putting the stored cookies back would take away the ones a request is
-        // about to go out with, and the newer ones claude.ai has sent since they were stored.
+        // __cf_bm lives for about half an hour. Cloudflare sends a new one with its answers and can refuse
+        // an old one, so putting back what was stored at the last sign-in could get the next poll refused.
         var store = NewStore();
-        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice") with
+        {
+            AllCookieHeader = "sessionKey=sk-ALICE; __cf_bm=from-the-sign-in",
+        });
         var rig = new SignInRig(
             store, _jar, ending.StartsWith("timed out", StringComparison.Ordinal) ? TimeSpan.FromMilliseconds(40) : null);
-        var signIn = Task.CompletedTask;
-        if (ending == "closed at the question which organization to use")
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+        rig.Server.AnswersInstead = (path, _) =>
         {
-            rig.Server.Knows("sk-NEW", "new@example.com", "org-b", "org-c");
-            rig.Picker.Gate = new TaskCompletionSource<Organization?>();
-            signIn = rig.SignInThroughTheWindowAsync("sk-NEW");
-            await rig.Picker.Asked;
-        }
-        else if (ending == "closed after a refused session")
-        {
-            await rig.SignInThroughTheWindowAsync("sk-NEW");
-            Assert.True(rig.Manager.LoginState.IsError);
-        }
-        else
-        {
-            if (ending.EndsWith("that worked", StringComparison.Ordinal))
+            if (path != "/api/organizations/org-a/usage")
             {
-                rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
-                await rig.SignInThroughTheWindowAsync("sk-ALICE");
+                return null;
             }
-            rig.Manager.PresentLogin();
-        }
-        _jar.Add(new Cookie("__cf_bm", "from-the-last-poll", "/", ".claude.ai") { Secure = true });
-        var transports = 0;
-        rig.Manager.OnTransportUserAgent = _ => transports++;
+            var answer = FakeClaudeServer.Answer("200 without an address");
+            answer.Headers.Add("Set-Cookie", "__cf_bm=from-the-last-poll; Domain=.claude.ai; Path=/; Secure");
+            return answer;
+        };
+        await rig.PollAsync();
+        var transports = rig.TransportChanges;
 
+        void PollingGoesOnAsBefore()
+        {
+            Assert.Equal(
+                new[] { "__cf_bm=from-the-last-poll", "sessionKey=sk-ALICE" },
+                _jar.GetCookies(new Uri("https://claude.ai"))
+                    .Select(c => $"{c.Name}={c.Value}").Order(StringComparer.Ordinal));
+            Assert.Equal(transports, rig.TransportChanges); // nor was the transport of a running poll replaced
+            Assert.False(rig.Usage.IsSuspended);
+        }
+
+        var signIn = Task.CompletedTask;
         switch (ending)
         {
-            case "timed out before there was a session":
-                await rig.Manager.LastTimeoutTask!;
+            case "refused":
+                await rig.SignInAsync(route, "sk-NEW");
+                Assert.False(rig.SignedIn);
                 break;
-            case "the browser did not start":
-                rig.Window.RaiseInitFailed("Could not start the sign-in browser. Please try again.");
+            case "asks which organization to use":
+                rig.Server.Knows("sk-NEW", "new@example.com", "org-b", "org-c");
+                rig.Picker.Gate = new TaskCompletionSource<Organization?>();
+                signIn = rig.SignInAsync(route, "sk-NEW");
+                await (route == "window" ? rig.Picker.Asked : signIn);
                 break;
             default:
-                rig.Window.RaiseClosed();
+                rig.Manager.PresentLogin();
+                if (ending == "timed out before there was a session")
+                {
+                    await rig.Manager.LastTimeoutTask!;
+                }
+                else if (ending == "the browser did not start")
+                {
+                    rig.Window.RaiseInitFailed("Could not start the sign-in browser. Please try again.");
+                }
                 break;
         }
+        PollingGoesOnAsBefore();
+
+        rig.Window.RaiseClosed(); // the question, the error or the login page. A paste has no window.
         await signIn;
 
-        Assert.Equal("sk-ALICE", SignInRig.SessionKeyIn(_jar));
-        Assert.Equal("from-the-last-poll", _jar.GetCookies(new Uri("https://claude.ai"))["__cf_bm"]?.Value);
-        Assert.Equal(0, transports); // nor was the transport of a running poll replaced
+        PollingGoesOnAsBefore();
+        Assert.Equal(new[] { "org-a: alice@example.com with sk-ALICE" }, rig.StoredEntries());
+    }
+
+    [Theory]
+    // how somebody signs in, what comes of it, and what the poll after it carries
+    [InlineData("window", "repairs other entries", "org-b", "sk-NEW", "UA/Window")]
+    [InlineData("paste", "repairs other entries", "org-a", "sk-ALICE", "UA/Alice")] // a paste moves nobody
+    [InlineData("window", "repairs another entry", "org-b", "sk-NEW", "UA/Window")]
+    [InlineData("paste", "repairs another entry", "org-b", "sk-NEW", "UA/Bob")] // a paste knows no browser
+    [InlineData("window", "repairs the open entry", "org-a", "sk-NEW", "UA/Window")]
+    [InlineData("paste", "repairs the open entry", "org-a", "sk-NEW", "UA/Alice")]
+    [InlineData("window", "repairs the open entry of a full list", "org-a", "sk-NEW", "UA/Window")]
+    [InlineData("paste", "repairs the open entry of a full list", "org-a", "sk-NEW", "UA/Alice")]
+    [InlineData("window", "finds the list full", "org-a", "sk-ALICE", "UA/Alice")]
+    [InlineData("paste", "finds the list full", "org-a", "sk-ALICE", "UA/Alice")]
+    [InlineData("window", "adds an entry, and the open one cannot be saved", "org-a", "sk-ALICE", "UA/Alice")]
+    [InlineData("paste", "adds an entry, and the open one cannot be saved", "org-a", "sk-ALICE", "UA/Alice")]
+    [InlineData("window", "repairs the open entry, and the next one cannot be saved", "org-a", "sk-NEW", "UA/Window")]
+    [InlineData("paste", "repairs the open entry, and the next one cannot be saved", "org-a", "sk-NEW", "UA/Alice")]
+    [InlineData("window", "is refused, and the open entry was removed meanwhile", "org-b", "sk-BOB", "UA/Bob")]
+    [InlineData("paste", "is refused, and the open entry was removed meanwhile", "org-b", "sk-BOB", "UA/Bob")]
+    [InlineData("window", "is refused, and every entry was removed meanwhile", null, null, null)]
+    [InlineData("paste", "is refused, and every entry was removed meanwhile", null, null, null)]
+    public async Task ThePollAfterASignIn_CarriesTheOpenEntrysOwnCookiesAndBrowser(
+        string route, string outcome, string? organization, string? session, string? userAgent)
+    {
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-BOB", "org-b", userAgent: "UA/Bob"));
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-BOB", "org-c", userAgent: "UA/Bob"));
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-d", userAgent: "UA/Alice"));
+        for (var i = store.Accounts.Count; outcome.Contains("full") && i < AccountStore.MaxAccounts; i++)
+        {
+            store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", $"org-{i}", userAgent: "UA/Cat"));
+        }
+        var rig = new SignInRig(store, _jar);
+        var (person, organizations) = outcome switch
+        {
+            "repairs other entries" => ("bob@example.com", new[] { "org-b", "org-c" }),
+            "repairs another entry" => ("bob@example.com", new[] { "org-b" }),
+            "finds the list full" => ("dan@example.com", new[] { "org-e" }),
+            "adds an entry, and the open one cannot be saved" => ("alice@example.com", new[] { "org-a", "org-e" }),
+            "repairs the open entry, and the next one cannot be saved" => ("alice@example.com", new[] { "org-a", "org-d" }),
+            _ => ("alice@example.com", new[] { "org-a" }),
+        };
+        if (!outcome.StartsWith("is refused", StringComparison.Ordinal))
+        {
+            rig.Server.Knows("sk-NEW", person, organizations);
+        }
+        if (outcome.EndsWith("cannot be saved", StringComparison.Ordinal))
+        {
+            // A folder where the new secret file has to be written first.
+            var blocked = outcome.Contains("the next one") ? "org-d" : "org-a";
+            var entry = store.Accounts.Single(a => a.OrganizationId == blocked);
+            Directory.CreateDirectory(new SecretStore(Path.Combine(_root, "secrets")).BlobPath(entry.Id) + ".tmp");
+        }
+        if (outcome.EndsWith("removed meanwhile", StringComparison.Ordinal))
+        {
+            rig.Server.WhileAnswering = _ =>
+            {
+                rig.Server.WhileAnswering = null;
+                foreach (var entry in store.Accounts.Take(organization is null ? store.Accounts.Count : 1).ToList())
+                {
+                    store.RemoveAccount(entry.Id);
+                }
+            };
+        }
+
+        await rig.SignInAsync(route, "sk-NEW", choice: "org-e");
+
+        Assert.Equal(outcome.StartsWith("repairs", StringComparison.Ordinal) && !outcome.Contains("cannot be saved"), rig.SignedIn);
+        Assert.Equal(organization is not null, rig.IsPollScheduled);
+        if (organization is null)
+        {
+            Assert.Empty(_jar.GetCookies(new Uri("https://claude.ai")));
+            return;
+        }
+        rig.Server.Requests.Clear();
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(($"/api/organizations/{organization}/usage", session, userAgent), rig.Server.Requests[0]);
+        Assert.Equal("cl-" + session, _jar.GetCookies(new Uri("https://claude.ai"))["cf_clearance"]?.Value);
     }
 
     [Theory]

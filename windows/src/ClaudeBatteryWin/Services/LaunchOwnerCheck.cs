@@ -46,9 +46,10 @@ internal sealed class LaunchOwnerCheck
     }
 
     /// <summary>
-    /// A sign-in works on the shared cookie jar and transport, and giving a session to another entry
-    /// changes both. A paste keeps polling paused for as long as it runs. The window lets polling go on
-    /// while it asks which organization to use.
+    /// A sign-in asks whose the stored entries are too, and writes them. A correction in the middle of it
+    /// could rename an entry, or join it with another, behind the organizations it is asking the user
+    /// about. A paste keeps polling paused for as long as it is checked. The window lets polling go on while
+    /// it asks which organization to use.
     /// </summary>
     private bool IsSignInRunning => _signInWindow.LoginState.IsLoginInProgress || _usage.IsSuspended;
 

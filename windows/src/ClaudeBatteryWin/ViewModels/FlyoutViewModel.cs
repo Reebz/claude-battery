@@ -954,8 +954,8 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// <summary>
     /// The account list, the way to add an account, and the footer. They do not depend on the numbers: the
     /// rows are the only place to open another account, and that is needed most when the open one has
-    /// expired or cannot be loaded. During a sign-in and on its error they are gone, because opening an
-    /// account rewrites the cookies that the sign-in is using.
+    /// expired or cannot be loaded. During a sign-in and on its error they are gone: the panel is about the
+    /// sign-in then, and one that works opens its own account, whatever was opened meanwhile.
     /// </summary>
     private void BuildAccountSection()
     {

@@ -10,7 +10,7 @@ namespace AuthSpike;
 /// The U2 gate logic. Given the WebView2-captured cookies and session UA, it:
 /// <list type="number">
 ///   <item>asserts the HttpOnly <c>sessionKey</c> + <c>__cf_bm</c> cookies were captured (step 3);</item>
-///   <item>primes a fresh jar through the PRODUCTION <see cref="AccountStore.PrimeCookies"/> (verbatim);</item>
+///   <item>fills a fresh jar through the PRODUCTION <see cref="AccountStore.CreateCookieJar(string, string?)"/>;</item>
 ///   <item>fires <c>GET /api/organizations</c> then <c>GET /usage</c> through the PRODUCTION
 ///   <see cref="ClaudeApi"/> transport - a 200 means the <c>SocketsHttpHandler</c> cookie-replay
 ///   cleared Cloudflare (GO on the current architecture); a <see cref="ClaudeAuthException"/> 401/403
@@ -79,19 +79,12 @@ internal static class SpikeRunner
         }
         log($"[UA] using captured session UA (length {userAgent.Length}; value not logged).");
 
-        // ---- Prime a fresh jar through the PRODUCTION AccountStore.PrimeCookies (verbatim) --------
-        // Build the full "name=value; ..." header exactly as the auth funnel hands to PrimeCookies.
+        // ---- Fill a fresh jar through the PRODUCTION AccountStore.CreateCookieJar -----------------
+        // Build the full "name=value; ..." header exactly as the auth funnel builds it.
         var cookieHeader = string.Join("; ", claudeCookies.Select(c => $"{c.Name}={c.Value}"));
-        var jar = new CookieContainer();
-
-        // Temp paths so the spike never touches the real accounts.json / secrets dir. PrimeCookies
-        // only manipulates the jar; the AccountStore is constructed solely to call it verbatim.
-        var tempMeta = Path.Combine(Path.GetTempPath(), $"auth-spike-accounts-{Guid.NewGuid():N}.json");
-        var tempSecrets = Path.Combine(Path.GetTempPath(), $"auth-spike-secrets-{Guid.NewGuid():N}");
-        var store = new AccountStore(jar, new SecretStore(tempSecrets), tempMeta);
-        store.PrimeCookies(sessionKey.Value, cookieHeader);
-        var primed = jar.GetCookies(new Uri(ClaudeBaseUrl)).Count;
-        log($"[JAR] primed via production AccountStore.PrimeCookies; jar holds {primed} claude.ai cookie(s).");
+        var jar = AccountStore.CreateCookieJar(sessionKey.Value, cookieHeader);
+        var filled = jar.GetCookies(new Uri(ClaudeBaseUrl)).Count;
+        log($"[JAR] filled via production AccountStore.CreateCookieJar; jar holds {filled} claude.ai cookie(s).");
 
         // ---- Step 5a: the PRODUCTION ClaudeApi transport (the real shipped code path) -------------
         string? orgId = null;

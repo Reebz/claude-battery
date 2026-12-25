@@ -7,16 +7,15 @@ using Xunit;
 namespace ClaudeBatteryWin.Tests;
 
 /// <summary>
-/// U9: nothing polls while a sign-in is rewriting the shared cookie jar (R22, KTD3).
+/// Nothing polls while a sign-in is checked and stored.
 ///
-/// The bug this closes: a poll already in flight reads the jar the sign-in is rewriting, gets a 401
-/// back because the credentials are half-written or belong to another account, and marks a perfectly
-/// healthy account expired - with polling stopped and nothing left to restart it. The account looks
-/// signed out to the user, and cancelling the sign-in does not bring it back.
+/// What this closes: the cookies that come with the answer to a poll go into the same jar as those of
+/// the account just signed in to, so a late answer could put the previous account's session over the new
+/// one. The answer can also be about the very session the sign-in replaces, and a 401 would then mark an
+/// account expired just as it is repaired.
 ///
 /// Cancelling the poll is not enough on its own. The suspend waits for the in-flight poll to finish,
-/// and a response that lands after that is discarded the same way one from a superseded account
-/// switch is.
+/// and what that poll found out is discarded the same way as from a superseded account switch.
 /// </summary>
 public class PollingSuspendTests
 {
@@ -76,7 +75,7 @@ public class PollingSuspendTests
         var poll = service.PollUsageAsync(CancellationToken.None);
         var suspend = service.SuspendPollingAsync();
 
-        // Nothing may claim the jar is free while a request is still reading it.
+        // Nothing may be stored while a request can still write its cookies.
         Assert.False(suspend.IsCompleted);
 
         gate.SetResult(Response());
@@ -141,30 +140,45 @@ public class PollingSuspendTests
 
     // --- The sign-in's side of it ---------------------------------------------------------------
 
-    [Fact]
-    public async Task ACookieTheLastPollBringsBack_NeverReplacesTheNewSignInsOwn()
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task ALateAnswerToAPoll_NeverPutsItsSessionOverTheOneJustSignedInTo(string route)
     {
-        // The suspend waits for the poll in flight, and that poll's answer may still write to the
-        // shared jar. So the new sign-in's cookies go in after the wait, not before it.
+        // This is why a sign-in waits for the running poll. The cookies of its answer go into the shared jar,
+        // a new session key too. Coming in after Bob's cookies, Alice's would replace his, and his entry
+        // would show her usage.
         using var files = new TempFolder();
         var jar = new CookieContainer();
         var store = files.NewStore(jar);
-        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a"));
+        // Both from the same browser: an account from another one replaces the transport the poll is on.
+        store.UpsertAccount(SignInRig.Stored(
+            "alice@example.com", "sk-ALICE", "org-a", userAgent: route == "window" ? SignInRig.WindowUserAgent : null));
         var rig = new SignInRig(store, jar);
         rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
-        rig.Manager.OnSuspendPolling = () =>
+        rig.Server.AnswersInstead = (path, _) =>
         {
-            jar.Add(new Cookie("sessionKey", "sk-ALICE", "/", ".claude.ai") { Secure = true });
-            return Task.CompletedTask;
+            if (path != "/api/organizations/org-a/usage")
+            {
+                return null;
+            }
+            var answer = FakeClaudeServer.Answer("200 without an address");
+            answer.Headers.Add("Set-Cookie", "sessionKey=sk-ALICE-2; Domain=.claude.ai; Path=/; Secure");
+            return answer;
         };
+        var arrives = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", arrives.Task);
+        var poll = rig.StartPollAsync();
 
-        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        var signIn = rig.SignInAsync(route, "sk-BOB");
+        await Task.WhenAny(signIn, Task.Delay(300)); // long enough for a sign-in that does not wait
+        arrives.SetResult();
+        await poll;
+        await signIn;
 
-        Assert.Equal(
-            new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB" },
-            rig.StoredEntries());
-        Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(jar)); // or Bob's entry would show Alice's usage
+        Assert.Equal("bob@example.com", store.ActiveAccount!.Email);
+        Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(jar));
     }
 
     [Fact]

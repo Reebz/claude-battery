@@ -86,9 +86,6 @@ public sealed class AuthManager
     /// comes before that is about a page, so a session that turns up later is still worth taking.
     private bool _sessionTried;
 
-    /// This sign-in's cookies are in the shared jar, in the place of the active account's.
-    private bool _hasSharedJar;
-
     /// The last session taken from this window was refused, or it reaches no Claude plan. Try again then
     /// has to start without it.
     private bool _sessionUseless;
@@ -152,9 +149,9 @@ public sealed class AuthManager
     public Action<string>? OnSignInConfirmation { get; set; }
 
     /// <summary>
-    /// Stops polling and waits for any in-flight poll to finish, before this sign-in writes to the
-    /// shared cookie jar (R22, KTD3). Awaited, not fire-and-forget: the point is that nothing is
-    /// reading the jar while it is rewritten.
+    /// Stops polling and waits for any in-flight poll to finish, before this sign-in can store an
+    /// account. Awaited, not fire-and-forget: a late answer to that poll could write the previous
+    /// account's cookies over the new ones in the shared jar.
     /// </summary>
     public Func<Task>? OnSuspendPolling { get; set; }
 
@@ -163,14 +160,6 @@ public sealed class AuthManager
     /// cancellation - because a missed resume leaves polling dead until the app restarts.
     /// </summary>
     public Action? OnResumePolling { get; set; }
-
-    /// <summary>
-    /// Points the shared transport at the browser identity that goes with the cookies in the shared
-    /// jar: the sign-in window's own User-Agent once its cookies are in, or null for the active
-    /// account's when those go back. The app may replace the transport to do it, so nothing may be
-    /// running on the old one: polling is suspended, and a sign-in's own requests do not use it.
-    /// </summary>
-    public Action<string?>? OnTransportUserAgent { get; set; }
 
     /// <summary>
     /// The User-Agent of the sign-in window's browser, taken from it together with the session. Every
@@ -614,7 +603,6 @@ public sealed class AuthManager
         _pageLoaded = false;
         _sessionTried = false;
         _sessionUseless = false;
-        _hasSharedJar = false;
 
         var webView = _loginWebViewFactory.Create();
         _loginWebView = webView;
@@ -691,13 +679,6 @@ public sealed class AuthManager
         _hasCapturedSession = false;
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
-
-        // Undo any PrimeCookies done during this (now-abandoned) login: a capture may have clobbered
-        // the active account's cookies in the shared jar. Mirror ManualSignIn's jar discipline so a
-        // healthy active account is never left signed out by a cancelled add. No-op / clears when
-        // there is no active account (first-login cancel). A lookup still running is cancelled with it.
-        _orgDiscoveryCts?.Cancel();
-        RestoreActiveSession();
 
         LoginState = LoginState.Idle;
         StopLoginWindow();
@@ -1055,9 +1036,6 @@ public sealed class AuthManager
         _hasCapturedSession = false;
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
-        // Same jar restore as the cancel path: a timeout after capture must not leave the active
-        // account's cookies clobbered by the abandoned add.
-        RestoreActiveSession();
         LoginState = LoginState.Idle;
         StopLoginWindow();
     }
@@ -1284,24 +1262,16 @@ public sealed class AuthManager
 
         LoginState = LoginState.OrgDiscovery;
 
-        // Nothing may be polling while this rewrites the jar (R22). The resume in the finally below
-        // covers every exit, including the ones that throw.
+        // No poll may still be out when this stores an account: its answer could write the previous
+        // account's cookies over the new ones in the shared jar. The questions before that go out with
+        // this sign-in's own cookies and do not touch that jar. The resume in the finally below covers
+        // every exit, including the ones that throw.
         await SuspendPollingAsync().ConfigureAwait(true);
         try
         {
             if (token.IsCancellationRequested)
             {
-                return; // closed while the last poll finished, so the jar already holds what it should
-            }
-
-            // Only now is nothing else using the jar: the poll just waited for could still write a
-            // cookie of the active account into it. The User-Agent goes with the cookies, because
-            // Cloudflare ties them to the browser they were issued to.
-            _hasSharedJar = true;
-            _accountStore.PrimeCookies(sessionKey, _pendingCookieHeader);
-            if (CapturedUserAgent is { Length: > 0 } userAgent)
-            {
-                OnTransportUserAgent?.Invoke(userAgent);
+                return; // closed while the last poll finished
             }
 
             await DiscoverOrganizationsCoreAsync(sessionKey, token).ConfigureAwait(true);
@@ -1310,21 +1280,6 @@ public sealed class AuthManager
         {
             OnResumePolling?.Invoke();
         }
-    }
-
-    /// Puts the active account's cookies and its User-Agent back after this sign-in took their place. When
-    /// it did not, or gave them back already, a poll can be running: it would lose the cookies it is about
-    /// to go out with, and the newer ones claude.ai has sent since they were stored.
-    private void RestoreActiveSession()
-    {
-        if (!_hasSharedJar)
-        {
-            return;
-        }
-
-        _hasSharedJar = false;
-        _accountStore.RestoreActiveCookies();
-        OnTransportUserAgent?.Invoke(null);
     }
 
     private async Task SuspendPollingAsync()
@@ -1351,9 +1306,8 @@ public sealed class AuthManager
             // before the close: the error card would be about a sign-in nobody is waiting for.
             // Filtered on OUR token: an HTTP request timeout (ClaudeApi's own 30s deadline) also
             // throws TaskCanceledException, but with this token un-cancelled and no teardown coming.
-            // Swallowing that left the spinner up until the inactivity timer, the capture guard set,
-            // and the shared jar primed with the new identity while polling resumed. It falls to the
-            // generic catch below instead, which restores the active account's cookies.
+            // Swallowing that left the spinner up until the inactivity timer and the capture guard set.
+            // It falls to the generic catch below instead.
             return;
         }
         catch (ClaudeAuthException authEx)
@@ -1425,11 +1379,6 @@ public sealed class AuthManager
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
                 {
                     LoginState = LoginState.Picker;
-                    // Discovery already ran for the new identity; the org picker is a user-paced
-                    // wait. Restore the active account's cookies for its duration so its poll is undisturbed
-                    // (the chosen account re-primes on commit via UpsertAccount/SwitchTo). On cancel/timeout
-                    // the teardown paths restore again; on pick-cancel HandleOrgDiscoveryFailure does.
-                    RestoreActiveSession();
                     // The picker waits on a person and can sit open for minutes. Polling resumes for
                     // that wait and is suspended again once the choice triggers the next write.
                     OnResumePolling?.Invoke();
@@ -1577,10 +1526,6 @@ public sealed class AuthManager
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
         _hasCapturedSession = false;
-        // Discovery failed after the capture primed the jar with the (possibly invalid) new identity.
-        // Restore the active account's cookies so it keeps polling normally behind the error card,
-        // instead of being clobbered until the user retries or restarts (mirrors ManualSignIn).
-        RestoreActiveSession();
         LoginState = LoginState.ErrorWith(message);
     }
 

@@ -323,9 +323,10 @@ try {
   #   - opens another account by a click on its row. That starts without numbers.
   #   - presses Retry Now, or clicks the row of the open account while that is refused. Both keep the last
   #     numbers. Opening the panel does the same, 15 seconds after the last request at the earliest.
-  #   - tries to sign in. The app asks nothing meanwhile, because both use the same cookies, and asks about
-  #     the open account as soon as the attempt ends, also when it was refused. Nothing else in the app makes
-  #     it ask again about an open account that works, so this is the way to a refusal over numbers.
+  #   - tries to sign in. The app asks nothing meanwhile, because a late answer could bring the old account's
+  #     cookies back over the new ones, and asks about the open account as soon as the attempt ends, also when
+  #     it was refused. Nothing else in the app makes it ask again about an open account that works, so this is
+  #     the way to a refusal over numbers.
 
   # Two people in one organization (issue #64). The stand-in answers by the session a request carries, so
   # an entry that got the other person's session shows the other person's numbers.

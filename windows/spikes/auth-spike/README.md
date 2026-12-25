@@ -11,8 +11,8 @@ login, on a live network.
 ## Why it references the production project
 
 `AuthSpike.csproj` has a `ProjectReference` to `../../src/ClaudeBatteryWin/ClaudeBatteryWin.csproj`,
-so the gate fires through the REAL `ClaudeApi` transport and the REAL `AccountStore.PrimeCookies`
-jar-priming. The result is a verdict about the shipped code, not a copy that can drift.
+so the gate fires through the REAL `ClaudeApi` transport and the REAL `AccountStore.CreateCookieJar`.
+The result is a verdict about the shipped code, not a copy that can drift.
 
 ## Run
 

@@ -107,7 +107,7 @@ public sealed class AccountLabelTests : IDisposable
     [InlineData(false)]
     public async Task ChoosingAnOrganisationInThePicker_StoresTheAddressOfThePersonWhoSignedIn(bool someoneElseIsActive)
     {
-        // While the picker is up, the shared jar goes back to the active account, or to nobody.
+        // While the picker is up, the shared jar holds the active account's cookies, or nobody's.
         var store = NewStore();
         if (someoneElseIsActive)
         {

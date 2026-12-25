@@ -36,7 +36,7 @@ internal sealed class EntryOwnerCheck
     /// </summary>
     /// <param name="orgs">The organizations this sign-in listed.</param>
     /// <param name="cookieHeader">The sign-in's own cookies, or null when only a session key is known.</param>
-    /// <param name="userAgent">The sign-in's own browser, or null when it is not known.</param>
+    /// <param name="userAgent">The browser the sign-in's own requests name, or null when it is not known.</param>
     /// <exception cref="OperationCanceledException">The sign-in was abandoned. Nothing was written.</exception>
     /// <exception cref="AccountPersistenceException">An entry could not be saved under its real address.</exception>
     public static async Task<EntryOwnerCheck> RunAsync(

@@ -103,9 +103,9 @@ public sealed class UsageService : IDisposable
     /// returns, exactly like one superseded by an account switch (KTD3).
     private int _suspendEpoch;
 
-    /// How many sign-ins currently hold polling paused (R22, KTD3). A count, not a flag: a manual
-    /// paste and a browser sign-in can overlap, and both write the shared jar, so polling restarts
-    /// only when the LAST of them resumes. A resume with nothing held is a no-op, so the count can
+    /// How many sign-ins currently hold polling paused. A count, not a flag: a manual paste and a
+    /// browser sign-in can overlap, and either can still store an account after the other is done, so
+    /// polling restarts only when the LAST of them resumes. A resume with nothing held is a no-op, so the count can
     /// never go negative. Guarded by _gate.
     private int _suspendCount;
 
@@ -302,21 +302,21 @@ public sealed class UsageService : IDisposable
     /// genuinely-stopped poller from a live one (RestartPolling mints a fresh CTS), so the chained
     /// re-arm cannot resurrect polling after a 401/403 (U3 zombie-timer fix).
     /// <summary>
-    /// Stop polling for the duration of a sign-in, and wait until nothing is in flight (R22, KTD3).
+    /// Stop polling for the duration of a sign-in, and wait until nothing is in flight.
     ///
-    /// A sign-in rewrites the shared cookie jar. A poll that is already running reads that jar, so
-    /// without this it can answer with credentials that are half-written or belong to a different
-    /// account, get a 401 back, and mark a perfectly healthy account expired - with polling stopped
-    /// and nothing left to restart it. That is the bug this closes.
+    /// A sign-in that works puts the new account's cookies in the shared jar. The cookies that come with
+    /// the answer to a poll go into that same jar, a new session key among them. So a late answer could
+    /// write the previous account's session over the new one, and the new account would poll with it from
+    /// then on.
     ///
     /// Awaiting the in-flight poll is the part that matters. Cancelling it alone would still leave a
-    /// request mid-flight, reading the jar while it is being rewritten. The suspend epoch covers the
-    /// other half: a response that arrives after this returns is discarded exactly like one from a
-    /// superseded account switch.
+    /// moment in which its answer reaches the jar. The suspend epoch covers the other half: what that poll
+    /// found out is discarded exactly like the answer to one from a superseded account switch, because the
+    /// sign-in may be replacing the very session it asked with.
     ///
     /// Suspends nest: every call must be paired with one <see cref="ResumePolling"/>, and polling
-    /// stays paused until the last pair closes, so an overlapping manual paste and browser sign-in
-    /// cannot resume polling while the other is still writing the jar.
+    /// stays paused until the last pair closes, so of an overlapping manual paste and browser sign-in
+    /// neither can resume polling while the other may still store an account.
     /// </summary>
     public async Task SuspendPollingAsync()
     {
@@ -372,7 +372,7 @@ public sealed class UsageService : IDisposable
             _suspendCount--;
             if (_suspendCount > 0)
             {
-                return; // another sign-in is still writing the jar; the last resume restarts
+                return; // another sign-in is still running; the last resume restarts
             }
             if (_disposed || _organizationId is null)
             {
@@ -613,7 +613,7 @@ public sealed class UsageService : IDisposable
                 dispatchSuspendEpoch = _suspendEpoch;
                 if (_suspendCount > 0)
                 {
-                    return; // a sign-in is rewriting the jar; this poll must not read it
+                    return; // a sign-in is running; this poll's answer could overwrite its cookies
                 }
                 if (dispatchGeneration != _accountGeneration)
                 {
@@ -954,7 +954,7 @@ public sealed class UsageService : IDisposable
         lock (_gate)
         {
             // Discard a 401/403 from a superseded poll: it must never flag the now-active account,
-            // and a 401 caused by a sign-in rewriting the jar mid-poll must never flag anything.
+            // and a 401 about a session that a sign-in may be replacing must never flag anything.
             if (cancellationToken.IsCancellationRequested
                 || IsSupersededGeneration(dispatchGeneration)
                 || IsSupersededBySignIn(dispatchSuspendEpoch))
@@ -1051,8 +1051,8 @@ public sealed class UsageService : IDisposable
 
     /// <summary>
     /// True when a sign-in began after this poll was dispatched. Treated exactly like a superseded
-    /// generation: the response belongs to credentials that are no longer the ones in the jar, so it
-    /// must not land - least of all a 401 that would mark a healthy account expired (R22).
+    /// generation: the response may be about the very session that sign-in replaces, so it must not
+    /// land - least of all a 401 that would mark the account expired just as it is repaired.
     /// MUST be called inside the <c>_gate</c> lock.
     /// </summary>
     private bool IsSupersededBySignIn(int dispatchSuspendEpoch)

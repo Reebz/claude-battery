@@ -225,6 +225,9 @@ internal sealed class SignInRig
     /// How often the check after a poll said that it changed an entry.
     public int Corrections { get; private set; }
 
+    /// How often the shared transport was replaced, which cuts off a poll that is still running on it.
+    public int TransportChanges { get; private set; }
+
     /// The session and User-Agent polling would go out with, each time it was resumed.
     public List<(string? SessionKey, string UserAgent)> Resumes { get; } = new();
 
@@ -241,6 +244,7 @@ internal sealed class SignInRig
             {
                 api.Swap(Server.Connect(jar, userAgent));
                 _transportUserAgent = userAgent;
+                TransportChanges++;
             }
         }
 
@@ -258,20 +262,22 @@ internal sealed class SignInRig
         }
         store.ActiveAccountChanged += () =>
         {
-            UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
             if (store.ActiveAccount is { } active)
             {
+                UseUserAgent(App.ResolveSeedUserAgent(active));
                 Usage.SwitchAccount(active.OrganizationId);
+            }
+            else
+            {
+                Usage.ClearAccount();
             }
         };
         Manager = new AuthManager(api, store, new FakeLoginWebViewFactory(Window), Picker, loginTimeout)
         {
-            OnTransportUserAgent = ua => UseUserAgent(ua ?? App.ResolveSeedUserAgent(store.ActiveAccount)),
             OnSuspendPolling = Usage.SuspendPollingAsync,
             OnResumePolling = Resumed,
             OnSignInConfirmation = Confirmations.Add,
         };
-        Manager.OnAuthSuccess = () => UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
         Paste = new ManualSignIn(api, store) { OnSuspendPolling = Usage.SuspendPollingAsync, OnResumePolling = Resumed };
         _panel.SwitchAccountRequested += store.SwitchTo;
         _panel.RetryRequested += Usage.RetryNow;

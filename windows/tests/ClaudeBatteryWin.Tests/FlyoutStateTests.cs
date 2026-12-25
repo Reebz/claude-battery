@@ -570,7 +570,7 @@ public class FlyoutStateTests
     [InlineData(LoginStateKind.Error)]
     public void DuringASignInAndOnItsError_NoAccountCanBeOpenedOrAdded(LoginStateKind kind)
     {
-        // Opening an account rewrites the cookies that the sign-in is using.
+        // A sign-in that works opens its own account, whatever was opened meanwhile.
         var (vm, a, b) = SignedInWithTwoAccounts();
         Assert.Equal(2, vm.AccountRows.Count);
 

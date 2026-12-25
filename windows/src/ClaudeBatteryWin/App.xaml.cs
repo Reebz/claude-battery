@@ -295,9 +295,9 @@ public partial class App : Application
         _accountStore = new AccountStore(_cookieJar, _secretStore);
 
         // The outbound UA must equal the WebView2 session UA verbatim (necessary, not sufficient,
-        // for Cloudflare). It is read as soon as the sign-in window's browser is up and swapped
-        // in via RebuildApiWithUserAgent. The transport is wrapped in a SwappableClaudeApi so the
-        // UsageService/ManualSignIn can hold ONE reference while the inner transport is replaced on
+        // for Cloudflare). It is read as soon as the sign-in window's browser is up, stored with the
+        // account, and swapped in when that account is opened. The transport is wrapped in a
+        // SwappableClaudeApi so the UsageService/ManualSignIn can hold ONE reference while the inner transport is replaced on
         // login (without modifying those units). Until a login happens this session, the inner is a
         // ClaudeApi seeded with a plausible fallback Chromium-Edge UA so a restored-account first
         // poll works (the U2 spike resolves whether this clears Cloudflare; if not, an in-WebView2
@@ -305,7 +305,7 @@ public partial class App : Application
         // Seed the inner transport with the RESTORED account's captured UA (U2) so a cold-start poll
         // carries the same UA the login session used (a Cloudflare necessity), not the frozen
         // DefaultUserAgent. The SwappableClaudeApi wrapper is unchanged - a live login still swaps the
-        // freshest UA in via OnAuthSuccess; this only fixes the no-login-this-session restore path.
+        // freshest UA in via OnActiveAccountChanged; this only fixes the no-login-this-session restore path.
         var seedUserAgent = ResolveSeedUserAgent(_accountStore.ActiveAccount);
         _api = new SwappableClaudeApi(new ClaudeApi(_cookieJar, seedUserAgent));
         _transportUserAgent = seedUserAgent;
@@ -393,13 +393,10 @@ public partial class App : Application
         _autostart.RefreshPath();
         _manualSignIn = new ManualSignIn(_api, _accountStore);
 
-        // Nothing polls while a sign-in is rewriting the shared cookie jar, or a poll answered on
-        // half-written credentials marks a healthy account expired and stops (R22).
+        // Nothing polls while a sign-in is checked and stored: a late answer to a poll could write the
+        // previous account's cookies over the new ones in the shared jar.
         _authManager.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _authManager.OnResumePolling = () => _usageService?.ResumePolling();
-        // The sign-in window's User-Agent while it signs in, and the active account's own after that.
-        _authManager.OnTransportUserAgent =
-            ua => RebuildApiWithUserAgent(ua ?? ResolveSeedUserAgent(_accountStore?.ActiveAccount));
         _manualSignIn.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _manualSignIn.OnResumePolling = () => _usageService?.ResumePolling();
 
@@ -428,9 +425,9 @@ public partial class App : Application
     /// the login session UA verbatim. The <see cref="SwappableClaudeApi"/> replaces its inner
     /// transport in place and disposes the prior one, so the <see cref="UsageService"/>,
     /// <see cref="ManualSignIn"/>, and <see cref="AuthManager"/> keep their single reference. Called
-    /// when a sign-in starts and ends (<see cref="AuthManager.OnTransportUserAgent"/>), after one
-    /// succeeds, and when another account becomes active. A re-seed with the UA the transport
-    /// already runs keeps the current transport (review F2).
+    /// only when an account becomes active or its session changes (<see cref="OnActiveAccountChanged"/>),
+    /// which is also when the store puts that account's cookies in the shared jar. A re-seed with the UA
+    /// the transport already runs keeps the current transport (review F2).
     /// </summary>
     private void RebuildApiWithUserAgent(string userAgent)
     {
@@ -1180,17 +1177,8 @@ public partial class App : Application
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            // The sign-in may have written the plan fields; publish before the first poll reads them.
-            PublishPolledAccount();
-            if (_accountStore?.ActiveAccount is { } active)
-            {
-                // Repoint the transport at the UA of the account that is active now (necessary for
-                // Cloudflare): the one this sign-in captured, which is stored with it, unless a paste
-                // finished in the same moment and made its own account the active one.
-                RebuildApiWithUserAgent(ResolveSeedUserAgent(active));
-                _usageService?.StartPolling(active.OrganizationId);
-            }
-
+            // Polling is not started here. Every sign-in that works has changed the active account or its
+            // session, so OnActiveAccountChanged has done that already, with that account's User-Agent.
             SyncViewModelFromServices();
             RefreshIcon();
             // An open Settings window shows the new account without a reopen.
