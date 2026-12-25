@@ -442,7 +442,7 @@ public sealed class RepairAllTests : IDisposable
     {
         var store = NewStore();
         var entries = new[] { ("bob@example.com", "sk-CAT"), ("Account 2", "sk-BOB") };
-        SignInRig.StoreTogether(store, "org-1", isStoredFirst ? entries : entries.Reverse().ToArray());
+        SignInRig.StoreTogether(store, "org-1", isStoredFirst ? entries : Enumerable.Reverse(entries).ToArray());
         var rig = new SignInRig(store, _jar);
         rig.Server.Knows("sk-CAT", "cat@example.com", "org-1");
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
