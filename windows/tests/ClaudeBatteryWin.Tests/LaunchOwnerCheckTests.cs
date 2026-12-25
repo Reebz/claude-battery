@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using ClaudeBatteryWin.Models;
@@ -159,7 +160,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
                 "org-2: alice@example.com with sk-ALICE",
             },
             rig.StoredEntries());
-        Assert.Equal(new[] { "sk-WHO", "sk-ALICE" }, rig.SessionsAskedAbout());
+        Assert.Equal(1, rig.SessionsAskedAbout().Count(s => s == "sk-WHO"));
         Assert.Equal(1, rig.Corrections);
     }
 
@@ -183,6 +184,28 @@ public sealed class LaunchOwnerCheckTests : IDisposable
                 "org-1: eve@example.com with sk-EVE",
             },
             rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task AnAddressThatCouldNotBeWritten_IsAskedForAgain_BecauseThatSessionCanHaveEndedSince()
+    {
+        // Alice's entry holds Bob's old session, and he has signed in since. Only his old one is answered about
+        // at first, so nothing is written yet. By the next good poll it has ended, and it must not take the place
+        // of the one he signed in with.
+        var rig = Launch(SignInRig.Stored("alice@example.com", "sk-BOB", "org-1"));
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.Knows("sk-BOB-2", "bob@example.com", "org-1");
+        await rig.SignInAsync("window", "sk-BOB-2");
+        rig.Server.AnswersInstead = (path, sessionKey) =>
+            path == "/api/account" && sessionKey == "sk-BOB-2" ? FakeClaudeServer.Answer("timeout") : null;
+        await rig.PollAsync();
+        var both = new[] { "org-1: alice@example.com with sk-BOB", "org-1: bob@example.com with sk-BOB-2" };
+        Assert.Equal(both, rig.StoredEntries());
+
+        rig.Server.AnswersInstead = (_, sessionKey) => sessionKey == "sk-BOB" ? FakeClaudeServer.Answer("401") : null;
+        await rig.PollAsync();
+
+        Assert.Equal(both, rig.StoredEntries());
     }
 
     [Theory]
@@ -260,6 +283,51 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         Assert.Equal(
             new[] { "org-1: bob@example.com with sk-BOB", "org-1: bob@example.com with sk-CAT" },
             StoredEntriesAfterARestart());
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task WhileTheListStaysLocked_APersonWithoutAnAddressCanSignInAgain(string route)
+    {
+        new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"))
+            .UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-9"));
+        using var list = new FileStream(
+            Path.Combine(_root, "accounts.json"), FileMode.Open, FileAccess.Read, FileShare.None);
+        var rig = Launch();
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-1");
+        rig.Server.Knows("sk-ALICE-2", "alice@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, _) => path == "/api/account" ? FakeClaudeServer.Answer("500") : null;
+        await rig.SignInAsync("window", "sk-ALICE");
+        Assert.Equal(new[] { "org-1: Account 1 with sk-ALICE" }, rig.StoredEntries());
+
+        rig.Server.AnswersInstead = null;
+        await rig.SignInAsync(route, "sk-ALICE-2");
+
+        Assert.True(rig.SignedIn);
+        Assert.Equal(new[] { "org-1: alice@example.com with sk-ALICE-2" }, rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task WhileTheListStaysLocked_AGoodPollDoesNotWaitForItWhenEveryAddressIsRight()
+    {
+        // One try to read a locked file takes 0.2 seconds, on the thread of the windows.
+        new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"))
+            .UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-9"));
+        using var list = new FileStream(
+            Path.Combine(_root, "accounts.json"), FileMode.Open, FileAccess.Read, FileShare.None);
+        var rig = Launch();
+        for (var i = 0; i < 8; i++)
+        {
+            rig.Server.Knows($"sk-{i}", $"person{i}@example.com", "org-1");
+            await rig.SignInAsync("window", $"sk-{i}");
+        }
+
+        var watch = Stopwatch.StartNew();
+        await rig.PollAsync();
+
+        Assert.Equal(8, rig.SessionsAskedAbout().Distinct().Count());
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(1));
     }
 
     // --- When it runs, and how often -------------------------------------------------------------
@@ -368,7 +436,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         }
 
         Assert.Equal(5, rig.SessionsAskedAbout().Count(s => s == "sk-BOB"));
-        Assert.Equal(1, rig.SessionsAskedAbout().Count(s => s == "sk-ALICE")); // who that is was said the first time
+        Assert.Equal(5, rig.SessionsAskedAbout().Count(s => s == "sk-ALICE")); // hers has not been written either
         Assert.Equal(
             new[] { "org-1: Account 2 with sk-ALICE", "org-1: alice@example.com with sk-BOB" }, rig.StoredEntries());
     }

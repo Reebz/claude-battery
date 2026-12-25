@@ -847,6 +847,37 @@ public sealed class AccountStoreTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnEntryLockedAtLaunch_StaysWhenNobodyIsNamed_AlsoBesideAnEntryWithTheSameAddress(bool asARepair)
+    {
+        // Two entries of one person are what an earlier locked file can leave. The session on the one that can be
+        // read has ended, so a sign-in without a name may go on it. That says nothing about the locked one.
+        var first = NewStore(new CookieContainer());
+        first.UpsertAccount(EntryOf("Account 1", "org-A", "sk-LOCKED"));
+        first.UpsertAccount(EntryOf("alice@example.com", "org-B", "sk-OTHER"));
+        var lockedId = first.Accounts[0].Id;
+        File.WriteAllText(_metadataPath, File.ReadAllText(_metadataPath)
+            .Replace("\"org-B\"", "\"org-A\"").Replace("\"Account 1\"", "\"alice@example.com\""));
+        var store = LaunchWithLocked("secret", lockedId);
+        var readable = Assert.Single(store.Accounts);
+
+        if (asARepair)
+        {
+            store.RepairFromSignIn(
+                readable, Array.Empty<Organization>(), "sk-NEW", cookieHeader: null, userAgent: null, resolvedEmail: null);
+        }
+        else
+        {
+            store.UpsertAccount(EntryOf("Account 2", "org-A", "sk-NEW"));
+        }
+
+        Assert.Equal(
+            new[] { "sk-LOCKED", "sk-NEW" },
+            NewStore(new CookieContainer()).Accounts.Select(a => a.SessionKey).Order());
+    }
+
+    [Theory]
     [InlineData("list", false)]
     [InlineData("secret", false)]
     [InlineData("list", true)]

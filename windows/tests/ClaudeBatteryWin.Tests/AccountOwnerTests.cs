@@ -100,6 +100,7 @@ public sealed class AccountOwnerTests
     [Theory]
     [InlineData("200 without an address")]
     [InlineData("200 in another shape")]
+    [InlineData("200 with one of the app's own labels")] // it stands for "nobody named" everywhere else
     [InlineData("200 web page")]
     [InlineData("404")]
     [InlineData("404 not_found_error")]

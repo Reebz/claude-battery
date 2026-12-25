@@ -271,7 +271,10 @@ public sealed class AccountStore
             // account (and its still-valid jar) exactly as it was.
             SaveSecret(updated);
             _accounts[existingIndex] = updated;
-            SupersedeLockedEntries(existingIndex);
+            if (AccountOwner.PersonOn(account) is not null)
+            {
+                SupersedeLockedEntries(existingIndex);
+            }
             PersistMetadata();
 
             // If the re-authed account is the active one, re-prime the jar with the fresh cookies
@@ -431,7 +434,7 @@ public sealed class AccountStore
         AuthManager.RepairPlaceholderEmail(this, account, resolvedEmail);
 
         var index = _accounts.FindIndex(a => a.Id == account.Id);
-        if (index >= 0)
+        if (index >= 0 && resolvedEmail is not null)
         {
             SupersedeLockedEntries(index);
             PersistMetadata();
@@ -528,7 +531,12 @@ public sealed class AccountStore
     /// takes it over. Both entries are as they were.</exception>
     public bool NameSessionOwner(string sessionKey, string email, Func<string, bool> mayReplace)
     {
-        if (_metadataUnreadable)
+        bool IsMisnamed(Account a) =>
+            a.SessionKey == sessionKey && AccountOwner.Compare(a, email) != OwnerMatch.Same;
+
+        // Only when there is something to write: a try to read a locked file takes 0.2 seconds, on the thread
+        // of the windows.
+        if (_metadataUnreadable && _accounts.Any(IsMisnamed))
         {
             PersistMetadata(); // reads the list, unless it is still locked
             if (_metadataUnreadable)
@@ -538,9 +546,7 @@ public sealed class AccountStore
         }
 
         var changed = false;
-        var misnamed = _accounts
-            .Where(a => a.SessionKey == sessionKey && AccountOwner.Compare(a, email) != OwnerMatch.Same)
-            .ToList();
+        var misnamed = _accounts.Where(IsMisnamed).ToList();
         foreach (var entry in misnamed)
         {
             var nickname = AccountOwner.PersonOn(entry) is null ? entry.Nickname : null;
@@ -683,7 +689,8 @@ public sealed class AccountStore
     /// weeks of measurement for no reason they could see.
     ///
     /// Without a name on both sides the locked entry stays, with its secret file, as an account of its
-    /// own. It may be somebody else's, and nothing here can ask claude.ai whose it is.
+    /// own. It may be somebody else's, and nothing here can ask claude.ai whose it is. The name has to come
+    /// from the sign-in: when nobody was named, the address on the entry it went on is only what was there.
     /// </summary>
     private void SupersedeLockedEntries(int index)
     {

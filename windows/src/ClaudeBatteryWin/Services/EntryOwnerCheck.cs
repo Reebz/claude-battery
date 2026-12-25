@@ -20,22 +20,22 @@ internal sealed class EntryOwnerCheck
     private readonly string _sessionKey;
     private readonly string? _cookieHeader;
 
-    /// The stored sessions claude.ai refused when it was asked whose they are.
-    private readonly HashSet<string> _endedSessions;
+    /// The stored sessions nobody else loses: claude.ai refused them, or named the person signing in.
+    private readonly HashSet<string> _replaceableSessions;
 
     /// The address of the person signing in, or null when claude.ai named nobody.
     public string? Person { get; }
 
     private EntryOwnerCheck(
         AccountStore store, IReadOnlyList<Organization> organizations, string sessionKey, string? cookieHeader,
-        string? person, HashSet<string> endedSessions)
+        string? person, HashSet<string> replaceableSessions)
     {
         _store = store;
         _organizations = organizations;
         _sessionKey = sessionKey;
         _cookieHeader = cookieHeader;
         Person = person;
-        _endedSessions = endedSessions;
+        _replaceableSessions = replaceableSessions;
     }
 
     /// <summary>
@@ -79,7 +79,7 @@ internal sealed class EntryOwnerCheck
 
         return new EntryOwnerCheck(
             store, orgs, sessionKey, cookieHeader, signedIn.Email,
-            answers.Where(a => a.Value.Kind == SessionOwnerKind.Refused).Select(a => a.Key).ToHashSet());
+            answers.Where(a => AccountOwner.MayReplace(a.Value, signedIn.Email)).Select(a => a.Key).ToHashSet());
     }
 
     /// <summary>
@@ -144,12 +144,13 @@ internal sealed class EntryOwnerCheck
         entry = AccountOwner.FindEntry(_store.Accounts, organizationId, Person, out var cannotChoose);
 
         // An entry that may be somebody else's can be written once its session has ended, because nobody
-        // loses a working one. One that got another session since claude.ai was asked is left alone: the
+        // loses a working one. So can one whose session is this person's, when their address could not be
+        // written on it yet. One that got another session since claude.ai was asked is left alone: the
         // answer was about the old one.
         return !cannotChoose
             && (entry is null
                 || AccountOwner.Compare(entry, Person) == OwnerMatch.Same
-                || _endedSessions.Contains(entry.SessionKey));
+                || _replaceableSessions.Contains(entry.SessionKey));
     }
 
     /// <summary>

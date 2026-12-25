@@ -9,7 +9,8 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// It waits for a good poll, because right after Windows starts the network is often not up yet, and a
 /// tray app may not start again for weeks. A session that was not reached is asked about again after the
-/// next good poll, a few times. One that was reached is not, whatever the answer.
+/// next good poll, a few times. So is one whose address could not be written yet, because it can have ended
+/// since. Any other that was reached is not, whatever the answer.
 ///
 /// UI thread only, like the <see cref="AccountStore"/> it reads and writes.
 /// </summary>
@@ -76,6 +77,15 @@ internal sealed class LaunchOwnerCheck
         try
         {
             _tries ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToDictionary(key => key, _ => 0);
+            foreach (var entry in _store.Accounts)
+            {
+                if (_answers.GetValueOrDefault(entry.SessionKey)?.Email is { } email
+                    && AccountOwner.Compare(entry, email) != OwnerMatch.Same)
+                {
+                    _answers.Remove(entry.SessionKey);
+                }
+            }
+
             foreach (var (sessionKey, tries) in _tries.ToList())
             {
                 if (tries == MaxTries || _answers.ContainsKey(sessionKey))
@@ -100,7 +110,7 @@ internal sealed class LaunchOwnerCheck
 
                 if (IsSignInRunning)
                 {
-                    return; // the answers are written after the next good poll
+                    return; // what is not written now is asked about again after the next good poll
                 }
             }
 

@@ -57,9 +57,10 @@ public static class AccountOwner
     /// the stored one: it is theirs too, or it has ended. Without an answer, or when nobody was named, it may
     /// be somebody else's, whatever the entry says.
     /// </summary>
-    public static bool MayReplace(SessionOwner? stored, string person) =>
+    /// <param name="person">The address of the person, or null when nobody was named.</param>
+    public static bool MayReplace(SessionOwner? stored, string? person) =>
         stored?.Kind == SessionOwnerKind.Refused
-        || string.Equals(stored?.Email, person, StringComparison.OrdinalIgnoreCase);
+        || (person is not null && string.Equals(stored?.Email, person, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// The organizations to mark as already added for this person. One that only somebody else is

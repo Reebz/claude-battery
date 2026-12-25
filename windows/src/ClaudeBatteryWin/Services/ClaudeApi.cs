@@ -345,7 +345,8 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         return owner;
     }
 
-    /// The address in an <c>/api/account</c> body, or null when the body has another shape.
+    /// The address in an <c>/api/account</c> body, or null when the body has another shape. One of the app's own
+    /// labels is no address: an entry that got it would still count as unnamed, and get it again without end.
     private static string? AddressIn(byte[]? body)
     {
         if (body is not { Length: > 0 })
@@ -356,7 +357,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         try
         {
             var email = JsonSerializer.Deserialize<AccountProfile>(body, JsonOptions)?.EmailAddress?.Trim();
-            return string.IsNullOrEmpty(email) ? null : email;
+            return email is null || AuthManager.IsPlaceholderEmail(email) ? null : email;
         }
         catch (JsonException)
         {

@@ -70,6 +70,7 @@ internal sealed class FakeClaudeServer
     {
         "200 without an address" => Json(HttpStatusCode.OK, "{}"),
         "200 in another shape" => Json(HttpStatusCode.OK, "{\"email_address\":42}"),
+        "200 with one of the app's own labels" => Json(HttpStatusCode.OK, "{\"email_address\":\"Account 7\"}"),
         "200 web page" => Page(HttpStatusCode.OK),
         "401" => Json(HttpStatusCode.Unauthorized, "{}"),
         "403" => Json(HttpStatusCode.Forbidden, "{}"),
