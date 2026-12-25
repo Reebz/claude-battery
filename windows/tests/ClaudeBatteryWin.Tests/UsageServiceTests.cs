@@ -591,6 +591,7 @@ public sealed class UsageServiceTests : IDisposable
     [InlineData("403 cut off", "plan", null, true, true)]
     [InlineData("Cloudflare check", "plan", AuthFailureKind.CloudflareBlock, true, true)]
     [InlineData("Cloudflare check", "API", AuthFailureKind.CloudflareBlock, true, true)]
+    [InlineData("Cloudflare's plain-text page", "plan", AuthFailureKind.CloudflareBlock, true, true)]
     [InlineData("403", "API", AuthFailureKind.NoPlanUsage, true, true)]
     [InlineData("401", "API", AuthFailureKind.Session, false, false)]
     [InlineData("401 with Cloudflare's header", "plan", AuthFailureKind.Session, false, false)]

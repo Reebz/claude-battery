@@ -142,14 +142,15 @@ public sealed class ClaudeAuthException : Exception
 public enum AuthFailureKind
 {
     /// <summary>
-    /// The session has ended (e.g. <c>account_session_invalid</c>): sign in again. Also any 403 that
-    /// names no other reason, because signing in again recovers from the most causes.
+    /// The session has ended (e.g. <c>account_session_invalid</c>): sign in again. Also any other 403 from
+    /// claude.ai that names no reason, because signing in again recovers from the most causes.
     /// </summary>
     Session,
 
     /// <summary>
-    /// A 403 with a Cloudflare bot-block tell (a <c>cf-mitigated: challenge</c> header, or an HTML
-    /// content type). The poller gives the FIRST restored poll one penalty-free retry - the shared
+    /// A 403 that Cloudflare, or another box on the way, sent instead of claude.ai (a
+    /// <c>cf-mitigated: challenge</c> header, or a content type other than claude.ai's
+    /// <c>application/json</c>). The poller gives the FIRST restored poll one penalty-free retry - the shared
     /// jar re-earns a fresh <c>__cf_bm</c> via <c>Set-Cookie</c> - then backs off.
     /// </summary>
     CloudflareBlock,

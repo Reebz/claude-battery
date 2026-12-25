@@ -569,11 +569,13 @@ public sealed class RepairAllTests : IDisposable
     [InlineData("window", "timeout")]
     [InlineData("window", "500")]
     [InlineData("window", "Cloudflare check")]
+    [InlineData("window", "Cloudflare's plain-text page")]
     [InlineData("window", "404")]
     [InlineData("window", "403 cut off")]
     [InlineData("paste", "timeout")]
     [InlineData("paste", "500")]
     [InlineData("paste", "Cloudflare check")]
+    [InlineData("paste", "Cloudflare's plain-text page")]
     [InlineData("paste", "404")]
     [InlineData("paste", "403 cut off")]
     public async Task AnUnnamedEntryClaudeSaysNothingAbout_StaysAsItIs(string route, string answer)

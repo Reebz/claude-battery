@@ -114,6 +114,7 @@ public sealed class AccountOwnerTests
     [InlineData("region block")]
     [InlineData("403 cut off")]
     [InlineData("Cloudflare check")]
+    [InlineData("Cloudflare's plain-text page")]
     [InlineData("429")]
     [InlineData("500")]
     [InlineData("timeout")]
@@ -179,6 +180,7 @@ public sealed class AccountOwnerTests
     [InlineData("500", "500")]
     [InlineData("timeout", "timeout")]
     [InlineData("Cloudflare check", "Cloudflare check")]
+    [InlineData("Cloudflare's plain-text page", "Cloudflare's plain-text page")]
     [InlineData("region block", "region block")]
     public async Task AStoredSessionThatWasNotReached_IsAskedAboutAgainLater(string account, string? organizations)
     {

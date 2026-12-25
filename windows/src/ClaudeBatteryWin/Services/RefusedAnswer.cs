@@ -14,7 +14,8 @@ internal static class RefusedAnswer
     /// and Cloudflare stops a request, before anybody looks at the session, so neither says anything about
     /// it.
     /// </summary>
-    /// <param name="fromCloudflare">The answer has one of Cloudflare's tells and never reached claude.ai.</param>
+    /// <param name="fromCloudflare">Cloudflare, or another box on the way, answered. The request never
+    /// reached claude.ai.</param>
     /// <param name="errorCode">The body's <c>error.details.error_code</c>.</param>
     /// <param name="errorType">The body's <c>error.type</c>. Given only for a request about one
     /// organization, because on any other a 404 is an endpoint that moved.</param>

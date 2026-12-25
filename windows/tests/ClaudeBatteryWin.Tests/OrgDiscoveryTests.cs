@@ -424,6 +424,7 @@ public sealed class OrgDiscoveryTests : IDisposable
     [Theory]
     [InlineData("region block", "Claude isn't available in your region. Check your VPN, then try again.")]
     [InlineData("Cloudflare check", "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")]
+    [InlineData("Cloudflare's plain-text page", "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")]
     [InlineData("no connection", "Connection error. Please try again.")]
     [InlineData("404 not_found_error", "Connection error. Please try again.")]
     [InlineData("a full account list", "You can have up to 10 accounts. Remove one first in Settings, then try again.")]

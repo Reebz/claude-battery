@@ -187,6 +187,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
     [InlineData("timeout")]
     [InlineData("500")]
     [InlineData("Cloudflare check")]
+    [InlineData("Cloudflare's plain-text page")]
     public async Task ASessionThatWasNotReached_IsAskedAboutAgainAfterTheNextGoodPoll(string answer)
     {
         var rig = Launch(

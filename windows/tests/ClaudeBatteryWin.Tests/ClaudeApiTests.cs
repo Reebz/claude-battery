@@ -281,11 +281,18 @@ public class ClaudeApiTests
         Assert.Equal(AuthFailureKind.CloudflareBlock, ex.Kind); // the documented cf-mitigated: challenge tell
     }
 
-    [Fact]
-    public async Task AuthException_403WithHtmlNoCfMitigated_FlagsCloudflareBlock()
+    [Theory]
+    [InlineData("text/html", "<html></html>")]
+    [InlineData("text/plain; charset=UTF-8", "error code: 1020")]
+    [InlineData("text/markdown", "# Access denied")]
+    [InlineData("application/problem+json", "{\"status\":403,\"error_code\":1020}")] // Cloudflare's own JSON type
+    [InlineData("text/html", "")]
+    [InlineData(null, "")]
+    [InlineData(null, "{\"error\":{\"details\":{\"error_code\":\"account_session_invalid\"}}}")]
+    public async Task AuthException_403ThatIsNotJson_NeverCameFromClaude(string? contentType, string body)
     {
-        // Belt for edge configs that omit cf-mitigated: a 403 with text/html still reads as a block.
-        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: "text/html"));
+        // Without cf-mitigated, which only a challenge page has.
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: contentType, body: body));
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
@@ -293,12 +300,15 @@ public class ClaudeApiTests
         Assert.Equal(AuthFailureKind.CloudflareBlock, ex.Kind);
     }
 
-    [Fact]
-    public async Task AuthException_403JsonNoCfMitigated_IsGenuineAuth_NotCloudflare()
+    [Theory]
+    [InlineData("application/json", "")]
+    [InlineData("application/json", "{}")]
+    [InlineData("Application/JSON; charset=utf-8", "{}")]
+    public async Task AuthException_403JsonNoCfMitigated_IsGenuineAuth_NotCloudflare(string contentType, string body)
     {
         // The key safety residual: a genuine auth 403 (application/json, no cf-mitigated) must NOT be
         // flagged a Cloudflare block, so U4 still hard-stops and prompts re-auth.
-        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: "application/json"));
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: contentType, body: body));
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
@@ -740,9 +750,10 @@ public class ClaudeApiTests
     /// <summary>
     /// Build an auth-status response with a controllable <c>cf-mitigated</c> header and content type,
     /// so the U3 Cloudflare-block discriminator can be asserted across crafted responses (header-only).
+    /// A null content type leaves the header out.
     /// </summary>
     private static HttpResponseMessage AuthResponse(
-        HttpStatusCode status, string? cfMitigated = null, string contentType = "application/json", string body = "")
+        HttpStatusCode status, string? cfMitigated = null, string? contentType = "application/json", string body = "")
     {
         var resp = new HttpResponseMessage(status);
         if (cfMitigated is not null)
@@ -750,7 +761,8 @@ public class ClaudeApiTests
             resp.Headers.TryAddWithoutValidation("cf-mitigated", cfMitigated);
         }
         resp.Content = new StringContent(body, Encoding.UTF8);
-        resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        resp.Content.Headers.ContentType =
+            contentType is null ? null : System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
         return resp;
     }
 

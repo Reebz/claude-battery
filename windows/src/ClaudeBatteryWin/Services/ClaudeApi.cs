@@ -445,13 +445,20 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     }
 
     /// <summary>
-    /// Whether Cloudflare answered instead of claude.ai, told from RESPONSE HEADERS ONLY. True when
-    /// Cloudflare's documented challenge-mitigation header <c>cf-mitigated: challenge</c> is present (its
-    /// only valid value), or the content type is HTML (a belt for edge configs that omit the header).
+    /// Whether Cloudflare, or another box on the way, answered instead of claude.ai, told from RESPONSE
+    /// HEADERS ONLY. True when Cloudflare's documented challenge-mitigation header
+    /// <c>cf-mitigated: challenge</c> is present (its only valid value), or when the content type is
+    /// anything but <c>application/json</c>, the type of claude.ai's own refusals. So HTML, plain text,
+    /// <c>application/problem+json</c> and no content type at all are a block, and an empty body is one
+    /// unless the header says <c>application/json</c>. Cloudflare sends that type only to a request that asks
+    /// for it with an Accept header, and <see cref="BuildRequest"/> sets none.
+    ///
+    /// In doubt it is a block. Calling a block an ended session stops the poll and lets another person's
+    /// sign-in replace a working entry. The other way round, the card still offers to sign in again.
+    ///
     /// Bare <c>cf-ray</c>/<c>Server: cloudflare</c> are deliberately NOT used: claude.ai sits entirely
     /// behind Cloudflare, so those are on every response (a 200, a genuine 401, a real auth 403 alike)
-    /// and add no discrimination. Mirrors the validated spike signal
-    /// (<c>windows/spikes/auth-spike/SpikeRunner.cs</c>) - keep the two definitions in sync (KTD3).
+    /// and add no discrimination.
     /// Means something on a 403 only, which <see cref="RefusedAnswer.ReasonFor"/> sees to.
     /// </summary>
     private static bool LooksLikeCloudflareBlock(HttpResponseMessage response)
@@ -467,9 +474,15 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
             }
         }
 
-        // ContentType reads the response HEADER, not the body (no ReadAsStringAsync/ByteArrayAsync).
-        return string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase);
+        return !SaysItIsJson(response);
     }
+
+    /// <summary>
+    /// Whether the content type is <c>application/json</c>. It reads the response HEADER, not the body (no
+    /// ReadAsStringAsync/ByteArrayAsync). A missing header is null and so another type.
+    /// </summary>
+    private static bool SaysItIsJson(HttpResponseMessage response) =>
+        string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The <c>error.details.error_code</c> and <c>error.type</c> of a refusal's JSON body, such as
@@ -485,7 +498,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     private static async Task<(string? Code, string? Type)> ReadErrorAsync(
         HttpResponseMessage response, CancellationToken cancellationToken)
     {
-        if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+        if (!SaysItIsJson(response))
         {
             return default;
         }

@@ -374,6 +374,7 @@ public sealed class ManualSignInTests : IDisposable
     [InlineData("region block", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.RegionUnavailable, false)]
     [InlineData("region block", "sk-1", ManualSignInResult.ResultKind.RegionUnavailable, false)]
     [InlineData("Cloudflare check", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.ConnectionBlocked, false)]
+    [InlineData("Cloudflare's plain-text page", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.ConnectionBlocked, false)]
     // Cloudflare stops a key that comes without its cookies, and pasting those too is the way out.
     [InlineData("Cloudflare check", "sk-1", ManualSignInResult.ResultKind.AuthFailed, true)]
     [InlineData("401 with Cloudflare's header", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.AuthFailed, false)]

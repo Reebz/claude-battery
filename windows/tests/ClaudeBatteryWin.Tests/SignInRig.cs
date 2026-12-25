@@ -75,6 +75,12 @@ internal sealed class FakeClaudeServer
             Content = new StreamContent(new CutOffStream()) { Headers = { ContentType = new("application/json") } },
         },
         "Cloudflare check" => Page(HttpStatusCode.Forbidden),
+        // What a Cloudflare edge address sent to a request without an Accept header, seen on 2026-12-25.
+        // It has none of the headers of a challenge.
+        "Cloudflare's plain-text page" => new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = new StringContent("error code: 1020", Encoding.UTF8, "text/plain"),
+        },
         "a balance of $5" => Json(HttpStatusCode.OK, "{\"amount\":500,\"currency\":\"USD\"}"),
         "a balance of $0" => Json(HttpStatusCode.OK, "{\"amount\":0,\"currency\":\"USD\"}"),
         "timeout" => throw new TaskCanceledException(),
