@@ -504,21 +504,40 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Writes the address claude.ai gave for a session on every entry that holds it, whatever the label
+    /// Writes the address claude.ai gave for a session on the entries that hold it, whatever the label
     /// said before. An entry that was given another session since claude.ai was asked no longer holds
     /// this one, so a late answer cannot rename it.
     ///
     /// A person has one entry for each organization. When they have one there already, it takes over the
-    /// session just checked and the duplicate is removed.
+    /// session just checked and the duplicate is removed. An earlier beta could leave somebody else's
+    /// session on that one (issue #64), and it would be lost, so while that is not ruled out both stay as
+    /// they are. This is decided for each entry, and those in other organizations do not wait for it.
+    ///
+    /// For the same reason an entry that could not be read at launch is left alone, even when it has this
+    /// address too. Nobody can say whose session it holds before the next start. When the whole list could
+    /// not be read, no address is written until it can be: one that is here by then counts as a sign-in of
+    /// that person, and their entry in the list is dropped for it.
     ///
     /// A nickname the user gave while the entry showed another person's address goes with that address. It
     /// was meant for that person, and a list shows the nickname instead of the address.
     /// </summary>
-    /// <returns>True when an entry was changed.</returns>
+    /// <param name="mayReplace">Whether this stored session is known to be that person's own, or to have
+    /// ended (<see cref="AccountOwner.MayReplace"/>).</param>
+    /// <returns>True when an entry was changed. One that stayed as it is may then have its turn.</returns>
     /// <exception cref="AccountPersistenceException">The session could not be saved on the entry that
     /// takes it over. Both entries are as they were.</exception>
-    public bool NameSessionOwner(string sessionKey, string email)
+    public bool NameSessionOwner(string sessionKey, string email, Func<string, bool> mayReplace)
     {
+        if (_metadataUnreadable)
+        {
+            PersistMetadata(); // reads the list, unless it is still locked
+            if (_metadataUnreadable)
+            {
+                return false;
+            }
+        }
+
+        var changed = false;
         var misnamed = _accounts
             .Where(a => a.SessionKey == sessionKey && AccountOwner.Compare(a, email) != OwnerMatch.Same)
             .ToList();
@@ -529,10 +548,14 @@ public sealed class AccountStore
                 && AccountOwner.Compare(a, email) == OwnerMatch.Same);
             if (own is null)
             {
-                var renamed = _accounts.IndexOf(entry);
-                _accounts[renamed] = entry with { Email = email, Nickname = nickname };
-                SupersedeLockedEntries(renamed);
+                _accounts[_accounts.IndexOf(entry)] = entry with { Email = email, Nickname = nickname };
                 PersistMetadata();
+                changed = true;
+                continue;
+            }
+
+            if (!mayReplace(own.SessionKey))
+            {
                 continue;
             }
 
@@ -544,9 +567,10 @@ public sealed class AccountStore
                 SwitchTo(own.Id); // the user stays on this account, not on the first one in the list
             }
             RemoveAccount(entry.Id);
+            changed = true;
         }
 
-        return misnamed.Count > 0;
+        return changed;
     }
 
     /// <summary>
@@ -653,10 +677,10 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Drops the entries that could not be read at launch and that turn out to be this one: the same
-    /// person in the same organization, both named. What they held moves onto this one first, or a file
-    /// that was locked for a moment would cost the user a nickname, an alert level and weeks of
-    /// measurement for no reason they could see.
+    /// Drops the entries that could not be read at launch and that a sign-in this session has replaced:
+    /// the same person in the same organization, both named. What they held moves onto the new entry
+    /// first, or a file that was locked for a moment would cost the user a nickname, an alert level and
+    /// weeks of measurement for no reason they could see.
     ///
     /// Without a name on both sides the locked entry stays, with its secret file, as an account of its
     /// own. It may be somebody else's, and nothing here can ask claude.ai whose it is.

@@ -83,13 +83,21 @@ public sealed class LaunchOwnerCheckTests : IDisposable
     }
 
     [Theory]
-    [InlineData("window")]
-    [InlineData("paste")]
-    public async Task WhenThatPersonHasSignedInAlready_OneEntryRemainsForThem(string route)
+    [InlineData("window", false)]
+    [InlineData("window", true)]
+    [InlineData("paste", false)]
+    [InlineData("paste", true)]
+    public async Task WhenThatPersonHasSignedInAlready_OneEntryRemainsForThem(string route, bool afterAFirstTry)
     {
         var rig = Launch(SignInRig.Stored("alice@example.com", "sk-BOB", "org-1"));
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
         rig.Server.Knows("sk-BOB-2", "bob@example.com", "org-1");
+        if (afterAFirstTry)
+        {
+            rig.Server.AnswersInstead = (path, _) => path == "/api/account" ? FakeClaudeServer.Answer("timeout") : null;
+            await rig.PollAsync();
+            rig.Server.AnswersInstead = null;
+        }
         await rig.SignInAsync(route, "sk-BOB-2");
         Assert.Equal(
             new[] { "org-1: alice@example.com with sk-BOB", "org-1: bob@example.com with sk-BOB-2" }, rig.StoredEntries());
@@ -125,6 +133,133 @@ public sealed class LaunchOwnerCheckTests : IDisposable
 
         Assert.Equal(
             new[] { "org-1: alice@example.com with sk-ALICE", "org-1: bob@example.com with sk-BOB" }, rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task AnEntryWhoseSessionNobodyIsNamedFor_IsNotTakenOver_AndOnlyTheEntryBesideItWaits()
+    {
+        // Alice's address is on somebody's session in one organization, and claude.ai does not say whose.
+        // Asking again would bring the same answer.
+        var before = new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"));
+        SignInRig.StoreTogether(before, "org-1", ("alice@example.com", "sk-WHO"), ("Account 2", "sk-ALICE"));
+        SignInRig.StoreTogether(before, "org-2", ("Account 3", "sk-ALICE"));
+        var rig = Launch();
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-1", "org-2");
+        rig.Server.Knows("sk-WHO", "bob@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, sessionKey) =>
+            path == "/api/account" && sessionKey == "sk-WHO" ? FakeClaudeServer.Answer("200 without an address") : null;
+
+        await rig.PollAsync();
+        await rig.PollAsync();
+
+        Assert.Equal(
+            new[]
+            {
+                "org-1: Account 2 with sk-ALICE", "org-1: alice@example.com with sk-WHO",
+                "org-2: alice@example.com with sk-ALICE",
+            },
+            rig.StoredEntries());
+        Assert.Equal(new[] { "sk-WHO", "sk-ALICE" }, rig.SessionsAskedAbout());
+        Assert.Equal(1, rig.Corrections);
+    }
+
+    [Fact]
+    public async Task WhenOneWrongAddressIsInTheWayOfAnother_OnePollCorrectsThemAll()
+    {
+        var before = new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"));
+        SignInRig.StoreTogether(
+            before, "org-1", ("Account 1", "sk-BOB"), ("bob@example.com", "sk-CAT"), ("cat@example.com", "sk-EVE"));
+        var rig = Launch();
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-1");
+        rig.Server.Knows("sk-EVE", "eve@example.com", "org-1");
+
+        await rig.PollAsync();
+
+        Assert.Equal(
+            new[]
+            {
+                "org-1: bob@example.com with sk-BOB", "org-1: cat@example.com with sk-CAT",
+                "org-1: eve@example.com with sk-EVE",
+            },
+            rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("list", "the check")]
+    [InlineData("list", "a third person's sign-in through the window")]
+    [InlineData("list", "a third person's paste")]
+    [InlineData("secret", "the check")]
+    [InlineData("secret", "a third person's sign-in through the window")]
+    [InlineData("secret", "a third person's paste")]
+    public async Task SomebodysSessionOnAnEntryThatWasLocked_IsKept_AndGetsItsOwnAddressAfterTheNextStart(
+        string locked, string namedBy)
+    {
+        // Cat's session is on Bob's entry, and another program has the list or that entry's secret open as the
+        // app starts. Bob signs in while claude.ai names nobody. Then it names him, on his new entry. That says
+        // nothing about the session on the locked one.
+        var before = new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"));
+        var lockedId = before.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-CAT", "org-1")).EntryId;
+        SignInRig rig;
+        using (new FileStream(
+            locked == "list" ? Path.Combine(_root, "accounts.json") : Secrets().BlobPath(lockedId),
+            FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            rig = Launch();
+        }
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.Knows("sk-DAN", "dan@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, _) => path == "/api/account" ? FakeClaudeServer.Answer("500") : null;
+        await rig.SignInAsync("window", "sk-BOB");
+        Assert.Equal(new[] { "org-1: Account 1 with sk-BOB" }, rig.StoredEntries());
+
+        rig.Server.AnswersInstead = null;
+        await (namedBy == "the check" ? rig.PollAsync()
+            : rig.SignInAsync(namedBy.EndsWith("window", StringComparison.Ordinal) ? "window" : "paste", "sk-DAN"));
+        Assert.Contains("org-1: bob@example.com with sk-BOB", rig.StoredEntries());
+
+        var next = Launch();
+        next.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        next.Server.Knows("sk-CAT", "cat@example.com", "org-1");
+        next.Server.Knows("sk-DAN", "dan@example.com", "org-1");
+        await next.PollAsync();
+
+        Assert.Equal(
+            new[] { "org-1: bob@example.com with sk-BOB", "org-1: cat@example.com with sk-CAT" }
+                .Concat(namedBy == "the check" ? Array.Empty<string>() : new[] { "org-1: dan@example.com with sk-DAN" }),
+            next.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AListThatStaysLockedPastTheSignIn_IsReadBeforeAnAddressIsWritten(bool pastTheCheckToo)
+    {
+        // The same two sessions. An entry in the list is dropped when somebody of that address has signed in
+        // since the start. Here nobody was named, so Bob's address must not be on his new entry by the time the
+        // list can be read.
+        new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"))
+            .UpsertAccount(SignInRig.Stored("bob@example.com", "sk-CAT", "org-1"));
+        using var list = new FileStream(
+            Path.Combine(_root, "accounts.json"), FileMode.Open, FileAccess.Read, FileShare.None);
+        var rig = Launch();
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, _) => path == "/api/account" ? FakeClaudeServer.Answer("500") : null;
+        await rig.SignInAsync("window", "sk-BOB");
+        rig.Server.AnswersInstead = null;
+        if (pastTheCheckToo)
+        {
+            await rig.PollAsync();
+            Assert.Equal(new[] { "org-1: Account 1 with sk-BOB" }, rig.StoredEntries());
+        }
+
+        list.Dispose();
+        await rig.PollAsync();
+
+        Assert.Equal(new[] { "org-1: bob@example.com with sk-BOB" }, rig.StoredEntries());
+        Assert.Equal(
+            new[] { "org-1: bob@example.com with sk-BOB", "org-1: bob@example.com with sk-CAT" },
+            StoredEntriesAfterARestart());
     }
 
     // --- When it runs, and how often -------------------------------------------------------------
@@ -218,7 +353,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
     public async Task ASessionThatIsNeverReached_IsAskedAboutFiveTimes_AndItsEntryIsStillNotTakenOver()
     {
         // Cloudflare refuses that entry's old cookies every time. The entry has Alice's address and somebody
-        // else's session, so hers cannot go on it, however often she is named.
+        // else's session, so hers cannot go on it, although she is named.
         var before = new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"));
         SignInRig.StoreTogether(before, "org-1", ("alice@example.com", "sk-BOB"), ("Account 2", "sk-ALICE"));
         var rig = Launch();
@@ -227,25 +362,13 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         rig.Server.AnswersInstead = (path, sessionKey) =>
             path == "/api/account" && sessionKey == "sk-BOB" ? FakeClaudeServer.Answer("Cloudflare check") : null;
 
-        // A sign-in begins while the first one is asked about, so hers is asked about for the last time
-        // when that one has been given up already.
-        Task? signIn = null;
-        rig.Server.WhileAnswering = path =>
-        {
-            if (path == "/api/account") signIn ??= rig.Usage.SuspendPollingAsync();
-        };
-        await rig.PollAsync();
-        await signIn!;
-        rig.Usage.ResumePolling();
-        Assert.Equal(new[] { "sk-BOB" }, rig.SessionsAskedAbout());
-
         for (var i = 0; i < 12; i++)
         {
             await rig.PollAsync();
         }
 
         Assert.Equal(5, rig.SessionsAskedAbout().Count(s => s == "sk-BOB"));
-        Assert.Equal(5, rig.SessionsAskedAbout().Count(s => s == "sk-ALICE"));
+        Assert.Equal(1, rig.SessionsAskedAbout().Count(s => s == "sk-ALICE")); // who that is was said the first time
         Assert.Equal(
             new[] { "org-1: Account 2 with sk-ALICE", "org-1: alice@example.com with sk-BOB" }, rig.StoredEntries());
     }

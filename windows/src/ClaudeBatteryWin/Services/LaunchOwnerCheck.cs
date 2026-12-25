@@ -9,7 +9,7 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// It waits for a good poll, because right after Windows starts the network is often not up yet, and a
 /// tray app may not start again for weeks. A session that was not reached is asked about again after the
-/// next good poll, a few times.
+/// next good poll, a few times. One that was reached is not, whatever the answer.
 ///
 /// UI thread only, like the <see cref="AccountStore"/> it reads and writes.
 /// </summary>
@@ -24,10 +24,12 @@ internal sealed class LaunchOwnerCheck
     /// stricter with this user. So after this many, a session is left for the next start of the app.
     private const int MaxTries = 5;
 
-    /// The sessions stored when the first good poll came in, without those claude.ai has answered about, and
-    /// how often each was asked about. One that is given up stays in here, because nobody knows whose it is.
-    /// Null before that poll.
-    private Dictionary<string, int>? _unanswered;
+    /// The sessions stored when the first good poll came in, and how often each was asked about. Null before
+    /// that poll.
+    private Dictionary<string, int>? _tries;
+
+    /// What claude.ai answered about them. One that is missing here was not reached yet, or is given up.
+    private readonly Dictionary<string, SessionOwner> _answers = new();
 
     /// The good poll last seen. A failed poll leaves the time of the one before it in place.
     private DateTimeOffset? _lastGoodPoll;
@@ -54,8 +56,8 @@ internal sealed class LaunchOwnerCheck
     private bool IsSignInRunning => _signInWindow.LoginState.IsLoginInProgress || _usage.IsSuspended;
 
     /// <summary>
-    /// Call after every change in the poll's state. Asks about one session after another, and only when
-    /// that change was a good poll and no sign-in is running.
+    /// Call after every change in the poll's state. Asks about one session after another and then writes
+    /// the addresses, and only when that change was a good poll and no sign-in is running.
     /// </summary>
     public async Task RunAsync()
     {
@@ -73,11 +75,10 @@ internal sealed class LaunchOwnerCheck
         _isAsking = true;
         try
         {
-            _unanswered ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToDictionary(key => key, _ => 0);
-            var waiting = new List<(string SessionKey, string Email)>();
-            foreach (var (sessionKey, tries) in _unanswered.ToList())
+            _tries ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToDictionary(key => key, _ => 0);
+            foreach (var (sessionKey, tries) in _tries.ToList())
             {
-                if (tries == MaxTries)
+                if (tries == MaxTries || _answers.ContainsKey(sessionKey))
                 {
                     continue;
                 }
@@ -88,36 +89,22 @@ internal sealed class LaunchOwnerCheck
                     continue;
                 }
 
-                _unanswered[sessionKey] = tries + 1;
+                _tries[sessionKey] = tries + 1;
                 var owner = await _api.GetSessionOwnerAsync(
                     sessionKey, AccountStore.CookiesAsARestartSendsThem(entry), ClaudeApi.ResolveSeedUserAgent(entry),
                     CancellationToken.None).ConfigureAwait(true);
+                if (owner.Kind != SessionOwnerKind.CannotTell)
+                {
+                    _answers[sessionKey] = owner;
+                }
+
                 if (IsSignInRunning)
                 {
-                    return;
-                }
-
-                if (owner.Kind == SessionOwnerKind.CannotTell)
-                {
-                    continue;
-                }
-
-                if (owner.Email is { } email && TakesOverAnUncheckedEntry(sessionKey, email))
-                {
-                    waiting.Add((sessionKey, email));
-                    continue;
-                }
-
-                Settle(sessionKey, owner.Email);
-            }
-
-            foreach (var (sessionKey, email) in waiting)
-            {
-                if (!TakesOverAnUncheckedEntry(sessionKey, email))
-                {
-                    Settle(sessionKey, email);
+                    return; // the answers are written after the next good poll
                 }
             }
+
+            WriteAddresses();
         }
         finally
         {
@@ -125,23 +112,45 @@ internal sealed class LaunchOwnerCheck
         }
     }
 
-    private bool TakesOverAnUncheckedEntry(string sessionKey, string email) =>
-        AccountOwner.TakesOverAnUncheckedEntry(_store.Accounts, sessionKey, email, _unanswered!.ContainsKey);
-
-    /// Writes what claude.ai answered about a session, which is then done. Null when it named nobody.
-    private void Settle(string sessionKey, string? email)
+    /// <summary>
+    /// Writes the addresses claude.ai gave, wherever that loses nobody's session
+    /// (<see cref="AccountStore.NameSessionOwner"/>). What cannot be written yet, or cannot be saved, has its
+    /// next chance after the next good poll.
+    /// </summary>
+    private void WriteAddresses()
     {
+        var corrected = false;
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var (sessionKey, owner) in _answers)
+            {
+                changed |= owner.Email is { } email && TryName(sessionKey, email);
+            }
+            corrected |= changed;
+        }
+        while (changed); // an address can be on an entry that gets another one here itself
+
+        if (corrected)
+        {
+            OnCorrected?.Invoke();
+        }
+    }
+
+    private bool TryName(string sessionKey, string email)
+    {
+        // A session that is not on the list came with a sign-in since then. That has asked whose it is.
+        bool MayReplace(string stored) =>
+            !_tries!.ContainsKey(stored) || AccountOwner.MayReplace(_answers.GetValueOrDefault(stored), email);
+
         try
         {
-            if (email is not null && _store.NameSessionOwner(sessionKey, email))
-            {
-                OnCorrected?.Invoke();
-            }
-            _unanswered!.Remove(sessionKey);
+            return _store.NameSessionOwner(sessionKey, email, MayReplace);
         }
         catch (AccountPersistenceException)
         {
-            // The entry is as it was, and its session stays on the list for the next good poll.
+            return false; // both entries are as they were
         }
     }
 }

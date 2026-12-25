@@ -71,7 +71,7 @@ internal sealed class EntryOwnerCheck
         // The window can close after the last answer arrived and before this runs.
         cancellationToken.ThrowIfCancellationRequested();
 
-        var answers = asked.Zip(owners, (entry, owner) => (entry.SessionKey, Owner: owner)).ToList();
+        var answers = asked.Zip(owners).ToDictionary(a => a.First.SessionKey, a => a.Second);
         if (signedIn.Email is not null)
         {
             WriteAddresses(store, answers);
@@ -79,28 +79,26 @@ internal sealed class EntryOwnerCheck
 
         return new EntryOwnerCheck(
             store, orgs, sessionKey, cookieHeader, signedIn.Email,
-            answers.Where(a => a.Owner.Kind == SessionOwnerKind.Refused).Select(a => a.SessionKey).ToHashSet());
+            answers.Where(a => a.Value.Kind == SessionOwnerKind.Refused).Select(a => a.Key).ToHashSet());
     }
 
     /// <summary>
-    /// Writes the addresses claude.ai gave, but none that would take over an entry it was not asked about or
-    /// could not tell anything about. The entries of such a session stay as they are.
+    /// Writes the addresses claude.ai gave, wherever that loses nobody's session
+    /// (<see cref="AccountStore.NameSessionOwner"/>).
     /// </summary>
-    private static void WriteAddresses(AccountStore store, IReadOnlyList<(string SessionKey, SessionOwner Owner)> answers)
+    private static void WriteAddresses(AccountStore store, IReadOnlyDictionary<string, SessionOwner> answers)
     {
-        var settled = answers.Where(a => a.Owner.Kind is SessionOwnerKind.Refused or SessionOwnerKind.Unnamed)
-            .Select(a => a.SessionKey).ToHashSet();
-
-        // Twice, because an address can be on an entry that gets another one here itself.
-        foreach (var (sessionKey, owner) in answers.Concat(answers))
+        bool changed;
+        do
         {
-            if (owner.Email is { } email && !AccountOwner.TakesOverAnUncheckedEntry(
-                store.Accounts, sessionKey, email, isUnanswered: key => !settled.Contains(key)))
+            changed = false;
+            foreach (var (sessionKey, owner) in answers)
             {
-                store.NameSessionOwner(sessionKey, email);
-                settled.Add(sessionKey);
+                changed |= owner.Email is { } email && store.NameSessionOwner(
+                    sessionKey, email, stored => AccountOwner.MayReplace(answers.GetValueOrDefault(stored), email));
             }
         }
+        while (changed); // an address can be on an entry that gets another one here itself
     }
 
     /// <summary>

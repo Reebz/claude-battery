@@ -53,17 +53,13 @@ public static class AccountOwner
     }
 
     /// <summary>
-    /// Whether writing this address on the entries that hold a session would put the session on another entry
-    /// of that person, whose own session nobody has answered about. An earlier beta could leave somebody
-    /// else's there (issue #64), and it would be lost.
+    /// Whether one session of a person may take the place of a stored one, given what claude.ai answered about
+    /// the stored one: it is theirs too, or it has ended. Without an answer, or when nobody was named, it may
+    /// be somebody else's, whatever the entry says.
     /// </summary>
-    /// <param name="isUnanswered">Whether claude.ai has not said yet whose this session is.</param>
-    public static bool TakesOverAnUncheckedEntry(
-        IReadOnlyList<Account> entries, string sessionKey, string email, Func<string, bool> isUnanswered) =>
-        entries.Any(own => own.SessionKey != sessionKey
-            && isUnanswered(own.SessionKey)
-            && Compare(own, email) == OwnerMatch.Same
-            && entries.Any(a => a.SessionKey == sessionKey && a.OrganizationId == own.OrganizationId));
+    public static bool MayReplace(SessionOwner? stored, string person) =>
+        stored?.Kind == SessionOwnerKind.Refused
+        || string.Equals(stored?.Email, person, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The organizations to mark as already added for this person. One that only somebody else is

@@ -430,7 +430,7 @@ public sealed class RepairAllTests : IDisposable
     }
 
     // An earlier beta could leave one person's session on the entry with another person's address. In the next
-    // two, Cat's is on Bob's entry, and his own is on one without an address. Giving that one his address
+    // four, Cat's is on Bob's entry, and his own is on one without an address. Giving that one his address
     // joins the two, and Cat's session would be lost.
 
     [Theory]
@@ -461,32 +461,82 @@ public sealed class RepairAllTests : IDisposable
     }
 
     [Theory]
-    [InlineData("window", "Cloudflare refuses its cookies")]
-    [InlineData("window", "it is in an organization the third person is not in")]
-    [InlineData("paste", "Cloudflare refuses its cookies")]
-    [InlineData("paste", "it is in an organization the third person is not in")]
+    [InlineData("window", "Cloudflare check")]
+    [InlineData("window", "200 without an address")]
+    [InlineData("paste", "Cloudflare check")]
+    [InlineData("paste", "200 without an address")]
     public async Task WhenNobodySaysWhoseASessionUnderTheWrongAddressIs_ASignInOfAThirdPersonChangesNothing(
-        string route, string because)
+        string route, string answer)
     {
         var store = NewStore();
-        var wrong = because.StartsWith("Cloudflare", StringComparison.Ordinal) ? "org-1" : "org-2";
-        SignInRig.StoreTogether(store, wrong, ("bob@example.com", "sk-CAT"), ("Account 2", "sk-BOB"));
-        if (wrong != "org-1")
-        {
-            SignInRig.StoreTogether(store, "org-1", ("Account 3", "sk-BOB")); // so Bob is asked about there
-        }
+        SignInRig.StoreTogether(store, "org-1", ("bob@example.com", "sk-CAT"), ("Account 2", "sk-BOB"));
         var rig = new SignInRig(store, _jar);
-        rig.Server.Knows("sk-CAT", "cat@example.com", "org-1", "org-2");
-        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1", "org-2");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-1");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
         rig.Server.Knows("sk-DAN", "dan@example.com", "org-1");
         rig.Server.AnswersInstead = (path, sessionKey) =>
-            path == "/api/account" && sessionKey == "sk-CAT" ? FakeClaudeServer.Answer("Cloudflare check") : null;
+            path == "/api/account" && sessionKey == "sk-CAT" ? FakeClaudeServer.Answer(answer) : null;
         var before = rig.StoredEntries();
 
         await rig.SignInAsync(route, "sk-DAN");
 
         Assert.True(rig.AskedToTryAgain);
         Assert.Equal(before, rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task ASessionUnderTheWrongAddressInAnotherOrganization_DoesNotStopASignInOfAThirdPerson(string route)
+    {
+        // Dan is not in that organization, so nobody asks about Cat's session there. Bob's own is stored in
+        // both, and only the entry beside hers has to stay without his address.
+        var store = NewStore();
+        SignInRig.StoreTogether(store, "org-2", ("bob@example.com", "sk-CAT"), ("Account 2", "sk-BOB"));
+        SignInRig.StoreTogether(store, "org-1", ("Account 3", "sk-BOB"));
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-2");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1", "org-2");
+        rig.Server.Knows("sk-DAN", "dan@example.com", "org-1");
+
+        await rig.SignInAsync(route, "sk-DAN");
+
+        Assert.True(rig.SignedIn);
+        Assert.Equal(
+            new[]
+            {
+                "org-1: bob@example.com with sk-BOB", "org-1: dan@example.com with sk-DAN",
+                "org-2: Account 2 with sk-BOB", "org-2: bob@example.com with sk-CAT",
+            },
+            rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task WhenOneWrongAddressIsInTheWayOfAnother_OneSignInCorrectsThemAll(string route)
+    {
+        // Bob's address is on Cat's session and hers on Eve's, so his can only go where it belongs once both
+        // of the others have.
+        var store = NewStore();
+        SignInRig.StoreTogether(
+            store, "org-1", ("Account 1", "sk-BOB"), ("bob@example.com", "sk-CAT"), ("cat@example.com", "sk-EVE"));
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-1");
+        rig.Server.Knows("sk-EVE", "eve@example.com", "org-1");
+        rig.Server.Knows("sk-DAN", "dan@example.com", "org-1");
+
+        await rig.SignInAsync(route, "sk-DAN");
+
+        Assert.True(rig.SignedIn);
+        Assert.Equal(
+            new[]
+            {
+                "org-1: bob@example.com with sk-BOB", "org-1: cat@example.com with sk-CAT",
+                "org-1: dan@example.com with sk-DAN", "org-1: eve@example.com with sk-EVE",
+            },
+            rig.StoredEntries());
     }
 
     [Theory]
