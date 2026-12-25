@@ -108,6 +108,9 @@ public class NoSecretsGateTests
     [InlineData("[\"who\"] = account.Email,")]
     [InlineData("[\"org\"] = account.OrganizationId,")]
     [InlineData("[\"org\"] = organization.DisplayName,")]
+    [InlineData("[\"org\"] = organization.Name,")]
+    [InlineData("[\"org\"] = chosenOrg.Uuid,")]
+    [InlineData("[\"account\"] = account.Nickname,")]
     [InlineData("[\"page\"] = url,")]
     [InlineData("[\"page\"] = e.Uri,")]
     [InlineData("[\"error\"] = refusal.Message,")]
@@ -228,7 +231,8 @@ public class NoSecretsGateTests
     /// An exception's message can quote any of it. The one message a record does carry is the text the
     /// sign-in window shows, which is the <c>value.Message</c> of the login state.
     private static readonly Regex SaysWhoOrWhere = new(
-        @"(email\w*|organizationid|organizationname|displayname|ur[il]|(?<!\bvalue)\.message)\b", RegexOptions.IgnoreCase);
+        @"(email\w*|nickname|displayname|organizationid|organizationname|org\w*\.name|uuid|ur[il]|(?<!\bvalue)\.message)\b",
+        RegexOptions.IgnoreCase);
 
     /// <summary>
     /// The roots the gate scans: the production source tree AND the throwaway <c>spikes/</c> tree (a
