@@ -318,7 +318,10 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
         var bootstrapperPath = _locateBundled();
         if (bootstrapperPath is null || !await IsTrustedAsync(bootstrapperPath, cancellationToken).ConfigureAwait(false))
         {
-            bootstrapperPath = await _download(cancellationToken).ConfigureAwait(false);
+            // Off the calling thread for the same reason as the signature check: the request starts with Windows
+            // looking for a proxy, which can take seconds too.
+            bootstrapperPath = await Task.Run(() => _download(cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
             if (bootstrapperPath is null)
             {
                 // Nothing to run: a recoverable failure, surfaced as a retry by the caller.

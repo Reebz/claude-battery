@@ -529,6 +529,25 @@ public class WebView2RuntimeTests
     }
 
     [Fact]
+    public async Task WhileWindowsLooksForAProxy_TheInstallWindowDoesNotHang()
+    {
+        // The window starts the install on its own thread. Before the first request Windows looks for a proxy,
+        // which can take seconds.
+        using var found = new ManualResetEventSlim();
+        var bootstrapper = new EvergreenBootstrapper(download: _ =>
+        {
+            found.Wait(TimeSpan.FromSeconds(5));
+            return Task.FromResult<string?>(null);
+        });
+
+        var install = bootstrapper.InstallAsync(CancellationToken.None);
+        Assert.False(install.IsCompleted);
+
+        found.Set();
+        Assert.False(await install);
+    }
+
+    [Fact]
     public void NewDownloadPath_IsAFreshUnpredictableFolderPerAttempt_NotTheOldFixedTempFile()
     {
         // E1: the old target was the fixed %TEMP%\MicrosoftEdgeWebView2Setup.exe, which another
