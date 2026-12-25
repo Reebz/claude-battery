@@ -529,7 +529,9 @@ public sealed class AccountStore
                 && AccountOwner.Compare(a, email) == OwnerMatch.Same);
             if (own is null)
             {
-                _accounts[_accounts.IndexOf(entry)] = entry with { Email = email, Nickname = nickname };
+                var renamed = _accounts.IndexOf(entry);
+                _accounts[renamed] = entry with { Email = email, Nickname = nickname };
+                SupersedeLockedEntries(renamed);
                 PersistMetadata();
                 continue;
             }
@@ -651,10 +653,10 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Drops the entries that could not be read at launch and that a sign-in this session has replaced:
-    /// the same person in the same organization, both named. What they held moves onto the new entry
-    /// first, or a file that was locked for a moment would cost the user a nickname, an alert level and
-    /// weeks of measurement for no reason they could see.
+    /// Drops the entries that could not be read at launch and that turn out to be this one: the same
+    /// person in the same organization, both named. What they held moves onto this one first, or a file
+    /// that was locked for a moment would cost the user a nickname, an alert level and weeks of
+    /// measurement for no reason they could see.
     ///
     /// Without a name on both sides the locked entry stays, with its secret file, as an account of its
     /// own. It may be somebody else's, and nothing here can ask claude.ai whose it is.

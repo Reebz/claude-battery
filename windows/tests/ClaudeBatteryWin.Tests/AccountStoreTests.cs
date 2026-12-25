@@ -847,35 +847,41 @@ public sealed class AccountStoreTests : IDisposable
     }
 
     [Theory]
-    [InlineData("list", false)]
-    [InlineData("secret", false)]
-    [InlineData("list", true)]
-    [InlineData("secret", true)]
-    public void AnEntryLockedAtLaunch_IsMergedOnceALaterSignInNamesThePerson(string locked, bool asARepair)
+    [InlineData("list", "a sign-in", "sk-NEWER")]
+    [InlineData("secret", "a sign-in", "sk-NEWER")]
+    [InlineData("list", "a repair", "sk-NEWER")]
+    [InlineData("secret", "a repair", "sk-NEWER")]
+    [InlineData("list", "claude.ai, asked about the session", "sk-NEW")]
+    [InlineData("secret", "claude.ai, asked about the session", "sk-NEW")]
+    public void AnEntryLockedAtLaunch_IsMergedOnceThePersonIsNamed(string locked, string namedBy, string session)
     {
-        // Nobody was named the first time, so both entries were kept. The second sign-in settles it,
-        // whether it is to this organization or repairs it along with another. Unmerged, the person would
-        // keep two rows, because after that neither of them is in doubt.
+        // Nobody was named the first time, so both entries were kept. A second sign-in settles it, whether it
+        // is to this organization or repairs it along with another, and so does claude.ai when somebody else
+        // signs in. Unmerged, the person would keep two rows, because after that neither of them is in doubt.
         var first = NewStore(new CookieContainer());
         var lockedId = first.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-LOCKED")).EntryId;
         first.UpdateNickname(lockedId, "Work");
         var store = LaunchWithLocked(locked, lockedId);
         var id = store.UpsertAccount(EntryOf("Account 1", "org-A", "sk-NEW")).EntryId;
 
-        if (asARepair)
+        switch (namedBy)
         {
-            store.RepairFromSignIn(
-                store.Accounts.Single(a => a.Id == id), Array.Empty<Organization>(), "sk-NEWER",
-                cookieHeader: null, userAgent: null, "alice@example.com");
-        }
-        else
-        {
-            store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-NEWER"));
+            case "a sign-in":
+                store.UpsertAccount(EntryOf("alice@example.com", "org-A", session));
+                break;
+            case "a repair":
+                store.RepairFromSignIn(
+                    store.Accounts.Single(a => a.Id == id), Array.Empty<Organization>(), session,
+                    cookieHeader: null, userAgent: null, "alice@example.com");
+                break;
+            default:
+                store.NameSessionOwner(session, "alice@example.com");
+                break;
         }
 
         var entry = Assert.Single(NewStore(new CookieContainer()).Accounts);
         Assert.Equal("alice@example.com", entry.Email);
-        Assert.Equal("sk-NEWER", entry.SessionKey);
+        Assert.Equal(session, entry.SessionKey);
         Assert.Equal("Work", entry.Nickname);
     }
 
