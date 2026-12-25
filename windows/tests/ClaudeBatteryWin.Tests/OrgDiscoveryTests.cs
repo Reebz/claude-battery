@@ -968,6 +968,90 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
     }
 
+    [Theory]
+    [InlineData("an organization to choose")]
+    [InlineData("every organization stored")]
+    [InlineData("a new organization")]
+    [InlineData("an entry that cannot be saved")]
+    public void ClosingTheWindowBetweenAnyTwoTurnsOfASignIn_EndsIt(string finds)
+    {
+        // An answer and what the sign-in does with it are two turns of the UI thread. A window that is closed
+        // in between, by the user or by the 10-minute limit, has to end the sign-in there too.
+        var turns = 0;
+        while (CloseTheWindowAfter(turns))
+        {
+            turns++;
+        }
+        Assert.True(turns >= 4, $"The sign-in was over after {turns} turns.");
+
+        // Answers false when the sign-in was over by then.
+        bool CloseTheWindowAfter(int turnsOfTheSignIn)
+        {
+            var folder = Path.Combine(_root, turnsOfTheSignIn.ToString());
+            var secrets = new SecretStore(Path.Combine(folder, "secrets"));
+            var store = new AccountStore(new CookieContainer(), secrets, Path.Combine(folder, "accounts.json"));
+            var rig = new SignInRig(store, new CookieContainer());
+            rig.Server.Knows(
+                "sk-BOB", "bob@example.com", finds == "a new organization" ? new[] { "org-1" } : new[] { "org-1", "org-2" });
+            rig.Picker.Choice = Org("org-2");
+            if (finds == "every organization stored")
+            {
+                store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-OLD", "org-1"));
+                store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-OLD", "org-2"));
+            }
+            if (finds == "an entry that cannot be saved")
+            {
+                // Alice's second session has to join the entry she already has, and a folder is in the way there.
+                rig.Server.Knows("sk-ALICE", "alice@example.com", "org-1");
+                rig.Server.Knows("sk-ALICE-2", "alice@example.com", "org-1");
+                SignInRig.StoreTogether(store, "org-1", ("alice@example.com", "sk-ALICE"), ("Account 2", "sk-ALICE-2"));
+                Directory.CreateDirectory(secrets.BlobPath(store.Accounts[0].Id) + ".tmp");
+            }
+            var before = rig.StoredEntries().Select(entry => entry.Split(" with ")[1]).ToArray();
+            var ui = new DispatcherTurns();
+            var signIn = Task.CompletedTask;
+
+            ui.Run(() => signIn = rig.SignInThroughTheWindowAsync("sk-BOB"));
+            for (var i = 0; i < turnsOfTheSignIn && !signIn.IsCompleted; i++)
+            {
+                ui.RunNext();
+            }
+            if (rig.Manager.LoginState.Kind is LoginStateKind.Active or LoginStateKind.Error)
+            {
+                return false;
+            }
+
+            ui.Run(rig.Window.RaiseClosed);
+            ui.RunUntil(signIn);
+
+            Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
+            Assert.Equal(before, rig.StoredEntries().Select(entry => entry.Split(" with ")[1]));
+            Assert.False(rig.Usage.IsSuspended);
+            ui.Run(rig.Manager.PresentLogin);
+            Assert.True(rig.Manager.HasActiveLoginWebView); // the user can start again
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task ASecondTryAgainWhileTheSessionIsChecked_StillStoresItWithItsOwnCookies()
+    {
+        // A second click on the card can reach the app after the window has already found the session again.
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Server.WhileAnswering = path =>
+        {
+            if (path == "/api/account")
+            {
+                rig.Manager.RetryLogin();
+            }
+        };
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Equal("sessionKey=sk-BOB; cf_clearance=cl-sk-BOB", Assert.Single(rig.Store.Accounts).AllCookieHeader);
+    }
+
     [Fact]
     public async Task ABrowserThatStopsWhileItsSessionIsChecked_DoesNotEndTheSignIn()
     {

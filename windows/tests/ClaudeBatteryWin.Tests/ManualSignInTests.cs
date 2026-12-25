@@ -826,6 +826,45 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("sk-A", JarSessionKey(jar));
     }
 
+    [Fact]
+    public void SignIn_CancelledBetweenAnyTwoTurns_StoresNothing()
+    {
+        // An answer and what the paste does with it are two turns of the UI thread.
+        var turns = 0;
+        while (CancelAfter(turns))
+        {
+            turns++;
+        }
+        Assert.True(turns >= 3, $"The paste was over after {turns} turns.");
+
+        // Answers false when the paste was over by then.
+        bool CancelAfter(int turnsOfThePaste)
+        {
+            var store = NewStore(new CookieContainer());
+            store.UpsertAccount(ActiveA());
+            var api = new FakeApi { Orgs = new[] { Org("org-B") }, CompleteOffThread = true };
+            using var cts = new CancellationTokenSource();
+            var ui = new DispatcherTurns();
+            Task<ManualSignInResult>? signIn = null;
+
+            ui.Run(() => signIn = new ManualSignIn(api, store).SignInAsync("sessionKey=sk-B; __cf_bm=cfB", cts.Token));
+            for (var i = 0; i < turnsOfThePaste && !signIn!.IsCompleted; i++)
+            {
+                ui.RunNext();
+            }
+            if (store.Accounts.Count > 1)
+            {
+                return false;
+            }
+
+            cts.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => ui.RunUntil(signIn!));
+            Assert.Equal("org-A", Assert.Single(store.Accounts).OrganizationId);
+            store.RemoveAccount(store.Accounts[0].Id); // the store of the next round reads the same file
+            return true;
+        }
+    }
+
     // ---- a paste asks about its own session, whatever else happens meanwhile ----
 
     [Theory]

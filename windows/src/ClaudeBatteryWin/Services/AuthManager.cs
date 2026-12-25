@@ -477,8 +477,7 @@ public sealed class AuthManager
     /// add. The switch runs last, after all the writes, so it stays the only thing that re-primes the
     /// live cookie jar.
     /// </summary>
-    private void RepairAllStoredOrganizations(
-        EntryOwnerCheck check, IReadOnlyList<Organization> plans, string sessionKey)
+    private void RepairAllStoredOrganizations(EntryOwnerCheck check, IReadOnlyList<Organization> plans)
     {
         var repaired = check.EntriesToRepair();
 
@@ -500,7 +499,7 @@ public sealed class AuthManager
             // Persist the captured WebView2 UA with the fresh cookies (U1/U2). The app points the
             // transport at the STORED UA, right after this sign-in, on every activation and at every
             // later launch: leaving it stale polled the new cf_clearance under the old UA and got a 403.
-            check.Repair(account, sessionKey, _pendingCookieHeader, CapturedUserAgent);
+            check.Repair(account, CapturedUserAgent);
         }
 
         if (target.Id != _accountStore.ActiveAccountId)
@@ -1282,7 +1281,9 @@ public sealed class AuthManager
     /// </summary>
     internal async Task DiscoverOrganizationsAsync(CancellationToken token)
     {
+        // Read once. Try again clears both while this may still be running.
         var sessionKey = _pendingSessionKey;
+        var cookieHeader = _pendingCookieHeader;
         if (sessionKey is null)
         {
             LoginState = LoginState.Idle;
@@ -1304,7 +1305,7 @@ public sealed class AuthManager
                 return; // closed while the last poll finished
             }
 
-            await DiscoverOrganizationsCoreAsync(sessionKey, token).ConfigureAwait(true);
+            await DiscoverOrganizationsCoreAsync(sessionKey, cookieHeader, token).ConfigureAwait(true);
         }
         finally
         {
@@ -1320,13 +1321,13 @@ public sealed class AuthManager
         }
     }
 
-    private async Task DiscoverOrganizationsCoreAsync(string sessionKey, CancellationToken token)
+    private async Task DiscoverOrganizationsCoreAsync(string sessionKey, string? cookieHeader, CancellationToken token)
     {
         IReadOnlyList<Organization> orgs;
         try
         {
             orgs = await _api.GetOrganizationsAsync(
-                sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+                sessionKey, cookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
             EmitOrgDiscoveryStatus("webview");
         }
         catch (Exception) when (token.IsCancellationRequested)
@@ -1391,7 +1392,11 @@ public sealed class AuthManager
             // Asked once, for every outcome below, and before the picker: that can stay open for minutes
             // while the session just accepted grows old, and its marks depend on the answers.
             var check = await EntryOwnerCheck.RunAsync(
-                _api, _accountStore, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+                _api, _accountStore, orgs, sessionKey, cookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+            if (token.IsCancellationRequested)
+            {
+                return; // closed between the last answer and this turn of the UI thread
+            }
 
             Organization chosenOrg;
             switch (SelectOrg(plans, _accountStore.Accounts, check.Person))
@@ -1403,7 +1408,7 @@ public sealed class AuthManager
                 case { Kind: OrgSelectionKind.AllAlreadyAdded } all:
                     // This person already has every organization they could choose, so there is nothing
                     // to ask: this sign-in repairs all of them at once (R16, F2).
-                    RepairAllStoredOrganizations(check, plans: all.Orgs!, sessionKey);
+                    RepairAllStoredOrganizations(check, plans: all.Orgs!);
                     return;
 
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
@@ -1459,7 +1464,7 @@ public sealed class AuthManager
             // succeeds (R58).
             // A secret-blob write failure throws AccountPersistenceException (caught below) with
             // nothing changed in the store.
-            var saved = check.Save(chosenOrg, sessionKey, _pendingCookieHeader, CapturedUserAgent);
+            var saved = check.Save(chosenOrg, CapturedUserAgent);
             if (saved.Outcome == UpsertOutcome.LimitReached)
             {
                 HandleOrgDiscoveryFailure(
@@ -1474,7 +1479,7 @@ public sealed class AuthManager
 
             // Every OTHER stored organization under this login is revived by the same credentials.
             // Done before the switch below, so the switch stays the last thing to touch the jar.
-            var siblings = check.RepairOthers(saved.EntryId, sessionKey, _pendingCookieHeader, CapturedUserAgent);
+            var siblings = check.RepairOthers(saved.EntryId, CapturedUserAgent);
 
             // Activate the entry that took the session (new id, or the pre-existing one on re-auth),
             // but ONLY when it is not already active. UpsertAccount already activates+bumps the active
@@ -1497,11 +1502,11 @@ public sealed class AuthManager
             StopLoginWindow();
             OnAuthSuccess?.Invoke();
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception) when (token.IsCancellationRequested)
         {
-            // Teardown owns state after a cancel; never re-drive it from here. Only a cancel of OUR
-            // token means a teardown is coming; any other cancellation (a request timeout) is a
-            // failure and lands in the generic catch below.
+            // Teardown owns state after a cancel; never re-drive it from here, also when an entry could not
+            // be saved just before the close. Only a cancel of OUR token means a teardown is coming; any
+            // other cancellation (a request timeout) is a failure and lands in the generic catch below.
             return;
         }
         catch (AccountPersistenceException)

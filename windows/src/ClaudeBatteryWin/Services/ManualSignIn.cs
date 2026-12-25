@@ -48,7 +48,7 @@ public sealed class ManualSignIn
     /// (the Mac <c>pendingManualSignIn</c>). Cleared on every fresh <see cref="SignInAsync"/> so a
     /// stale credential is never retained.
     /// </summary>
-    private (string SessionKey, string? CookieHeader, EntryOwnerCheck Check)? _pending;
+    private EntryOwnerCheck? _pending;
 
     /// Counts the pastes. Settings can be closed and opened again while one is being checked, and only the
     /// newest may leave a choice behind: the organizations on screen are its own.
@@ -263,6 +263,9 @@ public sealed class ManualSignIn
             return ManualSignInResult.SaveFailed;
         }
 
+        // What follows the check runs in a later turn of the UI thread, and the caller can cancel in between.
+        cancellationToken.ThrowIfCancellationRequested();
+
         // ONE org-selection rule, shared with the WebView path (AuthManager.SelectOrg); never blindly
         // orgs[0].
         var selection = AuthManager.SelectOrg(plans, _accountStore.Accounts, check.Person);
@@ -270,23 +273,22 @@ public sealed class ManualSignIn
         if (selection.Kind == OrgSelectionKind.AllAlreadyAdded)
         {
             // Nothing new to add: this paste is a repair of everything it can reach (R16).
-            return RepairAllStoredOrganizations(
-                check, plans: selection.Orgs!, parsed.SessionKey, parsed.CookieHeader);
+            return RepairAllStoredOrganizations(check, plans: selection.Orgs!);
         }
 
         if (selection.Kind == OrgSelectionKind.NeedsChoice)
         {
-            // Stash the pasted credential for the pick. The active account polls on while the user
-            // chooses, and CompleteWithChosenOrg stores the choice.
+            // Keep the check, and the pasted session with it, for the pick. The active account polls on
+            // while the user chooses, and CompleteWithChosenOrg stores the choice.
             if (paste == _latestPaste)
             {
-                _pending = (parsed.SessionKey, parsed.CookieHeader, check);
+                _pending = check;
             }
             return ManualSignInResult.NeedsOrgChoice(
                 selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person));
         }
 
-        return AddOrReactivate(check, selection.Org!, parsed.SessionKey, parsed.CookieHeader);
+        return AddOrReactivate(check, selection.Org!);
     }
 
     /// <summary>
@@ -296,13 +298,13 @@ public sealed class ManualSignIn
     /// </summary>
     public ManualSignInResult CompleteWithChosenOrg(Organization org)
     {
-        if (_pending is not { } ctx)
+        if (_pending is not { } check)
         {
             return ManualSignInResult.InvalidInput;
         }
 
         _pending = null;
-        return AddOrReactivate(ctx.Check, org, ctx.SessionKey, ctx.CookieHeader);
+        return AddOrReactivate(check, org);
     }
 
     /// <summary>
@@ -320,8 +322,7 @@ public sealed class ManualSignIn
     /// still holds its own cookies and nothing re-activates it, since its credentials did not change;
     /// polling picks up again through the resume in <see cref="SignInAsync"/>'s finally.
     /// </summary>
-    private ManualSignInResult RepairAllStoredOrganizations(
-        EntryOwnerCheck check, IReadOnlyList<Organization> plans, string sessionKey, string? cookieHeader)
+    private ManualSignInResult RepairAllStoredOrganizations(EntryOwnerCheck check, IReadOnlyList<Organization> plans)
     {
         var toRefresh = check.EntriesToRepair();
         var withPlan = EntryOwnerCheck.EntriesIn(plans, toRefresh);
@@ -339,7 +340,7 @@ public sealed class ManualSignIn
                 // No UA (userAgent: null): a pasted header comes from the user's own browser, whose UA
                 // this app never sees, and a new pasted account stores none either. Null keeps the
                 // stored UA rather than wiping it.
-                check.Repair(account, sessionKey, cookieHeader, userAgent: null);
+                check.Repair(account, userAgent: null);
                 refreshedIds.Add(account.Id);
             }
         }
@@ -359,8 +360,7 @@ public sealed class ManualSignIn
         return ManualSignInResult.AlreadySignedInAllOrgs(refreshedIds.Count, activeRefreshed);
     }
 
-    private ManualSignInResult AddOrReactivate(
-        EntryOwnerCheck check, Organization org, string sessionKey, string? cookieHeader)
+    private ManualSignInResult AddOrReactivate(EntryOwnerCheck check, Organization org)
     {
         Account resolved;
         int repaired;
@@ -370,7 +370,7 @@ public sealed class ManualSignIn
             // it primes the jar + bumps the generation when the account becomes/stays active. An
             // AccountPersistenceException means the secret blob could not be written (nothing changed).
             // No UA for a paste, as in RepairAllStoredOrganizations: a stored one is kept.
-            var saved = check.Save(org, sessionKey, cookieHeader, userAgent: null);
+            var saved = check.Save(org, userAgent: null);
             if (saved.Outcome is UpsertOutcome.LimitReached or UpsertOutcome.CannotChoose)
             {
                 return saved.Outcome == UpsertOutcome.LimitReached
@@ -387,7 +387,7 @@ public sealed class ManualSignIn
 
             // The same credentials revive every other stored organization of this person they can reach,
             // before the switch below, so the switch stays the last thing to touch the jar (R16).
-            repaired = check.RepairOthers(resolved.Id, sessionKey, cookieHeader, userAgent: null);
+            repaired = check.RepairOthers(resolved.Id, userAgent: null);
 
             if (resolved.Id != _accountStore.ActiveAccountId)
             {

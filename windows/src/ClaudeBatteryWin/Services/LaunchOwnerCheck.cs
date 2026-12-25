@@ -125,15 +125,8 @@ internal sealed class LaunchOwnerCheck
         }
     }
 
-    /// <summary>
-    /// Whether writing this address would put the session on an entry whose own session nobody was asked
-    /// about yet. That one can be another person's too, and would be lost.
-    /// </summary>
-    private bool TakesOverAnUncheckedEntry(string sessionKey, string email) => _store.Accounts.Any(own =>
-        own.SessionKey != sessionKey
-        && _unanswered!.ContainsKey(own.SessionKey)
-        && AccountOwner.Compare(own, email) == OwnerMatch.Same
-        && _store.Accounts.Any(a => a.SessionKey == sessionKey && a.OrganizationId == own.OrganizationId));
+    private bool TakesOverAnUncheckedEntry(string sessionKey, string email) =>
+        AccountOwner.TakesOverAnUncheckedEntry(_store.Accounts, sessionKey, email, _unanswered!.ContainsKey);
 
     /// Writes what claude.ai answered about a session, which is then done. Null when it named nobody.
     private void Settle(string sessionKey, string? email)
