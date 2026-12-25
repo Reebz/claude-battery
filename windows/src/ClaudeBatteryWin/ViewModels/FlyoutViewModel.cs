@@ -19,10 +19,10 @@ namespace ClaudeBatteryWin.ViewModels;
 /// <list type="number">
 ///   <item><see cref="SigningIn"/> -- login state is signing-in.</item>
 ///   <item><see cref="LoginError"/> -- login state is an error (carries <see cref="FlyoutViewModel.LoginErrorMessage"/>).</item>
-///   <item><see cref="Unauthenticated"/> -- no active account.</item>
 ///   <item><see cref="ReauthRequired"/> -- no active account AND a saved account's security data
 ///   (DPAPI blob) could not be read (profile copy / SID change); distinct from a plain signed-out
 ///   user so the flyout can say WHY (U6/R4). A Windows-only addition with no Mac analog.</item>
+///   <item><see cref="Unauthenticated"/> -- no active account.</item>
 ///   <item><see cref="Authenticated"/> -- a usable usage snapshot exists.</item>
 ///   <item><see cref="Failed"/> -- polling failed and there is no snapshot: the
 ///   <see cref="FailureCard"/> on its own. The Mac has a branch for each reason here.</item>
@@ -935,11 +935,6 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
 
         Credits = MakeCreditsRow(usage.Credits, now);
 
-        // Model bars: the synthetic "All Models" row (real weekly aggregate, never fabricated)
-        // followed by the per-model bars in order. The Models card is omitted entirely and Resets
-        // spans full width when there are no per-model limits (KTD3) -- so HasModelBars gates on the
-        // raw per-model list, NOT on the always-present "All Models" row. Without any limit there is no
-        // weekly aggregate for that row.
         HasModelBars = usage.HasPlanLimits && usage.ModelUsages.Count > 0;
         ModelBars.Clear();
         if (HasModelBars)

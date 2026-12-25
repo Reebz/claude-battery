@@ -16,10 +16,9 @@ namespace ClaudeBatteryWin.Icons;
 /// </summary>
 internal readonly struct RenderSignature : IEquatable<RenderSignature>
 {
-    // 0 unauth, 1 authFailed, 2 statusError, 4 statusLoading, 5 battery, 6 noPlanLimits.
-    private readonly int _branch;
+    private const int NoSessionSide = -1;
 
-    // -1 when no session side is drawn.
+    private readonly int _branch;
     private readonly int _sessionPercent;
     private readonly int _weeklyPercent;
     private readonly ThemeBucket _theme;
@@ -45,7 +44,7 @@ internal readonly struct RenderSignature : IEquatable<RenderSignature>
             TrayRenderState.NoPlanLimits => new RenderSignature(6, 0, 0, theme, size),
             TrayRenderState.Battery battery => new RenderSignature(
                 5,
-                battery.Usage.HasSessionLimit ? (int)battery.Reading.SessionDisplayRemaining : -1,
+                battery.Usage.HasSessionLimit ? (int)battery.Reading.SessionDisplayRemaining : NoSessionSide,
                 (int)battery.Usage.WeeklyRemaining,
                 theme,
                 size),

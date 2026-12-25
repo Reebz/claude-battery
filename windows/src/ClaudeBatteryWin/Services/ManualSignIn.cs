@@ -48,7 +48,7 @@ public sealed class ManualSignIn
     /// (the Mac <c>pendingManualSignIn</c>). Cleared on every fresh <see cref="SignInAsync"/> so a
     /// stale credential is never retained.
     /// </summary>
-    private (string SessionKey, string? CookieHeader, IReadOnlyList<Organization> Orgs, EntryOwnerCheck Check)? _pending;
+    private (string SessionKey, string? CookieHeader, EntryOwnerCheck Check)? _pending;
 
     /// Counts the pastes. Settings can be closed and opened again while one is being checked, and only the
     /// newest may leave a choice behind: the organizations on screen are its own.
@@ -271,7 +271,7 @@ public sealed class ManualSignIn
         {
             // Nothing new to add: this paste is a repair of everything it can reach (R16).
             return RepairAllStoredOrganizations(
-                check, orgs, plans: selection.Orgs!, parsed.SessionKey, parsed.CookieHeader);
+                check, plans: selection.Orgs!, parsed.SessionKey, parsed.CookieHeader);
         }
 
         if (selection.Kind == OrgSelectionKind.NeedsChoice)
@@ -280,13 +280,13 @@ public sealed class ManualSignIn
             // chooses, and CompleteWithChosenOrg stores the choice.
             if (paste == _latestPaste)
             {
-                _pending = (parsed.SessionKey, parsed.CookieHeader, orgs, check);
+                _pending = (parsed.SessionKey, parsed.CookieHeader, check);
             }
             return ManualSignInResult.NeedsOrgChoice(
                 selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person));
         }
 
-        return AddOrReactivate(check, selection.Org!, parsed.SessionKey, parsed.CookieHeader, orgs);
+        return AddOrReactivate(check, selection.Org!, parsed.SessionKey, parsed.CookieHeader);
     }
 
     /// <summary>
@@ -302,7 +302,7 @@ public sealed class ManualSignIn
         }
 
         _pending = null;
-        return AddOrReactivate(ctx.Check, org, ctx.SessionKey, ctx.CookieHeader, ctx.Orgs);
+        return AddOrReactivate(ctx.Check, org, ctx.SessionKey, ctx.CookieHeader);
     }
 
     /// <summary>
@@ -321,8 +321,7 @@ public sealed class ManualSignIn
     /// polling picks up again through the resume in <see cref="SignInAsync"/>'s finally.
     /// </summary>
     private ManualSignInResult RepairAllStoredOrganizations(
-        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, IReadOnlyList<Organization> plans,
-        string sessionKey, string? cookieHeader)
+        EntryOwnerCheck check, IReadOnlyList<Organization> plans, string sessionKey, string? cookieHeader)
     {
         var toRefresh = check.EntriesToRepair();
         var withPlan = EntryOwnerCheck.EntriesIn(plans, toRefresh);
@@ -340,7 +339,7 @@ public sealed class ManualSignIn
                 // No UA (userAgent: null): a pasted header comes from the user's own browser, whose UA
                 // this app never sees, and a new pasted account stores none either. Null keeps the
                 // stored UA rather than wiping it.
-                _accountStore.RepairFromSignIn(account, orgs, sessionKey, cookieHeader, userAgent: null, check.Person);
+                check.Repair(account, sessionKey, cookieHeader, userAgent: null);
                 refreshedIds.Add(account.Id);
             }
         }
@@ -361,35 +360,17 @@ public sealed class ManualSignIn
     }
 
     private ManualSignInResult AddOrReactivate(
-        EntryOwnerCheck check, Organization org, string sessionKey, string? cookieHeader,
-        IReadOnlyList<Organization> orgs)
+        EntryOwnerCheck check, Organization org, string sessionKey, string? cookieHeader)
     {
-        // UpsertAccount adds a new account OR updates this person's entry in place (the corrected Mac
-        // re-auth path); it primes the jar + bumps the generation when the account becomes/stays
-        // active. An AccountPersistenceException means the secret blob could not be written (nothing
-        // changed).
-        var account = new Account
-        {
-            // Only the person's own address: the store tells people apart by it. The organization's is the
-            // same for everybody in it.
-            Email = check.Person ?? $"Account {_accountStore.Accounts.Count + 1}",
-            SessionKey = sessionKey,
-            OrganizationId = org.Uuid,
-            OrganizationName = org.DisplayName,
-            AllCookieHeader = cookieHeader,
-            // A brand-new account takes its plan from the organization just fetched; an account that
-            // already existed is refreshed through UpdatePlan below (R9).
-            RateLimitTier = org.RateLimitTier,
-            Capabilities = org.Capabilities,
-            BillingType = org.BillingType,
-            PlanUpdatedAt = DateTimeOffset.UtcNow,
-        };
-
         Account resolved;
-        var repaired = 0;
+        int repaired;
         try
         {
-            var saved = check.Save(account);
+            // Adds a new account OR updates this person's entry in place (the corrected Mac re-auth path);
+            // it primes the jar + bumps the generation when the account becomes/stays active. An
+            // AccountPersistenceException means the secret blob could not be written (nothing changed).
+            // No UA for a paste, as in RepairAllStoredOrganizations: a stored one is kept.
+            var saved = check.Save(org, sessionKey, cookieHeader, userAgent: null);
             if (saved.Outcome is UpsertOutcome.LimitReached or UpsertOutcome.CannotChoose)
             {
                 return saved.Outcome == UpsertOutcome.LimitReached
@@ -404,18 +385,9 @@ public sealed class ManualSignIn
             // add-a-non-first-account and pick-a-different-org cases.
             resolved = _accountStore.Accounts.First(a => a.Id == saved.EntryId);
 
-            // Refresh the stored plan from this paste's organizations response, the same way the
-            // sign-in window does (R9, R56).
-            _accountStore.UpdatePlan(resolved.Id, org.RateLimitTier, org.Capabilities, org.BillingType);
-
             // The same credentials revive every other stored organization of this person they can reach,
             // before the switch below, so the switch stays the last thing to touch the jar (R16).
-            foreach (var sibling in check.EntriesToRepair().Where(a => a.Id != resolved.Id))
-            {
-                // No UA for a paste, as in RepairAllStoredOrganizations: the stored one is kept.
-                _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, cookieHeader, userAgent: null, check.Person);
-                repaired++;
-            }
+            repaired = check.RepairOthers(resolved.Id, sessionKey, cookieHeader, userAgent: null);
 
             if (resolved.Id != _accountStore.ActiveAccountId)
             {

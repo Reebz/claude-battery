@@ -467,33 +467,12 @@ public sealed class AuthManager
     }
 
     /// <summary>
-    /// Revive every other stored organization of this person that this login can reach, and return how
-    /// many were touched (R16). The entry just signed in to is written by the caller, so it is excluded.
-    /// </summary>
-    private int RefreshSiblings(
-        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, Guid savedEntryId, string sessionKey)
-    {
-        var siblings = check.EntriesToRepair()
-            .Where(a => a.Id != savedEntryId)
-            .ToList();
-
-        foreach (var sibling in siblings)
-        {
-            // The captured WebView2 UA rides with the fresh cookies it was issued under, so the next
-            // launch or switch to this sibling does not poll them with a stale UA (U1/U2).
-            _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, check.Person);
-        }
-
-        return siblings.Count;
-    }
-
-    /// <summary>
     /// Repairs every stored organization this login covers, when the response offered nothing new to
     /// add. The switch runs last, after all the writes, so it stays the only thing that re-primes the
     /// live cookie jar.
     /// </summary>
     private void RepairAllStoredOrganizations(
-        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, IReadOnlyList<Organization> plans, string sessionKey)
+        EntryOwnerCheck check, IReadOnlyList<Organization> plans, string sessionKey)
     {
         var repaired = check.EntriesToRepair();
 
@@ -515,7 +494,7 @@ public sealed class AuthManager
             // Persist the captured WebView2 UA with the fresh cookies (U1/U2). The app points the
             // transport at the STORED UA, right after this sign-in, on every activation and at every
             // later launch: leaving it stale polled the new cf_clearance under the old UA and got a 403.
-            _accountStore.RepairFromSignIn(account, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, check.Person);
+            check.Repair(account, sessionKey, _pendingCookieHeader, CapturedUserAgent);
         }
 
         if (target.Id != _accountStore.ActiveAccountId)
@@ -615,7 +594,7 @@ public sealed class AuthManager
         webView.CookiesObserved += OnCookiesObserved;
         webView.NewWindowRequested += OnNewWindowRequested;
         webView.InitFailed += OnLoginInitFailed;
-        webView.Closed += OnWindowClosed;
+        webView.Closed += AbandonSignIn;
 
         // Arm the inactivity timeout BEFORE navigating so an un-loaded window cannot wedge open.
         ArmLoginTimeout();
@@ -660,19 +639,22 @@ public sealed class AuthManager
             webView.CookiesObserved -= OnCookiesObserved;
             webView.NewWindowRequested -= OnNewWindowRequested;
             webView.InitFailed -= OnLoginInitFailed;
-            webView.Closed -= OnWindowClosed;
+            webView.Closed -= AbandonSignIn;
             webView.Dispose();
         }
     }
 
     /// <summary>
-    /// User closed the login window. Mirrors the Mac <c>windowWillClose</c>: while signing in, reset
+    /// User closed the login window, or it timed out. Mirrors the Mac <c>windowWillClose</c>: reset
     /// the capture state so a retry can capture again, return to idle, and run the single teardown
-    /// path. Closing during capture cancels the in-flight org discovery with no dangling mutation
-    /// (the discovery task observes the cancelled token and bails before touching state).
+    /// path. An org discovery still in flight is cancelled with no dangling mutation (the discovery task
+    /// observes the cancelled token and bails before touching state).
     /// </summary>
-    private void OnWindowClosed()
+    private void AbandonSignIn()
     {
+        // Before the teardown resumes an open picker, so that this is never taken for the user's own Cancel.
+        _orgDiscoveryCts?.Cancel();
+
         // Resetting on cancel is the lockout-prevention scar: a guard left set blocks re-capture. The
         // Mac reset only when signingIn; resetting unconditionally here is strictly safer (a closed
         // window is always a fresh-start point) and never leaves the guard latched after a cancel.
@@ -1032,12 +1014,7 @@ public sealed class AuthManager
             return;
         }
 
-        _orgDiscoveryCts?.Cancel();
-        _hasCapturedSession = false;
-        _pendingSessionKey = null;
-        _pendingCookieHeader = null;
-        LoginState = LoginState.Idle;
-        StopLoginWindow();
+        AbandonSignIn();
     }
 
     // ---- WebView event funnel -----------------------------------------------------------------
@@ -1373,7 +1350,7 @@ public sealed class AuthManager
                 case { Kind: OrgSelectionKind.AllAlreadyAdded } all:
                     // This person already has every organization they could choose, so there is nothing
                     // to ask: this sign-in repairs all of them at once (R16, F2).
-                    RepairAllStoredOrganizations(check, orgs, plans: all.Orgs!, sessionKey);
+                    RepairAllStoredOrganizations(check, plans: all.Orgs!, sessionKey);
                     return;
 
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
@@ -1424,34 +1401,12 @@ public sealed class AuthManager
                 return;
             }
 
-            var account = new Account
-            {
-                // Only the person's own address: the store tells people apart by it. The organization's is
-                // the same for everybody in it.
-                Email = check.Person ?? $"Account {_accountStore.Accounts.Count + 1}",
-                SessionKey = sessionKey,
-                OrganizationId = chosenOrg.Uuid,
-                // Kept so two organizations of one login can be told apart in every list (R20).
-                OrganizationName = chosenOrg.DisplayName,
-                AllCookieHeader = _pendingCookieHeader,
-                // Persist the session UA so a cold-start restore seeds the poll transport with the same
-                // UA the login captured.
-                UserAgent = CapturedUserAgent,
-                // A brand-new account takes its plan straight from the organization that was just
-                // fetched; an account that already existed is refreshed through UpdatePlan below, which
-                // is where the plan-change rule lives (R9).
-                RateLimitTier = chosenOrg.RateLimitTier,
-                Capabilities = chosenOrg.Capabilities,
-                BillingType = chosenOrg.BillingType,
-                PlanUpdatedAt = DateTimeOffset.UtcNow,
-            };
-
             // The limit only ever refuses a genuinely new account; an entry this person already has is
             // updated in place (re-auth, no lockout), so repairing an account at the limit always
             // succeeds (R58).
             // A secret-blob write failure throws AccountPersistenceException (caught below) with
             // nothing changed in the store.
-            var saved = check.Save(account);
+            var saved = check.Save(chosenOrg, sessionKey, _pendingCookieHeader, CapturedUserAgent);
             if (saved.Outcome == UpsertOutcome.LimitReached)
             {
                 HandleOrgDiscoveryFailure(
@@ -1464,28 +1419,19 @@ public sealed class AuthManager
                 return;
             }
 
+            // Every OTHER stored organization under this login is revived by the same credentials.
+            // Done before the switch below, so the switch stays the last thing to touch the jar.
+            var siblings = check.RepairOthers(saved.EntryId, sessionKey, _pendingCookieHeader, CapturedUserAgent);
+
             // Activate the entry that took the session (new id, or the pre-existing one on re-auth),
             // but ONLY when it is not already active. UpsertAccount already activates+bumps the active
             // account on an in-place re-auth, and auto-activates the very first account; calling SwitchTo
             // again would double-bump the request generation and superfluously re-activate (issue #18).
             // Mac parity: fetchOrganizationId switches to the logged-in account (incl. a re-auth of a
             // non-active one); the only change here is dropping the redundant second bump.
-            var owning = _accountStore.Accounts.FirstOrDefault(a => a.Id == saved.EntryId);
-            if (owning is not null)
+            if (saved.EntryId != _accountStore.ActiveAccountId)
             {
-                // Refresh the stored plan from this response. On a re-authentication this is the only
-                // thing that updates it, and it is where a plan change discards a measurement taken
-                // on the old plan (R9, R56).
-                _accountStore.UpdatePlan(owning.Id, chosenOrg.RateLimitTier, chosenOrg.Capabilities, chosenOrg.BillingType);
-            }
-
-            // Every OTHER stored organization under this login is revived by the same credentials.
-            // Done before the switch below, so the switch stays the last thing to touch the jar.
-            var siblings = RefreshSiblings(check, orgs, saved.EntryId, sessionKey);
-
-            if (owning is not null && owning.Id != _accountStore.ActiveAccountId)
-            {
-                _accountStore.SwitchTo(owning.Id);
+                _accountStore.SwitchTo(saved.EntryId);
             }
 
             // A brand-new add is not a repair, so it does not count as one in the confirmation.

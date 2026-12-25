@@ -90,8 +90,8 @@ internal sealed class LaunchOwnerCheck
 
                 _unanswered[sessionKey] = tries + 1;
                 var owner = await _api.GetSessionOwnerAsync(
-                    sessionKey, CookiesToAskWith(entry), App.ResolveSeedUserAgent(entry), CancellationToken.None)
-                    .ConfigureAwait(true);
+                    sessionKey, AccountStore.CookiesAsARestartSendsThem(entry), App.ResolveSeedUserAgent(entry),
+                    CancellationToken.None).ConfigureAwait(true);
                 if (IsSignInRunning)
                 {
                     return;
@@ -151,12 +151,4 @@ internal sealed class LaunchOwnerCheck
             // The entry is as it was, and its session stays on the list for the next good poll.
         }
     }
-
-    /// The entry's own cookies, as a restart sends them: without __cf_bm, which lives for about half an
-    /// hour and which Cloudflare replaces.
-    internal static string? CookiesToAskWith(Account entry) =>
-        entry.AllCookieHeader is { } header
-            ? string.Join(";", header.Split(';').Where(
-                pair => !pair.TrimStart().StartsWith("__cf_bm=", StringComparison.Ordinal)))
-            : null;
 }

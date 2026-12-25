@@ -406,7 +406,7 @@ public sealed class AuthManagerTests : IDisposable
     [Fact]
     public void RetryLogin_WithNoLiveWindow_RePresents_InsteadOfSilentNoOp()
     {
-        // "Try again" can arrive with no window alive (the user closed it: OnWindowClosed runs the
+        // "Try again" can arrive with no window alive (the user closed it: AbandonSignIn runs the
         // teardown). The old `_loginWebView?.Navigate` was a silent no-op; retry must re-present.
         var web = new FakeLoginWebView();
         var factory = new FakeLoginWebViewFactory(web);

@@ -297,15 +297,11 @@ public partial class App : Application
         // The outbound UA must equal the WebView2 session UA verbatim (necessary, not sufficient,
         // for Cloudflare). It is read as soon as the sign-in window's browser is up, stored with the
         // account, and swapped in when that account is opened. The transport is wrapped in a
-        // SwappableClaudeApi so the UsageService/ManualSignIn can hold ONE reference while the inner transport is replaced on
-        // login (without modifying those units). Until a login happens this session, the inner is a
-        // ClaudeApi seeded with a plausible fallback Chromium-Edge UA so a restored-account first
-        // poll works (the U2 spike resolves whether this clears Cloudflare; if not, an in-WebView2
-        // IClaudeApi is substituted via Swap).
+        // SwappableClaudeApi so the UsageService/ManualSignIn can hold ONE reference while the inner
+        // transport is replaced.
         // Seed the inner transport with the RESTORED account's captured UA (U2) so a cold-start poll
         // carries the same UA the login session used (a Cloudflare necessity), not the frozen
-        // DefaultUserAgent. The SwappableClaudeApi wrapper is unchanged - a live login still swaps the
-        // freshest UA in via OnActiveAccountChanged; this only fixes the no-login-this-session restore path.
+        // DefaultUserAgent.
         var seedUserAgent = ResolveSeedUserAgent(_accountStore.ActiveAccount);
         _api = new SwappableClaudeApi(new ClaudeApi(_cookieJar, seedUserAgent));
         _transportUserAgent = seedUserAgent;
@@ -415,7 +411,6 @@ public partial class App : Application
         _flyoutViewModel.SwitchAccountRequested += id => _accountStore?.SwitchTo(id);
         // Renaming from the panel writes through the same store call Settings uses (R36).
         _flyoutViewModel.RenameAccountRequested += (id, name) => _accountStore?.UpdateNickname(id, name);
-        // The failure card: retry now, or sign in again.
         _flyoutViewModel.RetryRequested += () => _usageService?.RetryNow();
         _flyoutViewModel.SignInRequested += BeginLogin;
     }

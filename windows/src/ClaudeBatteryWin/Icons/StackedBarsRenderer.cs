@@ -205,7 +205,7 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     private const float TopBarYRatio = 0.08f;       // session bar top
     private const float BottomBarYRatio = 0.56f;    // weekly bar top (leaves a gap between the two)
     private const float HollowBarHeightRatio = 0.5f; // the single outline bar for unauth/status
-    private const float StatusGlyphRatio = 0.55f;   // "..." font size, in px
+    private const float StatusGlyphRatio = 0.55f;
 
     // Mac font sizes/weights. GDI+ has no "heavy" weight, so Bold is the nearest analog; the
     // monospaced-digit family maps to a monospace font so the two battery numbers stay column-

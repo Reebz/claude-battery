@@ -98,7 +98,7 @@ internal sealed class EntryOwnerCheck
     /// </summary>
     private static string CookiesToAskWith(Account entry, string? signInCookies)
     {
-        var stored = entry.AllCookieHeader is { Length: > 0 } header ? header : $"sessionKey={entry.SessionKey}";
+        var stored = AccountStore.CookieHeaderFor(entry.SessionKey, entry.AllCookieHeader);
         return string.Join("; ",
             stored.Split(';').Where(pair => !IsCloudflareCookie(pair))
                 .Concat((signInCookies ?? string.Empty).Split(';').Where(IsCloudflareCookie))
@@ -145,12 +145,64 @@ internal sealed class EntryOwnerCheck
         entries.Where(a => organizations.Any(o => o.Uuid == a.OrganizationId)).ToList();
 
     /// <summary>
-    /// Saves the sign-in in the organization it ended up in. Answers
+    /// Saves the sign-in in the organization it ended up in, with the plan that organization is on. Answers
     /// <see cref="UpsertOutcome.CannotChoose"/> and writes nothing when it is not known whose entry that
     /// would change.
     /// </summary>
-    public UpsertResult Save(Account account) =>
-        TryDecide(account.OrganizationId, out _)
-            ? _store.UpsertAccount(account)
-            : new UpsertResult(UpsertOutcome.CannotChoose);
+    /// <param name="cookieHeader">All of the sign-in's cookies, or null when only a session key is known.</param>
+    /// <param name="userAgent">The browser those cookies were issued to, or null when it is not known, as
+    /// for a paste. The entry then keeps the one it has.</param>
+    /// <exception cref="AccountPersistenceException">The entry could not be saved. Nothing was written.</exception>
+    public UpsertResult Save(Organization org, string sessionKey, string? cookieHeader, string? userAgent)
+    {
+        if (!TryDecide(org.Uuid, out _))
+        {
+            return new UpsertResult(UpsertOutcome.CannotChoose);
+        }
+
+        var saved = _store.UpsertAccount(new Account
+        {
+            // Only the person's own address: the store tells people apart by it. The organization's is the
+            // same for everybody in it.
+            Email = Person ?? $"Account {_store.Accounts.Count + 1}",
+            SessionKey = sessionKey,
+            OrganizationId = org.Uuid,
+            OrganizationName = org.DisplayName,
+            AllCookieHeader = cookieHeader,
+            UserAgent = userAgent,
+            RateLimitTier = org.RateLimitTier,
+            Capabilities = org.Capabilities,
+            BillingType = org.BillingType,
+            PlanUpdatedAt = DateTimeOffset.UtcNow,
+        });
+
+        // An entry that was there already still has its old plan. A change of plan discards what was measured
+        // on the old one.
+        if (saved.Outcome is UpsertOutcome.Added or UpsertOutcome.Updated)
+        {
+            _store.UpdatePlan(saved.EntryId, org.RateLimitTier, org.Capabilities, org.BillingType);
+        }
+        return saved;
+    }
+
+    /// <summary>
+    /// Writes the sign-in on an entry out of <see cref="EntriesToRepair"/>
+    /// (<see cref="AccountStore.RepairFromSignIn"/>).
+    /// </summary>
+    public void Repair(Account entry, string sessionKey, string? cookieHeader, string? userAgent) =>
+        _store.RepairFromSignIn(entry, _organizations, sessionKey, cookieHeader, userAgent, Person);
+
+    /// <summary>
+    /// Writes the sign-in on every entry it may repair but the one it was just saved on. Returns how many
+    /// those were.
+    /// </summary>
+    public int RepairOthers(Guid savedEntryId, string sessionKey, string? cookieHeader, string? userAgent)
+    {
+        var others = EntriesToRepair().Where(a => a.Id != savedEntryId).ToList();
+        foreach (var entry in others)
+        {
+            Repair(entry, sessionKey, cookieHeader, userAgent);
+        }
+        return others.Count;
+    }
 }

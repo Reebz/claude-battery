@@ -142,15 +142,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     /// </summary>
     internal static ClaudeApi CreateForLoopbackTest(CookieContainer cookieJar, string userAgent, string origin)
     {
-        var handler = new SocketsHttpHandler
-        {
-            UseCookies = true,
-            CookieContainer = cookieJar,
-            Credentials = null,
-            PreAuthenticate = false,
-            AutomaticDecompression = DecompressionMethods.All,
-        };
-        var client = new HttpClient(handler, disposeHandler: true)
+        var client = new HttpClient(CreateHandler(cookieJar), disposeHandler: true)
         {
             Timeout = TimeSpan.FromSeconds(30),
         };
@@ -492,25 +484,21 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(bytes);
             if (doc.RootElement.ValueKind != JsonValueKind.Object
-                || !doc.RootElement.TryGetProperty("error", out var error)
-                || error.ValueKind != JsonValueKind.Object)
+                || !UsageResponseParser.TryGetObject(doc.RootElement, "error", out var error))
             {
                 return default;
             }
 
-            var code = error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object
-                ? StringIn(details, "error_code")
+            var code = UsageResponseParser.TryGetObject(error, "details", out var details)
+                ? UsageResponseParser.GetString(details, "error_code")
                 : null;
-            return (code, StringIn(error, "type"));
+            return (code, UsageResponseParser.GetString(error, "type"));
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or HttpRequestException))
         {
             return default;
         }
     }
-
-    private static string? StringIn(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     /// <summary>
     /// Construct the request with the exact header set and values from Mac <c>ClaudeAPI.swift</c>.

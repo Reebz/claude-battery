@@ -162,9 +162,13 @@ public sealed class AccountStore
     public static CookieContainer CreateCookieJar(string sessionKey, string? cookieHeader)
     {
         var jar = CreateCookieJar();
-        InjectCookies(jar, string.IsNullOrEmpty(cookieHeader) ? $"sessionKey={sessionKey}" : cookieHeader);
+        InjectCookies(jar, CookieHeaderFor(sessionKey, cookieHeader));
         return jar;
     }
+
+    /// <summary>What a session sends: every cookie captured with it, or its key alone when none was.</summary>
+    internal static string CookieHeaderFor(string sessionKey, string? cookieHeader) =>
+        string.IsNullOrEmpty(cookieHeader) ? $"sessionKey={sessionKey}" : cookieHeader;
 
     // MARK: - Observable state
 
@@ -762,8 +766,8 @@ public sealed class AccountStore
     /// <summary>
     /// Replace any claude.ai cookies in the shared jar with the given account's captured set.
     /// Called at every account-becomes-active moment (load, switch, re-auth). Mirrors the Mac
-    /// <c>ClaudeAPI.activateCookies</c>: clear first, then inject from <see cref="Account.AllCookieHeader"/>,
-    /// falling back to <c>sessionKey=&lt;value&gt;</c> when no header was captured.
+    /// <c>ClaudeAPI.activateCookies</c>: clear first, then inject what the session sends
+    /// (<see cref="CookieHeaderFor"/>).
     ///
     /// A sign-in that is still being checked never fills this jar. The active account's newest cookies are
     /// only here, so putting its stored ones back afterwards would lose them.
@@ -771,14 +775,7 @@ public sealed class AccountStore
     private void ActivateCookies(Account account)
     {
         ClearClaudeCookies();
-        if (!string.IsNullOrEmpty(account.AllCookieHeader))
-        {
-            InjectCookies(account.AllCookieHeader!);
-        }
-        else
-        {
-            InjectCookies($"sessionKey={account.SessionKey}");
-        }
+        InjectCookies(CookieHeaderFor(account.SessionKey, account.AllCookieHeader));
     }
 
     /// <summary>
@@ -793,15 +790,19 @@ public sealed class AccountStore
     private void ActivateCookiesForRestore(Account account)
     {
         ClearClaudeCookies();
-        if (!string.IsNullOrEmpty(account.AllCookieHeader))
-        {
-            InjectCookies(account.AllCookieHeader!, skipCfBm: true);
-        }
-        else
-        {
-            InjectCookies($"sessionKey={account.SessionKey}");
-        }
+        InjectCookies(CookieHeaderFor(account.SessionKey, account.AllCookieHeader), skipCfBm: true);
     }
+
+    /// <summary>
+    /// An entry's own cookies as a restart sends them, for a question about its session: without
+    /// <c>__cf_bm</c>, which lives for about half an hour and which Cloudflare replaces. Null when only its
+    /// session key is known.
+    /// </summary>
+    internal static string? CookiesAsARestartSendsThem(Account entry) =>
+        entry.AllCookieHeader is { } header
+            ? string.Join(";", header.Split(';').Where(
+                pair => !pair.TrimStart().StartsWith("__cf_bm=", StringComparison.Ordinal)))
+            : null;
 
     /// <summary>
     /// Remove every claude.ai-scoped cookie from the shared jar. <see cref="CookieContainer"/> has no

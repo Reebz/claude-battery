@@ -48,7 +48,6 @@ public sealed class UsageService : IDisposable
         public const int StaleFailureThreshold = 3;
         public const int BackoffThreshold2 = 6;
         public const int ErrorFailureThreshold = 10;
-        public const double DefaultNotificationThreshold = 20.0;
     }
 
     private readonly IClaudeApi _api;
@@ -246,7 +245,7 @@ public sealed class UsageService : IDisposable
     public event EventHandler? AuthFailureDetected;
 
     /// Current poll interval in seconds, stepped by the consecutive-failure count. Mirrors the
-    /// Mac <c>pollInterval</c> exactly: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800. It stops at 300
+    /// Mac <c>pollInterval</c>: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800. It stops at 300
     /// while nothing answers: a connection can come back at any moment without Windows saying so, and
     /// nobody is spared by asking less often.
     public double PollIntervalSeconds
@@ -410,18 +409,9 @@ public sealed class UsageService : IDisposable
         bool changed;
         lock (_gate)
         {
-            changed = LatestReading is not null || LastSuccessfulFetch is not null
-                      || ConsecutiveFailures != 0 || IsFailing;
             _organizationId = null;
             _account = null;
-            LatestReading = null;
-            _balance = null;
-            LastSuccessfulFetch = null;
-            ConsecutiveFailures = 0;
-            Refusal = null;
-            IsFailing = false;
-            _skippedPolls = 0;
-            _firstPollAfterResume = true;
+            changed = ForgetReading(keepRefusal: false);
         }
         if (changed) RaiseStateChanged();
     }
@@ -439,22 +429,32 @@ public sealed class UsageService : IDisposable
         {
             var before = _account;
             SetAccount(organizationId, account);
-            changed = LatestReading is not null || LastSuccessfulFetch is not null
-                      || ConsecutiveFailures != 0 || IsFailing;
-            LatestReading = null;
-            _balance = null;
-            LastSuccessfulFetch = null;
-            ConsecutiveFailures = 0;
-            if (!AuthFailed || !IsSameSession(before, _account))
-            {
-                Refusal = null;
-                IsFailing = false;
-            }
-            _skippedPolls = 0;
-            _firstPollAfterResume = true;
+            changed = ForgetReading(keepRefusal: AuthFailed && IsSameSession(before, _account));
         }
         if (changed) RaiseStateChanged();
         RestartPolling();
+    }
+
+    /// <summary>
+    /// Forget what the polls so far found out, because another account is polled from now on, or none.
+    /// Returns whether any of it was visible. MUST be called inside the <c>_gate</c> lock.
+    /// </summary>
+    private bool ForgetReading(bool keepRefusal)
+    {
+        var wasVisible = LatestReading is not null || LastSuccessfulFetch is not null
+                         || ConsecutiveFailures != 0 || IsFailing;
+        LatestReading = null;
+        _balance = null;
+        LastSuccessfulFetch = null;
+        ConsecutiveFailures = 0;
+        if (!keepRefusal)
+        {
+            Refusal = null;
+            IsFailing = false;
+        }
+        _skippedPolls = 0;
+        _firstPollAfterResume = true;
+        return wasVisible;
     }
 
     /// Whether this is one entry that nobody has signed in to in between. A paste can bring the same
@@ -530,9 +530,7 @@ public sealed class UsageService : IDisposable
 
     /// Arm the scheduler to fire the next poll after <see cref="PollIntervalSeconds"/>. The
     /// callback chains a fresh poll onto the running one, then re-arms - the Mac
-    /// <c>scheduleNextPoll</c> recursion. Guards against re-arming a stopped poller: a 401/403 sets
-    /// <see cref="AuthFailed"/> and <see cref="StopPolling"/> nulls the CTS, so this is a no-op after
-    /// an auth failure (U3) - "stops polling" stays true instead of leaking a no-op timer cycle.
+    /// <c>scheduleNextPoll</c> recursion.
     ///
     /// Only the polling that <paramref name="fired"/> may set the next poll. A restart in the meantime has
     /// set its own immediate one, and this would put it off by a whole interval.
@@ -560,7 +558,7 @@ public sealed class UsageService : IDisposable
         }
         // Re-arm after the chained poll completes, matching the Mac sequencing. Awaiting the
         // previous task before the next poll prevents the dropped-poll race the Mac documents. The
-        // re-arm is skipped when THIS generation's token was cancelled mid-poll (a 401/403 stop, an
+        // re-arm is skipped when THIS generation's token was cancelled mid-poll (a stop, an
         // account switch, or shutdown) - otherwise the continuation would resurrect a stopped poller.
         // ArmNext checks that inside the lock, so nothing can change in between.
         _rearmAfterFire = _currentPoll.ContinueWith(_ => ArmNext(token), TaskScheduler.Default);
@@ -596,8 +594,7 @@ public sealed class UsageService : IDisposable
             string? org;
             Account? account;
             Credits? balance;
-            int dispatchGeneration;
-            int dispatchSuspendEpoch;
+            Dispatch dispatch;
             lock (_gate)
             {
                 // Read the org and its account together, once, here, so the ratio applied below
@@ -607,15 +604,13 @@ public sealed class UsageService : IDisposable
                 org = _organizationId;
                 account = _account;
                 balance = _balance;
-                // Stamp this poll with the generation current at dispatch; every state write below
-                // re-reads the live generation under the lock and discards if it has advanced (U2).
-                dispatchGeneration = _currentGeneration?.Invoke() ?? 0;
-                dispatchSuspendEpoch = _suspendEpoch;
+                // Every state write below compares this stamp with what is current then, under the lock.
+                dispatch = new Dispatch(_currentGeneration?.Invoke() ?? 0, _suspendEpoch, cancellationToken);
                 if (_suspendCount > 0)
                 {
                     return; // a sign-in is running; this poll's answer could overwrite its cookies
                 }
-                if (dispatchGeneration != _accountGeneration)
+                if (dispatch.Generation != _accountGeneration)
                 {
                     return; // the account has changed, and the switch that is on its way polls the new one
                 }
@@ -630,7 +625,7 @@ public sealed class UsageService : IDisposable
             // penalty-free attempt once the network is back.
             if (!_network.IsAvailable)
             {
-                RecordSkippedPoll(account, dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                RecordSkippedPoll(account, dispatch);
                 return;
             }
 
@@ -667,12 +662,11 @@ public sealed class UsageService : IDisposable
                 var reason = await ReasonForAsync(ex, account, cancellationToken).ConfigureAwait(false);
                 if (reason == AuthFailureKind.Session)
                 {
-                    MarkAuthFailed(account, ex.StatusCode, dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                    MarkAuthFailed(account, ex.StatusCode, dispatch);
                 }
                 else
                 {
-                    RecordFailure(account, reason, ex.StatusCode, error: null, counted: !tolerateNoNetwork,
-                        dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                    RecordFailure(account, reason, ex.StatusCode, error: null, counted: !tolerateNoNetwork, dispatch);
                 }
                 return;
             }
@@ -689,7 +683,7 @@ public sealed class UsageService : IDisposable
                 // it is gated out above before any request is issued.
                 if (cancellationToken.IsCancellationRequested) return;
                 RecordFailure(account, reason: null, (int?)(ex as HttpRequestException)?.StatusCode, ex,
-                    counted: !tolerateNoNetwork, dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                    counted: !tolerateNoNetwork, dispatch);
                 return;
             }
 
@@ -706,8 +700,7 @@ public sealed class UsageService : IDisposable
                 // A decode/resolution failure on a real 2xx body is a HARD failure (the server
                 // answered but the shape was unusable): advance backoff like the Mac catch arm.
                 if (cancellationToken.IsCancellationRequested) return;
-                RecordFailure(account, reason: null, status: 200, ex, counted: true,
-                    dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                RecordFailure(account, reason: null, status: 200, ex, counted: true, dispatch);
                 return;
             }
 
@@ -733,12 +726,7 @@ public sealed class UsageService : IDisposable
 
             lock (_gate)
             {
-                if (cancellationToken.IsCancellationRequested
-                    || IsSupersededGeneration(dispatchGeneration)
-                    || IsSupersededBySignIn(dispatchSuspendEpoch))
-                {
-                    return;
-                }
+                if (IsSuperseded(dispatch)) return;
                 LatestReading = reading;
                 LastSuccessfulFetch = _clock.Now;
                 ConsecutiveFailures = 0;
@@ -797,12 +785,7 @@ public sealed class UsageService : IDisposable
             var credits = UsageSnapshotResolver.Resolve(response, newBalance).Credits;
             lock (_gate)
             {
-                if (cancellationToken.IsCancellationRequested
-                    || IsSupersededGeneration(dispatchGeneration)
-                    || IsSupersededBySignIn(dispatchSuspendEpoch))
-                {
-                    return;
-                }
+                if (IsSuperseded(dispatch)) return;
                 _balance = newBalance;
                 if (credits == snapshot.Credits) return;
                 LatestReading = reading with { Snapshot = snapshot with { Credits = credits } };
@@ -928,7 +911,7 @@ public sealed class UsageService : IDisposable
         {
             // No User-Agent to give: the transport already sends this account's own.
             var organizations = await _api.GetOrganizationsAsync(
-                account.SessionKey, LaunchOwnerCheck.CookiesToAskWith(account), userAgent: null, cancellationToken)
+                account.SessionKey, AccountStore.CookiesAsARestartSendsThem(account), userAgent: null, cancellationToken)
                 .ConfigureAwait(false);
             var capabilities = organizations.FirstOrDefault(o => o.Uuid == account.OrganizationId)?.Capabilities;
             lock (_gate)
@@ -947,20 +930,14 @@ public sealed class UsageService : IDisposable
         }
     }
 
-    private void MarkAuthFailed(Account? account, int status,
-        int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    private void MarkAuthFailed(Account? account, int status, Dispatch dispatch)
     {
         int failures;
         lock (_gate)
         {
             // Discard a 401/403 from a superseded poll: it must never flag the now-active account,
             // and a 401 about a session that a sign-in may be replacing must never flag anything.
-            if (cancellationToken.IsCancellationRequested
-                || IsSupersededGeneration(dispatchGeneration)
-                || IsSupersededBySignIn(dispatchSuspendEpoch))
-            {
-                return;
-            }
+            if (IsSuperseded(dispatch)) return;
             failures = ++ConsecutiveFailures;
             Refusal = AuthFailureKind.Session;
             IsFailing = true;
@@ -984,18 +961,13 @@ public sealed class UsageService : IDisposable
     /// known about the last refusal, so it stays.</param>
     /// <param name="error">What was thrown when claude.ai did not refuse.</param>
     /// <param name="counted">Whether this makes the next wait longer.</param>
-    private void RecordFailure(Account? account, AuthFailureKind? reason, int? status, Exception? error, bool counted,
-        int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    private void RecordFailure(
+        Account? account, AuthFailureKind? reason, int? status, Exception? error, bool counted, Dispatch dispatch)
     {
         int failures;
         lock (_gate)
         {
-            if (cancellationToken.IsCancellationRequested
-                || IsSupersededGeneration(dispatchGeneration)
-                || IsSupersededBySignIn(dispatchSuspendEpoch))
-            {
-                return;
-            }
+            if (IsSuperseded(dispatch)) return;
             if (counted) ConsecutiveFailures++;
             failures = ConsecutiveFailures;
             IsFailing = true;
@@ -1018,20 +990,13 @@ public sealed class UsageService : IDisposable
     /// first is not, because right after Windows starts the adapter is often a few seconds late. Neither
     /// makes the next wait longer.
     /// </summary>
-    private void RecordSkippedPoll(Account? account,
-        int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    private void RecordSkippedPoll(Account? account, Dispatch dispatch)
     {
         int failures;
         bool wasShown;
         lock (_gate)
         {
-            if (cancellationToken.IsCancellationRequested
-                || IsSupersededGeneration(dispatchGeneration)
-                || IsSupersededBySignIn(dispatchSuspendEpoch)
-                || ++_skippedPolls < 2)
-            {
-                return;
-            }
+            if (IsSuperseded(dispatch) || ++_skippedPolls < 2) return;
             failures = ConsecutiveFailures;
             wasShown = IsFailing && NoAnswerCame;
             IsFailing = true;
@@ -1041,22 +1006,21 @@ public sealed class UsageService : IDisposable
         if (!wasShown) RaiseStateChanged();
     }
 
-    /// <summary>
-    /// True when the poll's dispatch-time generation is no longer the active one (an account switch
-    /// or re-auth landed). MUST be called inside the <c>_gate</c> lock so the check is atomic with
-    /// the state write it guards. Inert (always false) when no generation source was injected.
-    /// </summary>
-    private bool IsSupersededGeneration(int dispatchGeneration)
-        => _currentGeneration is not null && _currentGeneration() != dispatchGeneration;
+    /// <summary>What was current when a poll was dispatched. See <see cref="IsSuperseded"/>.</summary>
+    private readonly record struct Dispatch(int Generation, int SuspendEpoch, CancellationToken Token);
 
     /// <summary>
-    /// True when a sign-in began after this poll was dispatched. Treated exactly like a superseded
-    /// generation: the response may be about the very session that sign-in replaces, so it must not
-    /// land - least of all a 401 that would mark the account expired just as it is repaired.
-    /// MUST be called inside the <c>_gate</c> lock.
+    /// True when a poll may no longer write what it found out: it was cancelled, an account switch or
+    /// re-auth landed since it was dispatched, or a sign-in began since. In that last case the response may
+    /// be about the very session that sign-in replaces, so it must not land - least of all a 401 that would
+    /// mark the account expired just as it is repaired.
+    /// MUST be called inside the <c>_gate</c> lock so the check is atomic with the state write it guards.
     /// </summary>
-    private bool IsSupersededBySignIn(int dispatchSuspendEpoch)
-        => _suspendCount > 0 || _suspendEpoch != dispatchSuspendEpoch;
+    private bool IsSuperseded(Dispatch dispatch) =>
+        dispatch.Token.IsCancellationRequested
+        || (_currentGeneration is not null && _currentGeneration() != dispatch.Generation)
+        || _suspendCount > 0
+        || _suspendEpoch != dispatch.SuspendEpoch;
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
@@ -1458,7 +1422,7 @@ public static class UsageResponseParser
 
     // --- lenient field readers: a wrong kind or absent field yields null, never a throw ---
 
-    private static bool TryGetObject(JsonElement parent, string key, out JsonElement value)
+    internal static bool TryGetObject(JsonElement parent, string key, out JsonElement value)
     {
         if (parent.TryGetProperty(key, out value) && value.ValueKind == JsonValueKind.Object)
         {
@@ -1468,7 +1432,7 @@ public static class UsageResponseParser
         return false;
     }
 
-    private static string? GetString(JsonElement parent, string key)
+    internal static string? GetString(JsonElement parent, string key)
         => parent.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String
             ? el.GetString()
             : null;
