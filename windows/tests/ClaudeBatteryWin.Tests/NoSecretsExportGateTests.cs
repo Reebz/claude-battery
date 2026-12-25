@@ -82,7 +82,7 @@ public class NoSecretsExportGateTests : IDisposable
         var eligible = LogsExporter.EligibleLogFiles(_dir, DateTimeOffset.MinValue);
         Assert.NotEmpty(eligible);
 
-        var archive = LogsExporter.BuildArchive(eligible, DateTimeOffset.UtcNow);
+        var archive = LogsExporter.BuildArchive(eligible);
         try
         {
             using var zip = ZipFile.OpenRead(archive);

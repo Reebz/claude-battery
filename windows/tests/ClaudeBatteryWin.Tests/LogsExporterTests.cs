@@ -9,19 +9,44 @@ namespace ClaudeBatteryWin.Tests;
 /// The diagnostics export (U2, R57). Two rules carry the safety and both are checked here: only
 /// <c>diag-*.jsonl</c> is ever eligible, whatever a neighbouring file contains, and a file already at
 /// the destination is either fully replaced or left exactly as it was.
+///
+/// The exporter works in the user's temp folder, and so do other tests at the same moment. To see what one
+/// export leaves there, each test here gets a temp folder of its own. That is a setting of the whole
+/// process, so this class runs while no other does.
 /// </summary>
+[Collection(Name)]
+[CollectionDefinition(Name, DisableParallelization = true)]
 public class LogsExporterTests : IDisposable
 {
+    private const string Name = "own-temp-folder";
+
+    /// What Windows and macOS each take the temp folder from.
+    private static readonly string[] TempVariables = { "TMP", "TMPDIR" };
+
+    private readonly string?[] _tempBefore = TempVariables.Select(Environment.GetEnvironmentVariable).ToArray();
     private readonly string _dir = Path.Combine(
         Path.GetTempPath(), "cbw-export-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string _temp;
 
     private static readonly DateTimeOffset Install = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly DateTimeOffset Now = new(2026, 9, 14, 10, 30, 0, TimeSpan.Zero);
 
-    public LogsExporterTests() => Directory.CreateDirectory(_dir);
+    public LogsExporterTests()
+    {
+        _temp = Path.Combine(_dir, "temp");
+        Directory.CreateDirectory(_temp);
+        foreach (var variable in TempVariables)
+        {
+            Environment.SetEnvironmentVariable(variable, _temp);
+        }
+    }
 
     public void Dispose()
     {
+        foreach (var (variable, before) in TempVariables.Zip(_tempBefore))
+        {
+            Environment.SetEnvironmentVariable(variable, before);
+        }
         try
         {
             if (Directory.Exists(_dir))
@@ -108,7 +133,7 @@ public class LogsExporterTests : IDisposable
         var eligible = WriteFile("diag-2026-09-14-aaaa.jsonl", "{\"kind\":\"probe\"}");
         WriteFile("oslogstore-2026-09-14T00-00-00Z.txt", "sessionKey=sk-ant-DUMPSECRET");
 
-        var archive = LogsExporter.BuildArchive(new[] { eligible }, Now);
+        var archive = LogsExporter.BuildArchive(new[] { eligible });
         try
         {
             using var zip = ZipFile.OpenRead(archive);
@@ -126,7 +151,7 @@ public class LogsExporterTests : IDisposable
     [Fact]
     public void BuildArchive_ThrowsWhenASourceFileIsMissing() =>
         Assert.ThrowsAny<Exception>(() =>
-            LogsExporter.BuildArchive(new[] { Path.Combine(_dir, "diag-missing.jsonl") }, Now));
+            LogsExporter.BuildArchive(new[] { Path.Combine(_dir, "diag-missing.jsonl") }));
 
     [Fact]
     public void ArchiveFileName_IsFilesystemSafe()
@@ -240,9 +265,27 @@ public class LogsExporterTests : IDisposable
         WriteFile("diag-2026-09-14-aaaa.jsonl", "{}");
         var destination = Path.Combine(_dir, "saved.zip");
 
-        LogsExporter.Export(_dir, Install, _ => destination, Now);
+        LogsExporter.Export(_dir, Install, _ =>
+        {
+            Assert.Single(Directory.GetFileSystemEntries(_temp)); // the archive, waiting to be saved
+            return destination;
+        }, Now);
 
-        Assert.Empty(Directory.GetFiles(Path.GetTempPath(), "claudebattery-diag-" + Now.Year + "*"));
-        Assert.Empty(Directory.GetDirectories(Path.GetTempPath(), "claudebattery-diag-stage-*"));
+        Assert.Empty(Directory.GetFileSystemEntries(_temp));
+    }
+
+    [Fact]
+    public void Export_IntoTheTempFolder_LeavesTheArchiveItSaysItSaved()
+    {
+        WriteFile("diag-2026-09-14-aaaa.jsonl", "{\"kind\":\"probe\"}");
+
+        var result = LogsExporter.Export(_dir, Install, name => Path.Combine(_temp, name), Now);
+
+        var saved = Assert.IsType<ExportResult.Success>(result).SavedPath;
+        Assert.Equal("claudebattery-diag-2026-09-14T10-30-00+00-00.zip", Path.GetFileName(saved));
+        Assert.Equal(new[] { saved }, Directory.GetFileSystemEntries(_temp));
+        using var zip = ZipFile.OpenRead(saved);
+        using var reader = new StreamReader(Assert.Single(zip.Entries).Open());
+        Assert.Equal("{\"kind\":\"probe\"}", reader.ReadToEnd());
     }
 }

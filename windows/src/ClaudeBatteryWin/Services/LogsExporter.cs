@@ -139,10 +139,13 @@ public static class LogsExporter
     /// Zips exactly the given files, through a staging directory so nothing else can be picked up.
     /// Returns the path of the temp archive; the caller deletes it.
     /// </summary>
-    public static string BuildArchive(IReadOnlyList<string> files, DateTimeOffset now)
+    public static string BuildArchive(IReadOnlyList<string> files)
     {
         var stage = Path.Combine(Path.GetTempPath(), "claudebattery-diag-stage-" + Guid.NewGuid().ToString("N"));
-        var archive = Path.Combine(Path.GetTempPath(), ArchiveFileName(now));
+
+        // A name of its own, not the one the save dialog offers: with that one, saving into the temp folder
+        // chose this very file, which the caller then deleted.
+        var archive = stage + ".zip";
 
         try
         {
@@ -152,10 +155,6 @@ public static class LogsExporter
                 CopyEvenWhileOpen(file, Path.Combine(stage, Path.GetFileName(file)));
             }
 
-            if (File.Exists(archive))
-            {
-                File.Delete(archive);
-            }
             ZipFile.CreateFromDirectory(stage, archive, CompressionLevel.Optimal, includeBaseDirectory: false);
             return archive;
         }
@@ -272,11 +271,10 @@ public static class LogsExporter
             return new ExportResult.NothingToExport();
         }
 
-        var stamp = now ?? DateTimeOffset.Now;
         string archive;
         try
         {
-            archive = BuildArchive(eligible, stamp);
+            archive = BuildArchive(eligible);
         }
         catch (Exception ex)
         {
@@ -285,7 +283,7 @@ public static class LogsExporter
 
         try
         {
-            var destination = chooseDestination(Path.GetFileName(archive));
+            var destination = chooseDestination(ArchiveFileName(now ?? DateTimeOffset.Now));
             if (string.IsNullOrEmpty(destination))
             {
                 return new ExportResult.Cancelled();
