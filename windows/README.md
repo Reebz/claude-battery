@@ -5,9 +5,10 @@ as a battery icon in the tray, with a borderless Fluent flyout, multiple account
 secrets, and Velopack in-app auto-update. C#/.NET 8 + WPF + WebView2. The macOS app under
 `../ClaudeBattery/` is a separate codebase and is untouched.
 
-The port shipped as a beta at macOS v1.50 parity and is being brought up to v1.72. See
-`../docs/plans/2026-08-05-001-feat-windows-parity-plan.md` for the current plan and
-`../docs/plans/2026-09-10-windows-parity-gap-register.md` for per-requirement status.
+This folder builds version 1.73.1, a beta with the features of macOS v1.72. `<Version>` in
+`src/ClaudeBatteryWin/ClaudeBatteryWin.csproj` sets it. Pushing a tag such as
+`windows-test-1.73.1-beta` publishes it as a GitHub pre-release
+(`.github/workflows/windows-test-build.yml`), and `https://claudebattery.com` links to the newest one.
 
 ## Layout
 
@@ -21,8 +22,9 @@ windows/
     Models/                    # Account, UsageSnapshot, UsageLimit, SpendInfo, Credits, ...
     ViewModels/                # FlyoutViewModel
     Views/                     # FlyoutWindow, LoginWindow, RuntimeMissingWindow, SettingsWindow, OrgPicker
-    Icons/                     # DualHorizontalRenderer (the default tray icon)
+    Icons/                     # StackedBarsRenderer (the default tray icon), DualArcGaugeRenderer
   tests/ClaudeBatteryWin.Tests/  # xUnit (built-in Assert API; no FluentAssertions)
+  tests/smoke/                 # the sign-in check that CI runs, with its stand-in for claude.ai
   build/pack.ps1               # vpk pack + SignPath signing (release-side; Windows only)
   spikes/                      # U2 + U13 spike TODO docs (NOT yet run)
 ```
@@ -47,11 +49,24 @@ CI mirrors these exact steps. `.github/workflows/windows-ci.yml` (at the repo ro
 (`pages.yml`) or the macOS app.
 
 CI is the only automated gate: there is no Windows machine in the loop. Two jobs carry the evidence.
-`build-test` writes every tray-icon state as a PNG into the `tray-icons` artifact (plus the flyout
-dial, when the render spike in `FlyoutSnapshotSpikeTests` passes on the runner). `smoke-launch`
-publishes the exe, runs it on the runner's desktop, opens the tray overflow and the flyout, and
-uploads desktop screenshots as the `smoke-launch` artifact. Judge a rendering change by opening those
-artifacts on the run.
+`build-test` writes every tray-icon state, and the panel in most of its states, as PNGs into the
+`tray-icons` artifact. `smoke-launch` publishes the exe and runs it on the runner's desktop. It opens
+the tray overflow and the flyout, signs in, tries to delete the files the app has unpacked, and closes
+the panel with Alt+F4 and opens it again. Its desktop screenshots are the `smoke-launch` artifact.
+Judge a rendering change by opening those artifacts on the run.
+
+The sign-in runs in the app's own window with its own browser, against a small server on the runner
+that stands in for claude.ai. It shows that:
+
+- the browser starts and its page is on the screen,
+- a refused session leaves a card the user can see, and Try again then signs in,
+- the panel shows the numbers the server sent, and the right card for each kind of refusal,
+- a second person in the same organization gets an entry of their own,
+- each of the app's requests carries a session and names the same browser as the sign-in window.
+
+It never contacts the real claude.ai. So it cannot show whether claude.ai, or Cloudflare in front of
+it, accepts the app's requests, or whether the login pages for email code, Google, Apple and company
+accounts work in the window.
 
 ### Run / package a release build
 
@@ -61,15 +76,11 @@ publishes the self-contained single-file app, runs `vpk pack`, and signs via Sig
 
 ## Current state
 
-The gap register at `../docs/plans/2026-09-10-windows-parity-gap-register.md` is the tracking
-document: it carries every parity requirement with its status, the Windows and Mac evidence behind
-it, and the commit that closed it. This section lists only what CI can never settle.
+Verified on CI:
 
-Verified in the field or on CI:
+- The app builds, tests, launches, and signs in against the stand-in described above.
 
-- The app builds, tests, and launches on the runner, and has shipped to a beta tester.
-
-Field-gated, and written down as unverified rather than assumed fixed:
+CI can never settle the following. Each is written down as unverified rather than assumed fixed:
 
 - **Whether claude.ai answers the app's own requests.** Nobody has confirmed a saved account or a
   usage number on a real Windows PC. The app sends its requests from a `SocketsHttpHandler` with the
@@ -78,8 +89,8 @@ Field-gated, and written down as unverified rather than assumed fixed:
   has to move inside WebView2, and the `IClaudeApi` / `SwappableClaudeApi` seam is there for that.
 - **Anything judged by eye on a real Windows screen.** Tray icon legibility in the live notification
   area, flyout layout at non-integer DPI scales, and Fluent theming against a real desktop.
-- **A real sign-in against claude.ai.** The login state machine is driven by `ILoginWebView` fakes in
-  the tests; provider coverage (email code, Google, Apple, company single sign-on) and the exact
+- **A real sign-in against claude.ai.** The unit tests use `ILoginWebView` fakes and CI uses the
+  stand-in; provider coverage (email code, Google, Apple, company single sign-on) and the exact
   shape of a live `GET /api/account` response can only be confirmed by signing in.
 - **Diagnostics export to an unusual destination.** A reparse point, a mapped drive, or a cloud-sync
   placeholder folder cannot be fabricated on the runner.
@@ -88,3 +99,27 @@ Field-gated, and written down as unverified rather than assumed fixed:
 - **The packaging and signing chain.** `build/pack.ps1` encodes the intended Velopack plus SignPath
   flow but has never round-tripped against a real SignPath project. No signed build exists, so
   SmartScreen reputation has not started. Distribution is out of scope for the parity plan.
+
+## Try it on your own PC
+
+You need a Windows 11 PC and a Claude account. No release waits for this list, but every answer helps,
+also a single one. Please report what you saw at https://github.com/Reebz/claude-battery/issues.
+
+1. Right-click the tray icon, open Settings and turn on "Enable diagnostic logging". Sign in with the
+   code that claude.ai sends to your email. Then press "Export Diagnostic Logs" in Settings and open
+   the file in the zip. The line with `org-discovery-status` should say `"status":200`.
+2. Compare the numbers with Settings > Usage on claude.ai. It says how much you have used, and the
+   app says how much is left, so 30% there is 70% here. When little of the week is left, the app's
+   Session number can be lower, because the week then runs out first. The numbers should still update
+   after the PC has been asleep, and be right the next day.
+3. Sign in with "Continue with Google". Then start another sign-in, press the same button and close
+   the Google window at once. The login page should still be there, without an error.
+4. Turn on "Launch at login" and quit the app. Copy the exe to another folder and start that copy.
+   Sign out of Windows and in again. The copy should be the one that starts. "Open file location" in
+   Task Manager shows which one is running.
+5. Quit the app. In Task Manager, open Details and end `explorer.exe`, which takes the taskbar away.
+   Start the app with "Run new task", then start `explorer.exe` the same way. The tray icon should
+   appear.
+6. Disconnect your VPN or your internet connection for at least 3 minutes. Connect again and open the
+   panel. New numbers should appear within a few seconds.
+7. With the app running, double-click the exe again. The panel should open, and Escape should close it.

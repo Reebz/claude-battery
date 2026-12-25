@@ -853,14 +853,11 @@ public partial class SettingsWindow : Window
 
     // MARK: - Version / update row
 
-    /// The GitHub Releases page the raw-exe build points at, since it cannot self-update.
-    private const string ReleasesPageUrl = "https://github.com/Reebz/claude-battery/releases";
-
     /// <summary>
     /// Re-read the update service and repaint the About row. Internal so the integration layer can
     /// call it when a background check completes while the window is open. The status text comes
     /// from <see cref="UpdateService.UpdateRowText"/> (available > not-installed > checked > failed
-    /// > checking); the button is "Update to vX" for a known update, "Open releases page" on a build
+    /// > checking); the button is "Update to vX" for a known update, "Open download page" on a build
     /// the updater cannot manage, and hidden otherwise.
     /// </summary>
     internal void RefreshUpdateRow()
@@ -881,7 +878,7 @@ public partial class SettingsWindow : Window
         }
         else if (!installed)
         {
-            UpdateActionButton.Content = "Open releases page";
+            UpdateActionButton.Content = "Open download page";
             UpdateActionButton.Visibility = Visibility.Visible;
         }
         else
@@ -897,11 +894,11 @@ public partial class SettingsWindow : Window
             // Raw exe: nothing to apply, hand the user to the download page instead.
             try
             {
-                Process.Start(new ProcessStartInfo(ReleasesPageUrl) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(UpdateService.DownloadPageUrl) { UseShellExecute = true });
             }
             catch (Exception)
             {
-                UpdateStatus.Text = $"Couldn't open the browser. Visit {ReleasesPageUrl}";
+                UpdateStatus.Text = $"Couldn't open the browser. Visit {UpdateService.DownloadPageUrl}";
             }
             return;
         }

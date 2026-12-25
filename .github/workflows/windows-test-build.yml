@@ -45,27 +45,33 @@ jobs:
         run: |
           $version = "${{ github.ref_name }}" -replace '^windows-test-', ''
           $notes = @"
-          Unsigned self-contained beta of the Windows port. Feature parity with Mac v1.72.
+          Quit the running Claude Battery first (right-click the tray icon, Quit Claude Battery), then start the new one. Your accounts and settings stay.
+
+          This is an unsigned beta of Claude Battery for Windows, with the features of Mac v1.72.
 
           How to run:
           1. Download and unzip ClaudeBattery-${{ github.ref_name }}-win-x64.zip.
-          2. Windows SmartScreen will warn (the build is not code-signed): click "More info" then "Run anyway".
-          3. The app needs the WebView2 Evergreen Runtime (preinstalled on Windows 11 and most Windows 10); if it is missing the app will download and install it (about 2 MB); if that fails, install it from Microsoft's WebView2 page (https://developer.microsoft.com/microsoft-edge/webview2/) and click Retry.
+          2. Windows SmartScreen will warn, because the build is not signed. Click "More info", then "Run anyway".
+          3. Sign-in needs Microsoft's WebView2 Runtime. Windows 11 and most Windows 10 PCs have it. If yours does not, the app offers to install it, which downloads about 300 MB. If that fails, install it from Microsoft's page (https://developer.microsoft.com/microsoft-edge/webview2/) and click Retry.
 
-          New in this build (on top of 1.72.0-beta, mostly fixes from a review of the whole port):
-          - Fixed a crash that could close the app if the panel was open while it checked your usage.
-          - Signing in or pasting a cookie can no longer leave another account's cookies in use, which made a working account show "Session expired". A slow network during sign-in now ends in "Connection error" instead of a stuck spinner, and a claude.ai outage stops claiming your account has no organizations.
-          - A sign-in that repairs several organizations keeps working after a restart, because the app now saves the browser identity the new cookies belong to.
-          - The WebView2 installer only runs if Microsoft signed it, and the app always downloads a fresh copy instead of trusting one it finds in your Downloads folder.
-          - The sign-in confirmation is readable on the dark panel and clears when the panel closes. Renaming an account keeps what you typed when the numbers refresh.
-          - Removing your last account clears its numbers from the tray tooltip and stops the app checking it.
-          - The Dual Arc Gauge tray icon shows a mark when your session has expired or something failed, so it looks different from signed out.
-          - The weekly-low notification fires once even when claude.ai sends the same reset time in two formats, and the first-run tray tip waits until the app has finished starting.
-          - The crash log keeps the previous version's entries after an update and keeps full error details, with secrets still removed.
+          Please tell us one thing: did sign-in work?
+          - Nobody has confirmed yet that it works on their own PC, so a "yes" helps as much as a "no". Report it at https://github.com/Reebz/claude-battery/issues.
+          - If it did not work, please add the log. Right-click the tray icon, open Settings and turn on "Enable diagnostic logging". Try to sign in again, then press "Export Diagnostic Logs" in Settings and attach the file. It has no passwords, cookies, emails or account names in it, but it can name your company's sign-in site.
+
+          New in this build (on top of 1.73.0-beta):
+          - Sign-in shows what went wrong. The message used to be hidden behind the web page, so a failed sign-in looked like a page that did nothing. You now see the reason, with Try again and Sign in manually below it. A help link or a blocked page no longer stops a sign-in that you finish later.
+          - Two people in one organization each get their own entry (#64). The second one to sign in used to replace the first. If that happened to you, sign in once more as each person. An entry that an earlier beta saved under the wrong address corrects itself after the first successful usage check. If you had given it a nickname, that goes, because it was meant for the other person.
+          - You see only the limits that Claude reports. An account without a 5-hour limit shows one Weekly dial and no made-up Session number. An account without any limits says so, where it used to show two full green dials.
+          - The account list stays in the panel when the open account has expired or cannot be reached, so you can open another one. You can now add an account and open Settings there too. On a low screen a long list scrolls.
+          - The panel says why there are no new numbers: a region block, a Cloudflare check, an ended session, or an organization without plan usage. It says "Session expired" only when Claude has ended the session.
+          - When your VPN or internet connection is back, open the panel and the app asks for new numbers right away. With no connection at all, it also tries again by itself every 5 minutes at the latest. It used to wait up to 30.
+          - The app stays in the tray. Closing the panel with Alt+F4, a taskbar that is slow after you log in to Windows, or a tool that cleans temporary files no longer ends the app or breaks the next sign-in.
+          - "Launch at login" starts the version you used last, and the setting shows when it was switched off in Task Manager.
+          - "Check for Updates" opens claudebattery.com, which has the newest Windows version. The list on GitHub shows Mac versions first.
 
           Notes:
-          - This is a raw exe, not an installer: no Start-menu shortcut and no auto-update.
-          - Windows hides new tray icons. On first launch the app tells you to click the chevron (^) in the notification area and drag the icon onto the taskbar; Settings repeats it.
-          - Please report anything that looks wrong at https://github.com/Reebz/claude-battery/issues. Settings > Diagnostics produces a redacted log to attach.
+          - This is a plain exe, not an installer: no Start menu shortcut and no automatic updates.
+          - Windows hides new tray icons. On first launch the app tells you to click the chevron (^) in the notification area and drag the icon onto the taskbar. Settings repeats it.
+          - A company login page (single sign-on, SSO) may not open in the sign-in window. Choose Sign in manually, and Settings shows how to copy your session from your browser.
           "@
           gh release create "${{ github.ref_name }}" "ClaudeBattery-${{ github.ref_name }}-win-x64.zip" --prerelease --title "Windows Beta ($version)" --notes "$notes"

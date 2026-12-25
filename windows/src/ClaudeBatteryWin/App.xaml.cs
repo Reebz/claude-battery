@@ -770,7 +770,7 @@ public partial class App : Application
             {
                 // Raw exe (not a Velopack install): a check would no-op, so hand the user the
                 // download page instead, matching the Settings update row.
-                OpenReleasesPage();
+                OpenDownloadPage();
                 return;
             }
 
@@ -1279,15 +1279,15 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Open the GitHub Releases page in the default browser: the raw-exe build cannot self-update,
-    /// so "Check for Updates" hands the user the download page instead. A missing browser handler
+    /// Open the download page in the default browser: the raw-exe build cannot self-update, so "Check for
+    /// Updates" hands the user that page instead. A missing browser handler
     /// (<see cref="Win32Exception"/>) is ignored; there is no surface on the tray menu to report it.
     /// </summary>
-    private static void OpenReleasesPage()
+    private static void OpenDownloadPage()
     {
         try
         {
-            Process.Start(new ProcessStartInfo(ReleasesPageUrl) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(UpdateService.DownloadPageUrl) { UseShellExecute = true });
         }
         catch (Win32Exception)
         {
@@ -1632,9 +1632,6 @@ public partial class App : Application
     private const string DefaultUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
         + "Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
-
-    /// The GitHub Releases page the raw-exe build points at, since it cannot self-update.
-    private const string ReleasesPageUrl = "https://github.com/Reebz/claude-battery/releases";
 
     /// <summary>
     /// The shipped version for the crash log header. Assembly version, not Assembly.Location /
