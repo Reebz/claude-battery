@@ -24,7 +24,7 @@ EMAILS = {
 }
 
 ANSWERS = (
-    "refused",  # every session has ended
+    "refused",  # every session that asks has ended, and stays ended whatever is chosen next
     "numbers",  # each person gets their own numbers
     "weekly-only",  # the same, without a 5-hour limit
     "no-limits",  # usage without any limit in it
@@ -98,12 +98,12 @@ def refusal(kind, code=None):
 
 
 def api_answer(path, person, answers):
-    """The status and the body for one request, from this person or from nobody."""
+    """The status and the body for one request, from this person or from nobody (an ended session too)."""
     if answers == "region":
         return 403, refusal("permission_error", "region_unavailable")
     if answers == "failing":
         return 500, refusal("api_error")
-    if answers == "refused" or person is None:
+    if person is None:
         return 401, refusal("authentication_error")
     if path == "/api/account":
         return 200, {"email_address": EMAILS[person]}
@@ -136,6 +136,7 @@ class Handler(BaseHTTPRequestHandler):
     answers = ANSWERS[0]
     signing_in = None  # whom the login page lets in next
     sessions = {}  # the person of each session handed out so far
+    ended = set()  # the ones among them that claude.ai no longer takes
     requests = []
 
     def do_GET(self):
@@ -190,11 +191,15 @@ class Handler(BaseHTTPRequestHandler):
             if path.endswith("/usage"):
                 Handler.changed.wait_for(lambda: Handler.answers != "none-yet")
             answers = Handler.answers
+            session = self.session()
+            if answers == "refused":
+                Handler.ended.add(session)
+            person = None if session in Handler.ended else Handler.sessions.get(session)
         if answers == "cloudflare":
             self.record(403)
             self.answer(403, "<html></html>", "text/html; charset=utf-8", {"cf-mitigated": "challenge"})
             return
-        status, body = api_answer(path, Handler.sessions.get(self.session()), answers)
+        status, body = api_answer(path, person, answers)
         self.record(status)
         self.answer(status, json.dumps(body), "application/json")
 

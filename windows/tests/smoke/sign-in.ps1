@@ -168,8 +168,7 @@ function Confirm-TrayTooltip([string]$picture, [string]$tooltip) {
     Write-Host "the tray icon says: $script:tooltips"
   } catch {
     if ($script:tooltips) { throw "$($_.Exception.Message) It says '$script:tooltips'." }
-    Write-Host "::warning::UI Automation finds no tray icon of the app, so its tooltip was not checked."
-    Write-Host "the buttons it finds: $($script:buttons -join ' | ')"
+    throw "The app has no tray icon, or none that a screen reader finds. The buttons it finds: $($script:buttons -join ' | ')"
   }
   Start-Sleep -Seconds 1
   Take-Screenshot $picture
@@ -213,6 +212,13 @@ function Get-PageShare {
   $share = [Math]::Round(100 * $page / $seen)
   Write-Host "the page's colour covers $share% of the sign-in window"
   $share
+}
+
+# Returns every request for claude.ai so far, and writes each one to the log.
+function Get-Requests {
+  $requests = Invoke-RestMethod 'https://claude.ai/stand-in/requests' -TimeoutSec 10
+  $requests | ForEach-Object { Write-Host "$($_.status) $($_.path), session: $($_.session), $($_.userAgent)" }
+  $requests
 }
 
 # Tells the stand-in how to answer from now on, or whom to let in. stand_in.py lists both.
@@ -312,6 +318,8 @@ try {
     throw "The browser is painted over the sign-in card: its page still covers $share% of the window, so the user cannot see why the sign-in failed."
   }
 
+  # The refused session stays refused, as on claude.ai. So this works only when the browser no longer has it
+  # and the page gets a new one.
   Set-StandIn 'answers/numbers'
   Press $retry
   Complete-SignIn 'ada'
@@ -407,8 +415,7 @@ try {
 
   # What the real claude.ai would have been asked. Cloudflare can refuse a session that comes from
   # another browser than the one it was given to.
-  $requests = Invoke-RestMethod 'https://claude.ai/stand-in/requests' -TimeoutSec 10
-  $requests | ForEach-Object { Write-Host "$($_.status) $($_.path), session: $($_.session), $($_.userAgent)" }
+  $requests = Get-Requests
   $browser = $requests.Where({ $_.path -eq '/login' })[0].userAgent
   foreach ($request in $requests.Where({ $_.path -like '/api/*' })) {
     if (-not $request.session) {
@@ -421,6 +428,7 @@ try {
 } catch {
   Write-Host "::error::$($_.Exception.Message)"
   Take-Screenshot 'sign-in-check-failed'
+  if ($null -ne $server) { try { Get-Requests | Out-Null } catch { Write-Host "no requests: $($_.Exception.Message)" } }
   if (Test-Path $serverLog) { Get-Content $serverLog -Tail 40 | Write-Host }
   $failed = $true
 } finally {
