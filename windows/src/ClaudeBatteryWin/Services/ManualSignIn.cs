@@ -196,7 +196,7 @@ public sealed class ManualSignIn
         // The browser the header was copied from is not known here. What the open account polls with
         // stands in for it. Read once, so that every request of one paste looks like the same browser even
         // when another account is opened meanwhile.
-        var userAgent = App.ResolveSeedUserAgent(_accountStore.ActiveAccount);
+        var userAgent = ClaudeApi.ResolveSeedUserAgent(_accountStore.ActiveAccount);
 
         IReadOnlyList<Organization> orgs;
         try

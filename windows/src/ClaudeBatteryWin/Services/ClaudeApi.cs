@@ -46,6 +46,23 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     private const string SecFetchSiteValue = "same-origin";
     private const string RefererValue = BaseUrl + "/settings/usage";
 
+    /// <summary>
+    /// The fallback outbound User-Agent for an account whose sign-in brought none. It matches a current
+    /// Chromium-Edge WebView2 UA shape so its polls are plausible; the UA of its next sign-in through the
+    /// window replaces it. UA match is necessary, not sufficient, for Cloudflare.
+    /// </summary>
+    private const string DefaultUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+        + "Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
+
+    /// <summary>
+    /// The User-Agent an account's requests carry: the one of the browser its session was captured in, else
+    /// the frozen <see cref="DefaultUserAgent"/>. An empty stored one counts as none, because the ctor
+    /// rejects it. An account stored before the app kept it has none until its next sign-in.
+    /// </summary>
+    internal static string ResolveSeedUserAgent(Account? account) =>
+        account?.UserAgent is { Length: > 0 } ua ? ua : DefaultUserAgent;
+
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly string _userAgent;

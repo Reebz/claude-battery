@@ -90,7 +90,7 @@ internal sealed class LaunchOwnerCheck
 
                 _unanswered[sessionKey] = tries + 1;
                 var owner = await _api.GetSessionOwnerAsync(
-                    sessionKey, AccountStore.CookiesAsARestartSendsThem(entry), App.ResolveSeedUserAgent(entry),
+                    sessionKey, AccountStore.CookiesAsARestartSendsThem(entry), ClaudeApi.ResolveSeedUserAgent(entry),
                     CancellationToken.None).ConfigureAwait(true);
                 if (IsSignInRunning)
                 {

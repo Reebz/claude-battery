@@ -235,7 +235,7 @@ internal sealed class SignInRig
     {
         Store = store;
         _panel = new FlyoutViewModel(() => _clock.Now);
-        _transportUserAgent = App.ResolveSeedUserAgent(store.ActiveAccount);
+        _transportUserAgent = ClaudeApi.ResolveSeedUserAgent(store.ActiveAccount);
         var api = new SwappableClaudeApi(Server.Connect(jar, _transportUserAgent));
 
         void UseUserAgent(string userAgent)
@@ -264,7 +264,7 @@ internal sealed class SignInRig
         {
             if (store.ActiveAccount is { } active)
             {
-                UseUserAgent(App.ResolveSeedUserAgent(active));
+                UseUserAgent(ClaudeApi.ResolveSeedUserAgent(active));
                 Usage.SwitchAccount(active.OrganizationId);
             }
             else

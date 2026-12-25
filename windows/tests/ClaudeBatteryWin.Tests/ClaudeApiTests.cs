@@ -694,7 +694,7 @@ public class ClaudeApiTests
     public void ResolveSeedUserAgent_StoredUa_IsUsed()
     {
         var account = new Account { Email = "a@x.com", SessionKey = "sk", OrganizationId = "o", UserAgent = "UA/Stored" };
-        Assert.Equal("UA/Stored", ClaudeBatteryWin.App.ResolveSeedUserAgent(account));
+        Assert.Equal("UA/Stored", ClaudeApi.ResolveSeedUserAgent(account));
     }
 
     [Fact]
@@ -702,14 +702,14 @@ public class ClaudeApiTests
     {
         // A null account (nothing restored) and a pre-fix account with a null/empty UA both fall back
         // to the same frozen default - and it must be non-empty so the ClaudeApi ctor cannot throw.
-        var fallback = ClaudeBatteryWin.App.ResolveSeedUserAgent(null);
+        var fallback = ClaudeApi.ResolveSeedUserAgent(null);
         Assert.False(string.IsNullOrEmpty(fallback));
 
         var emptyUa = new Account { Email = "a@x.com", SessionKey = "sk", OrganizationId = "o", UserAgent = "" };
-        Assert.Equal(fallback, ClaudeBatteryWin.App.ResolveSeedUserAgent(emptyUa));
+        Assert.Equal(fallback, ClaudeApi.ResolveSeedUserAgent(emptyUa));
 
         var nullUa = new Account { Email = "a@x.com", SessionKey = "sk", OrganizationId = "o", UserAgent = null };
-        Assert.Equal(fallback, ClaudeBatteryWin.App.ResolveSeedUserAgent(nullUa));
+        Assert.Equal(fallback, ClaudeApi.ResolveSeedUserAgent(nullUa));
 
         // The fallback is a valid ClaudeApi UA (the ctor accepts it - proves the coalesce is load-bearing).
         using var api = new ClaudeApi(new CookieContainer(), fallback);

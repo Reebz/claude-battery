@@ -960,7 +960,7 @@ public sealed class ManualSignInTests : IDisposable
         await rig.RunScheduledPollAsync();
 
         Assert.Equal(
-            ($"/api/organizations/{organization}/usage", session, userAgent ?? App.ResolveSeedUserAgent(null)),
+            ($"/api/organizations/{organization}/usage", session, userAgent ?? ClaudeApi.ResolveSeedUserAgent(null)),
             rig.Server.Requests[0]);
         Assert.Equal("cl-" + session, jar.GetCookies(new Uri("https://claude.ai"))["cf_clearance"]?.Value);
     }
@@ -1033,7 +1033,7 @@ public sealed class ManualSignInTests : IDisposable
 
         await (paste ?? PasteBobs());
 
-        expected ??= App.ResolveSeedUserAgent(null); // what an account without a browser of its own polls with
+        expected ??= ClaudeApi.ResolveSeedUserAgent(null); // what an account without a browser of its own polls with
         Assert.Equal(
             new[]
             {

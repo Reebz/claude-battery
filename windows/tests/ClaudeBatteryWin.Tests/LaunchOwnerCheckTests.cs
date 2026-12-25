@@ -440,7 +440,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
             {
                 ("/api/account", "sk-ALICE", "UA/Alice"),
                 ("/api/account", "sk-BOB", "UA/Bob"),
-                ("/api/account", "sk-CAT", App.ResolveSeedUserAgent(null)), // what its own poll goes out with
+                ("/api/account", "sk-CAT", ClaudeApi.ResolveSeedUserAgent(null)), // what its own poll goes out with
             },
             rig.Server.Requests.Where(r => r.Path == "/api/account").ToArray());
         Assert.Equal("sk-ALICE", SignInRig.SessionKeyIn(_jar)); // the active account's, as before

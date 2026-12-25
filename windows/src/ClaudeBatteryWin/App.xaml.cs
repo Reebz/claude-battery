@@ -301,8 +301,8 @@ public partial class App : Application
         // transport is replaced.
         // Seed the inner transport with the RESTORED account's captured UA (U2) so a cold-start poll
         // carries the same UA the login session used (a Cloudflare necessity), not the frozen
-        // DefaultUserAgent.
-        var seedUserAgent = ResolveSeedUserAgent(_accountStore.ActiveAccount);
+        // default one.
+        var seedUserAgent = ClaudeApi.ResolveSeedUserAgent(_accountStore.ActiveAccount);
         _api = new SwappableClaudeApi(new ClaudeApi(_cookieJar, seedUserAgent));
         _transportUserAgent = seedUserAgent;
         PublishPolledAccount();
@@ -500,17 +500,6 @@ public partial class App : Application
         });
 
     /// <summary>
-    /// The User-Agent to seed the cold-start polling transport with: the restored account's captured
-    /// session UA when present (U1/U2), else the frozen <see cref="DefaultUserAgent"/>. Coalesces a
-    /// null/empty stored UA to the default because the <see cref="ClaudeApi"/> ctor rejects an empty
-    /// UA; a pre-fix account (no persisted UA) therefore behaves exactly as today until its next login
-    /// captures a real one (KTD2 - no live-UA harvest at startup). Pure + internal so it is unit-tested
-    /// directly.
-    /// </summary>
-    internal static string ResolveSeedUserAgent(Account? account)
-        => account?.UserAgent is { Length: > 0 } ua ? ua : DefaultUserAgent;
-
-    /// <summary>
     /// Whether the startup "re-sign-in required (security data could not be read)" surface should be
     /// flagged: at least one account was dropped at load because its DPAPI blob would not decrypt AND
     /// there is no active account (a surviving account that loaded fine means the user is signed in,
@@ -527,7 +516,7 @@ public partial class App : Application
     /// deliberate sign-out must NOT resurface the "security data could not be read" copy (false in,
     /// false out). Pure + internal so the promise the inline comment in
     /// <see cref="SyncViewModelFromServices"/> makes is unit-tested directly (U6/R4), matching the
-    /// <see cref="ResolveSeedUserAgent"/> / <see cref="ShouldFlagSecurityDataUnreadable"/> pattern.
+    /// <see cref="ClaudeApi.ResolveSeedUserAgent"/> / <see cref="ShouldFlagSecurityDataUnreadable"/> pattern.
     /// </summary>
     internal static bool RetireSecurityDataUnreadable(bool latched, bool isAuthenticated)
         => !isAuthenticated && latched;
@@ -1357,7 +1346,7 @@ public partial class App : Application
                 // U2 cold-start seed alone left an in-session switch polling the target account's
                 // cookies under the PREVIOUS account's UA (a Cloudflare mismatch when their captured
                 // UAs differ). Same swap plumbing as the login path.
-                RebuildApiWithUserAgent(ResolveSeedUserAgent(active));
+                RebuildApiWithUserAgent(ClaudeApi.ResolveSeedUserAgent(active));
                 _usageService?.SwitchAccount(active.OrganizationId);
             }
             else
@@ -1604,17 +1593,6 @@ public partial class App : Application
     // ============================================================================================
     // Constants + interop
     // ============================================================================================
-
-    /// <summary>
-    /// The fallback outbound User-Agent used only before a WebView2 login captures the real session
-    /// UA this run. It matches a current Chromium-Edge WebView2 UA shape so a restored-account first
-    /// poll is plausible; the captured UA replaces it on the first successful login
-    /// (<see cref="RebuildApiWithUserAgent"/>). UA match is necessary, not sufficient, for Cloudflare
-    /// (the U2 spike resolves whether the SocketsHttpHandler poll clears it at all).
-    /// </summary>
-    private const string DefaultUserAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-        + "Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
 
     /// <summary>
     /// The shipped version for the crash log header. Assembly version, not Assembly.Location /
