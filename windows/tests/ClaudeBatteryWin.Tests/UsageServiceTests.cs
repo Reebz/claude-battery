@@ -1,3 +1,5 @@
+using System.IO;
+using System.Net;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using Xunit;
@@ -12,9 +14,26 @@ namespace ClaudeBatteryWin.Tests;
 /// Uses fakes for transport, connectivity, and the scheduler so the cadence is asserted without
 /// wall-clock waits, and drives <see cref="UsageService.PollUsageAsync"/> directly.
 /// </summary>
-public class UsageServiceTests
+[Collection(DiagnosticsSharedLogger.Name)]
+public sealed class UsageServiceTests : IDisposable
 {
     private const string Org = "org-123";
+
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "cbw-usage-tests", Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root))
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+    }
 
     // MARK: - Backoff progression
 
@@ -346,7 +365,7 @@ public class UsageServiceTests
     public async Task SupersededGeneration_CloudflareBlock403_IsDiscarded_NeverFlagsNewAccount()
     {
         // A CF block whose generation is superseded mid-flight (an account switch to B). The CF path
-        // never sets authFailed, and the generation guard on RecordHardFailure discards even the
+        // never sets authFailed, and the generation guard on RecordFailure discards even the
         // backoff bump, so B is untouched.
         var clock = new FakeClock();
         var net = new FakeNetwork { IsAvailable = true };
@@ -359,7 +378,7 @@ public class UsageServiceTests
         var authFired = false;
         service.AuthFailureDetected += (_, _) => authFired = true;
 
-        // Poll 1: a normal success consumes the first-poll grace so poll 2 reaches RecordHardFailure
+        // Poll 1: a normal success consumes the first-poll grace so poll 2 reaches RecordFailure
         // (where the generation guard lives).
         await service.PollUsageAsync(CancellationToken.None);
         Assert.Equal(0, service.ConsecutiveFailures);
@@ -377,124 +396,7 @@ public class UsageServiceTests
         Assert.Equal(0, service.ConsecutiveFailures); // superseded backoff bump discarded
     }
 
-    // MARK: - Fallback-UA escalation on a persistent Cloudflare block (review F1, KTD4 amendment)
-
-    [Fact]
-    public async Task FallbackUaTransport_ThirdConsecutiveCfBlock_EscalatesToAuthFailed()
-    {
-        // A transport running the frozen DefaultUserAgent (no persisted per-account UA - the
-        // pre-1.50.2 upgrade population) under a PERSISTENT Cloudflare block: re-login is the cure
-        // there (it captures + persists a real UA), so after the third consecutive block the
-        // poller must route to the auth-failed surface instead of backing off forever.
-        var clock = new FakeClock();
-        var net = new FakeNetwork { IsAvailable = true };
-        var api = new FakeApi { UsageBehavior = _ => throw new ClaudeAuthException(403, AuthFailureKind.CloudflareBlock) };
-
-        using var service = new UsageService(api, net, clock, transportUaIsFallback: () => true);
-        service.StartPolling(Org);
-        var authFired = false;
-        service.AuthFailureDetected += (_, _) => authFired = true;
-
-        await service.PollUsageAsync(CancellationToken.None); // block 1: the one-shot grace
-        Assert.False(service.AuthFailed);
-        await service.PollUsageAsync(CancellationToken.None); // block 2: network-like backoff
-        Assert.False(service.AuthFailed);
-        Assert.Equal(1, service.ConsecutiveFailures);
-
-        await service.PollUsageAsync(CancellationToken.None); // block 3: escalate
-
-        Assert.True(service.AuthFailed);
-        Assert.True(authFired);
-        Assert.False(clock.IsArmed); // polling stopped, exactly like any auth failure
-    }
-
-    [Fact]
-    public async Task CapturedUaTransport_PersistentCfBlock_NeverEscalates_Ktd4Holds()
-    {
-        // The KTD4 core is untouched: a transport running a CAPTURED per-account UA never
-        // escalates a CF block to re-auth, no matter how long it persists - re-login cannot fix a
-        // genuine edge block when the UA already matches the login session's.
-        var clock = new FakeClock();
-        var net = new FakeNetwork { IsAvailable = true };
-        var api = new FakeApi { UsageBehavior = _ => throw new ClaudeAuthException(403, AuthFailureKind.CloudflareBlock) };
-
-        using var service = new UsageService(api, net, clock, transportUaIsFallback: () => false);
-        service.StartPolling(Org);
-
-        for (var i = 0; i < 5; i++)
-        {
-            await service.PollUsageAsync(CancellationToken.None);
-        }
-
-        Assert.False(service.AuthFailed);
-        Assert.Equal(4, service.ConsecutiveFailures); // first was graced; the rest backed off
-    }
-
-    [Fact]
-    public async Task CfBlockStreak_IsResetBySuccess_NoStaleEscalation()
-    {
-        // The streak counts CONSECUTIVE blocks: any success resets it, so two blocks, a recovery,
-        // and two more blocks must not add up to an escalation.
-        var clock = new FakeClock();
-        var net = new FakeNetwork { IsAvailable = true };
-        var api = new FakeApi { UsageBehavior = _ => throw new ClaudeAuthException(403, AuthFailureKind.CloudflareBlock) };
-
-        using var service = new UsageService(api, net, clock, transportUaIsFallback: () => true);
-        service.StartPolling(Org);
-
-        await service.PollUsageAsync(CancellationToken.None); // block (streak 1, graced)
-        await service.PollUsageAsync(CancellationToken.None); // block (streak 2)
-
-        api.UsageBehavior = null; // default: success
-        await service.PollUsageAsync(CancellationToken.None); // success resets the streak
-        Assert.Equal(0, service.ConsecutiveFailures);
-
-        api.UsageBehavior = _ => throw new ClaudeAuthException(403, AuthFailureKind.CloudflareBlock);
-        await service.PollUsageAsync(CancellationToken.None); // block (streak 1 again)
-        await service.PollUsageAsync(CancellationToken.None); // block (streak 2)
-
-        Assert.False(service.AuthFailed); // never reached 3 consecutive
-    }
-
-    [Fact]
-    public async Task NoFallbackSignalWired_CfBlocks_NeverEscalate()
-    {
-        // Escalation is inert when the integration root wires no fallback-UA signal (and in every
-        // pre-existing test): the CF soft path is exactly as before.
-        var clock = new FakeClock();
-        var net = new FakeNetwork { IsAvailable = true };
-        var api = new FakeApi { UsageBehavior = _ => throw new ClaudeAuthException(403, AuthFailureKind.CloudflareBlock) };
-
-        using var service = new UsageService(api, net, clock);
-        service.StartPolling(Org);
-
-        for (var i = 0; i < 4; i++)
-        {
-            await service.PollUsageAsync(CancellationToken.None);
-        }
-
-        Assert.False(service.AuthFailed);
-    }
-
     // MARK: - Invariant pins (review testing gaps)
-
-    [Fact]
-    public async Task Poll_401WithCloudflareFlag_StillHardStops()
-    {
-        // The CloudflareBlock kind's cf-mitigated branch is status-independent, so a 401 CAN carry
-        // the flag; only the poller's StatusCode == 403 conjunct keeps a flagged 401 a hard stop.
-        // This pins that conjunct directly - a refactor weakening either half now fails a test.
-        var clock = new FakeClock();
-        var net = new FakeNetwork { IsAvailable = true };
-        var api = new FakeApi { UsageBehavior = _ => throw new ClaudeAuthException(401, AuthFailureKind.CloudflareBlock) };
-
-        using var service = new UsageService(api, net, clock);
-        service.StartPolling(Org);
-
-        await service.PollUsageAsync(CancellationToken.None);
-
-        Assert.True(service.AuthFailed); // hard stop despite the flag and the first-poll grace
-    }
 
     [Fact]
     public async Task CfBlock_SoftPath_PreservesLatestUsage_UnlikeAuthFailure()
@@ -527,7 +429,7 @@ public class UsageServiceTests
         var net = new FakeNetwork { IsAvailable = true };
         var api = new FakeApi();
 
-        using var service = new UsageService(api, net, clock, transportUaIsFallback: () => true);
+        using var service = new UsageService(api, net, clock);
         service.StartPolling(Org);
         var authFired = false;
         service.AuthFailureDetected += (_, _) => authFired = true;
@@ -539,7 +441,7 @@ public class UsageServiceTests
             await service.PollUsageAsync(CancellationToken.None);
         }
 
-        Assert.False(service.AuthFailed); // no escalation, even with the fallback-UA signal wired
+        Assert.False(service.AuthFailed);
         Assert.False(authFired);          // no "Sign In Again" prompt either
         Assert.NotNull(service.LatestUsage);
         Assert.True(service.ConsecutiveFailures > 0);
@@ -651,6 +553,368 @@ public class UsageServiceTests
 
         Assert.NotNull(service.LatestUsage);
         Assert.True(clock.IsArmed); // the next poll is scheduled
+    }
+
+    // MARK: - What a failed answer means
+
+    private static readonly string[] Plan = { "claude_pro", "chat" };
+    private static readonly string[] ApiOnly = { "api", "api_individual" };
+
+    /// <summary>
+    /// The app starting with these entries stored, the first one active, against a claude.ai that knows
+    /// them all. Its polls go out through the real transport.
+    /// </summary>
+    private SignInRig Launch(params Account[] stored)
+    {
+        Directory.CreateDirectory(_root);
+        var secrets = new SecretStore(Path.Combine(_root, "secrets"));
+        var before = new AccountStore(new CookieContainer(), secrets, Path.Combine(_root, "accounts.json"));
+        foreach (var account in stored)
+        {
+            before.UpsertAccount(account);
+        }
+
+        var jar = new CookieContainer();
+        var rig = new SignInRig(new AccountStore(jar, secrets, Path.Combine(_root, "accounts.json")), jar);
+        foreach (var account in stored)
+        {
+            rig.Server.Knows(account.SessionKey, account.Email, account.OrganizationId);
+        }
+        return rig;
+    }
+
+    private static Account Alice(string[]? capabilities) =>
+        SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a") with { Capabilities = capabilities };
+
+    private static Account Bob() =>
+        SignInRig.Stored("bob@example.com", "sk-BOB", "org-b") with { Capabilities = Plan };
+
+    /// Every usage request gets this answer from now on. Null brings the usual one back.
+    private static void AnswerUsageWith(SignInRig rig, string? answer) =>
+        rig.Server.AnswersInstead = (path, _) =>
+            answer is not null && path.EndsWith("/usage", StringComparison.Ordinal) ? FakeClaudeServer.Answer(answer) : null;
+
+    private static int Lookups(SignInRig rig) => rig.Server.Requests.Count(r => r.Path == "/api/organizations");
+
+    [Theory]
+    // answer, what the organization is, reason, last reading kept, polling goes on
+    [InlineData("region block", "plan", AuthFailureKind.RegionUnavailable, true, true)]
+    [InlineData("region block", "API", AuthFailureKind.RegionUnavailable, true, true)]
+    [InlineData("Cloudflare check", "plan", AuthFailureKind.CloudflareBlock, true, true)]
+    [InlineData("Cloudflare check", "API", AuthFailureKind.CloudflareBlock, true, true)]
+    [InlineData("403", "API", AuthFailureKind.NoPlanUsage, true, true)]
+    [InlineData("401", "API", AuthFailureKind.Session, false, false)]
+    [InlineData("401 with Cloudflare's header", "plan", AuthFailureKind.Session, false, false)]
+    [InlineData("403", "plan", AuthFailureKind.Session, false, false)]
+    [InlineData("404 not_found_error", "plan", AuthFailureKind.OrganizationNotVisible, false, true)]
+    [InlineData("404", "plan", null, true, true)]
+    [InlineData("429", "plan", null, true, true)]
+    [InlineData("500", "plan", null, true, true)]
+    [InlineData("200 web page", "plan", null, true, true)]
+    [InlineData("timeout", "plan", null, true, true)]
+    [InlineData("no connection", "plan", null, true, true)]
+    public async Task EachFailedAnswer_HasItsReasonAndWhatBecomesOfTheReadingAndThePolling(
+        string answer, string organization, AuthFailureKind? reason, bool readingKept, bool pollingGoesOn)
+    {
+        var rig = Launch(Alice(organization == "API" ? ApiOnly : Plan));
+        await rig.RunScheduledPollAsync();
+        Assert.NotNull(rig.Usage.LatestReading);
+
+        AnswerUsageWith(rig, answer);
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal(reason, rig.Usage.Refusal);
+        Assert.True(rig.Usage.IsFailing);
+        Assert.Equal(readingKept, rig.Usage.LatestReading is not null);
+        Assert.Equal(pollingGoesOn, rig.IsPollScheduled);
+        Assert.Equal(0, Lookups(rig)); // what the organization is was known
+
+        if (pollingGoesOn)
+        {
+            Assert.Equal(120, rig.Usage.PollIntervalSeconds);
+            await rig.RunScheduledPollAsync();
+            await rig.RunScheduledPollAsync();
+            Assert.Equal(300, rig.Usage.PollIntervalSeconds);
+            Assert.Equal(reason, rig.Usage.Refusal);
+
+            AnswerUsageWith(rig, null);
+            await rig.RunScheduledPollAsync();
+            Assert.Equal((null, false), (rig.Usage.Refusal, rig.Usage.IsFailing));
+            Assert.NotNull(rig.Usage.LatestReading);
+            Assert.Equal(120, rig.Usage.PollIntervalSeconds);
+        }
+    }
+
+    [Theory]
+    [InlineData("API", null, AuthFailureKind.NoPlanUsage)]
+    [InlineData("plan", null, AuthFailureKind.Session)]
+    [InlineData("API", "403", AuthFailureKind.Session)]
+    [InlineData("API", "no connection", AuthFailureKind.Session)]
+    [InlineData("not listed", null, AuthFailureKind.Session)]
+    public async Task A403ForAnOrganizationNobodyKnowsTheKindOf_IsSettledByAskingOnce(
+        string organization, string? answerToTheLookup, AuthFailureKind reason)
+    {
+        // An entry from an earlier version, which stored no kind. Its own Cloudflare cookie is too old by
+        // now, as after any restart, so a request that carried it would be stopped.
+        var rig = Launch(Alice(capabilities: null) with
+        {
+            AllCookieHeader = "sessionKey=sk-ALICE; cf_clearance=cl-sk-ALICE; __cf_bm=old",
+        });
+        rig.Server.OnlyClearance = "cl-sk-ALICE";
+        if (organization == "not listed")
+        {
+            rig.Server.Knows("sk-ALICE", "alice@example.com", "org-other");
+        }
+        rig.Server.Capabilities["org-a"] = organization == "API" ? ApiOnly : Plan;
+        rig.Server.AnswersInstead = (path, _) =>
+            path.EndsWith("/usage", StringComparison.Ordinal) ? FakeClaudeServer.Answer("403")
+            : path == "/api/organizations" && answerToTheLookup is not null ? FakeClaudeServer.Answer(answerToTheLookup)
+            : null;
+
+        for (var i = 0; i < 4; i++)
+        {
+            await rig.RunScheduledPollAsync();
+        }
+
+        Assert.Equal(reason, rig.Usage.Refusal);
+        Assert.Equal(1, Lookups(rig));
+        Assert.All(rig.Server.Requests, r => Assert.Equal("sk-ALICE", r.SessionKey));
+    }
+
+    [Fact]
+    public async Task A401_NeverAsksWhatTheOrganizationIs()
+    {
+        var rig = Launch(Alice(capabilities: null));
+        AnswerUsageWith(rig, "401");
+
+        await rig.RunScheduledPollAsync();
+
+        Assert.True(rig.Usage.AuthFailed);
+        Assert.Equal(0, Lookups(rig));
+    }
+
+    [Theory]
+    [InlineData("a switch")]
+    [InlineData("a sign-in")]
+    public async Task WhatTheUserDoesWhileThatIsAsked_LeavesNothingOfTheOldAnswerBehind(string change)
+    {
+        var rig = Launch(Alice(capabilities: null), Bob());
+        rig.Server.Capabilities["org-a"] = ApiOnly;
+        AnswerUsageWith(rig, "403");
+        Task? signIn = null;
+        rig.Server.WhileAnswering = path =>
+        {
+            if (path != "/api/organizations")
+            {
+                return;
+            }
+
+            rig.Server.WhileAnswering = null;
+            if (change == "a switch")
+            {
+                rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+            }
+            else
+            {
+                signIn = rig.Usage.SuspendPollingAsync();
+            }
+        };
+        var published = 0;
+        rig.Usage.StateChanged += (_, _) => published++;
+
+        await rig.RunScheduledPollAsync();
+        await (signIn ?? Task.CompletedTask);
+
+        Assert.Equal(1, Lookups(rig));
+        Assert.Equal((null, false, 0), (rig.Usage.Refusal, rig.Usage.IsFailing, rig.Usage.ConsecutiveFailures));
+        Assert.Equal(0, published);
+    }
+
+    [Theory]
+    [InlineData("no connection", AuthFailureKind.RegionUnavailable)]
+    [InlineData("timeout", AuthFailureKind.RegionUnavailable)]
+    [InlineData("no network", AuthFailureKind.RegionUnavailable)]
+    [InlineData("500", null)]
+    [InlineData("404", null)]
+    [InlineData("200 web page", null)]
+    [InlineData("Cloudflare check", AuthFailureKind.CloudflareBlock)]
+    [InlineData("a switch", null)]
+    public async Task ARegionBlock_LastsUntilClaudeAnswersSomethingElseOrAnotherAccountIsOpened(
+        string next, AuthFailureKind? reason)
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        await rig.RunScheduledPollAsync();
+        AnswerUsageWith(rig, "region block");
+        await rig.RunScheduledPollAsync();
+        Assert.Equal(AuthFailureKind.RegionUnavailable, rig.Usage.Refusal);
+
+        if (next == "a switch")
+        {
+            rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+        }
+        else if (next == "no network")
+        {
+            rig.Network.IsAvailable = false;
+            await rig.RunScheduledPollAsync();
+            await rig.RunScheduledPollAsync();
+        }
+        else
+        {
+            AnswerUsageWith(rig, next);
+            await rig.RunScheduledPollAsync();
+        }
+
+        Assert.Equal(reason, rig.Usage.Refusal);
+    }
+
+    [Theory]
+    [InlineData("region block", AuthFailureKind.RegionUnavailable)]
+    [InlineData("Cloudflare check", AuthFailureKind.CloudflareBlock)]
+    [InlineData("500", null)]
+    [InlineData("no connection", null)]
+    public async Task AFirstFailureIsPublishedAtOnce_AlthoughItIsNotCounted(string answer, AuthFailureKind? reason)
+    {
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, answer);
+        var published = 0;
+        rig.Usage.StateChanged += (_, _) => published++;
+
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal((reason, true, 0), (rig.Usage.Refusal, rig.Usage.IsFailing, rig.Usage.ConsecutiveFailures));
+        Assert.Equal(1, published);
+    }
+
+    [Theory]
+    [InlineData("region block")]
+    [InlineData("Cloudflare check")]
+    [InlineData("404 not_found_error")]
+    [InlineData("500")]
+    [InlineData("no connection")]
+    public async Task AnExpiredSession_StaysExpiredWhenItsAccountIsOpenedAgain(string answer)
+    {
+        // claude.ai refuses a region, and Cloudflare a connection, before anybody looks at the session.
+        // So none of these says that it works again.
+        var rig = Launch(Alice(Plan), Bob());
+        AnswerUsageWith(rig, "401");
+        await rig.RunScheduledPollAsync();
+        Assert.True(rig.Usage.AuthFailed);
+
+        AnswerUsageWith(rig, answer);
+        rig.Store.SwitchTo(rig.Store.ActiveAccountId!.Value);
+        Assert.True(rig.Usage.AuthFailed); // while it is asked about, too
+        var asked = rig.Server.Requests.Count;
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal(asked + 1, rig.Server.Requests.Count);
+        Assert.True(rig.Usage.AuthFailed);
+        Assert.False(rig.IsPollScheduled);
+    }
+
+    [Theory]
+    [InlineData("a good answer")]
+    [InlineData("a sign-in through the window")]
+    [InlineData("a paste of the same session with its other cookies")]
+    [InlineData("a switch")]
+    public async Task AnExpiredSession_IsOverAfter(string change)
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        rig.Server.Capabilities["org-a"] = Plan;
+        AnswerUsageWith(rig, "401");
+        await rig.RunScheduledPollAsync();
+        Assert.True(rig.Usage.AuthFailed);
+
+        AnswerUsageWith(rig, null);
+        switch (change)
+        {
+            case "a good answer":
+                rig.Store.SwitchTo(rig.Store.ActiveAccountId!.Value);
+                await rig.RunScheduledPollAsync();
+                Assert.NotNull(rig.Usage.LatestReading);
+                break;
+            case "a sign-in through the window":
+                rig.Server.Knows("sk-ALICE2", "alice@example.com", "org-a");
+                await rig.SignInThroughTheWindowAsync("sk-ALICE2");
+                break;
+            case "a switch":
+                rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+                break;
+            default:
+                await rig.Paste.SignInAsync("sessionKey=sk-ALICE; cf_clearance=cl-fresh; __cf_bm=fresh");
+                break;
+        }
+
+        Assert.Equal((null, false), (rig.Usage.Refusal, rig.Usage.IsFailing));
+        Assert.True(rig.IsPollScheduled);
+    }
+
+    [Theory]
+    [InlineData("the start of the app")]
+    [InlineData("a sign-in")]
+    [InlineData("a switch")]
+    public async Task WhileTheFirstRequestRuns_NothingHasFailedYet(string after)
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        if (after != "the start of the app")
+        {
+            AnswerUsageWith(rig, after == "a sign-in" ? "401" : "500");
+            await rig.RunScheduledPollAsync();
+            Assert.True(rig.Usage.IsFailing);
+        }
+        if (after == "a sign-in")
+        {
+            rig.Server.Knows("sk-ALICE2", "alice@example.com", "org-a");
+            await rig.SignInThroughTheWindowAsync("sk-ALICE2");
+        }
+        else if (after == "a switch")
+        {
+            rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+        }
+        var asked = rig.Server.Requests.Count;
+        var answer = new TaskCompletionSource();
+        rig.Server.Holds = ($"/api/organizations/{(after == "a switch" ? "org-b" : "org-a")}/usage", answer.Task);
+        AnswerUsageWith(rig, "500");
+
+        var poll = rig.RunScheduledPollAsync();
+
+        Assert.Equal(asked + 1, rig.Server.Requests.Count); // it is on its way
+        Assert.False(poll.IsCompleted);
+        Assert.Equal((null, false), (rig.Usage.Refusal, rig.Usage.IsFailing));
+
+        answer.SetResult();
+        await poll;
+        Assert.True(rig.Usage.IsFailing);
+    }
+
+    [Fact]
+    public async Task WithNoNetwork_TheSecondSkippedPollInARowIsAFailure_AndTheFirstIsNot()
+    {
+        // Right after Windows starts the adapter is often a few seconds late.
+        var rig = Launch(Alice(Plan));
+        var published = 0;
+        rig.Usage.StateChanged += (_, _) => published++;
+
+        rig.Network.IsAvailable = false;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((false, 0), (rig.Usage.IsFailing, published));
+
+        // A poll that got through in between starts the count again.
+        rig.Network.IsAvailable = true;
+        await rig.RunScheduledPollAsync();
+        rig.Network.IsAvailable = false;
+        published = 0;
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((false, 0), (rig.Usage.IsFailing, published));
+
+        await rig.RunScheduledPollAsync();
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((true, 1), (rig.Usage.IsFailing, published));
+        Assert.Equal(0, rig.Usage.ConsecutiveFailures); // the wait does not grow for this
+        Assert.NotNull(rig.Usage.LatestReading);
+
+        rig.Network.IsAvailable = true;
+        await rig.RunScheduledPollAsync();
+        Assert.False(rig.Usage.IsFailing);
     }
 
     // MARK: - Credits degradation
@@ -1375,6 +1639,12 @@ internal sealed class FakeClock : ISchedulerClock
     public void Disarm() => _pending = null;
 
     /// Invoke the pending scheduler callback (drives <c>OnTimerFired</c>) exactly as the real timer
-    /// would, so the timer-fire -> re-arm chain can be exercised deterministically.
-    public void Fire() => _pending?.Invoke();
+    /// would, so the timer-fire -> re-arm chain can be exercised deterministically. Like the real one it
+    /// fires once: it is set for another poll only when the service sets it again.
+    public void Fire()
+    {
+        var due = _pending;
+        _pending = null;
+        due?.Invoke();
+    }
 }

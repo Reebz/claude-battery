@@ -49,7 +49,11 @@ public sealed record Organization
     /// An organization with the API and no Claude plan. claude.ai refuses to give its usage, however
     /// good the session is. False when the capabilities are not known.
     /// </summary>
-    public bool IsApiOnly => Capabilities is { } can && can.Contains("api") && !can.Contains("chat");
+    public bool IsApiOnly => HasApiOnly(Capabilities);
+
+    /// <inheritdoc cref="IsApiOnly"/>
+    public static bool HasApiOnly(IReadOnlyCollection<string>? capabilities) =>
+        capabilities is { } can && can.Contains("api") && !can.Contains("chat");
 
     /// <summary>
     /// Picker label. Mirrors the Mac <c>displayName</c>: a sanitized name (newlines and

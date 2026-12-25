@@ -374,12 +374,17 @@ public sealed class OrgDiscoveryTests : IDisposable
 
     [Theory]
     [InlineData("a refused session", "Sign-in failed. Please try again.")]
+    [InlineData("401 with Cloudflare's header", "Sign-in failed. Please try again.")]
     [InlineData("an empty list", "No Claude organizations were found for this account. A Pro or Max plan may be required.")]
     [InlineData("only an API organization", "No Claude organizations were found for this account. A Pro or Max plan may be required.")]
     public async Task ASessionThatCannotBeUsed_IsTriedOnce_AndTryAgainStartsWithoutIt(string cause, string message)
     {
         var rig = new SignInRig(NewStore(), _jar);
-        if (cause != "a refused session")
+        if (cause.StartsWith("401", StringComparison.Ordinal))
+        {
+            rig.Server.AnswersInstead = (_, session) => session == "sk-DEAD" ? FakeClaudeServer.Answer(cause) : null;
+        }
+        else if (cause != "a refused session")
         {
             rig.Server.Knows("sk-DEAD", "bob@example.com", cause == "an empty list" ? Array.Empty<string>() : new[] { "org-api" });
             rig.Server.Capabilities["org-api"] = new[] { "api" };
@@ -421,6 +426,7 @@ public sealed class OrgDiscoveryTests : IDisposable
     [InlineData("region block", "Claude isn't available in your region. Check your VPN, then try again.")]
     [InlineData("Cloudflare check", "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")]
     [InlineData("no connection", "Connection error. Please try again.")]
+    [InlineData("404 not_found_error", "Connection error. Please try again.")]
     [InlineData("a full account list", "You can have up to 10 accounts. Remove one first in Settings, then try again.")]
     public async Task ASessionThatIsStillGood_IsTriedOnce_AndTryAgainUsesItAgain(string cause, string message)
     {

@@ -52,7 +52,11 @@ internal sealed class FakeClaudeServer
         "200 web page" => Page(HttpStatusCode.OK),
         "401" => Json(HttpStatusCode.Unauthorized, "{}"),
         "403" => Json(HttpStatusCode.Forbidden, "{}"),
+        "401 with Cloudflare's header" => WithCloudflareHeader(Json(HttpStatusCode.Unauthorized, "{}")),
         "404" => Json(HttpStatusCode.NotFound, "{}"),
+        // What claude.ai says about an organization the session cannot see.
+        "404 not_found_error" => Json(
+            HttpStatusCode.NotFound, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"Not found\"}}"),
         "429" => Json(HttpStatusCode.TooManyRequests, "{}"),
         "500" => Json(HttpStatusCode.InternalServerError, "{}"),
         "region block" => Json(
@@ -98,6 +102,12 @@ internal sealed class FakeClaudeServer
 
     private static HttpResponseMessage Page(HttpStatusCode status) =>
         new(status) { Content = new StringContent("<html></html>", Encoding.UTF8, "text/html") };
+
+    private static HttpResponseMessage WithCloudflareHeader(HttpResponseMessage answer)
+    {
+        answer.Headers.Add("cf-mitigated", "challenge");
+        return answer;
+    }
 
     private sealed class Handler(FakeClaudeServer server, CookieContainer jar) : HttpMessageHandler
     {
@@ -247,6 +257,18 @@ internal sealed class SignInRig
 
     /// The next poll and everything it leads to.
     public async Task PollAsync() => await await StartPollAsync();
+
+    /// Whether the timer is set for another poll. It is not once polling has stopped.
+    public bool IsPollScheduled => _clock.IsArmed;
+
+    /// The poll the timer is set for, which sets it again unless polling stops, and everything it leads to.
+    public async Task RunScheduledPollAsync()
+    {
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        _clock.Fire();
+        await Usage.WaitForRearmAfterFireAsync();
+        await _afterPoll;
+    }
 
     /// The sessions claude.ai was asked about, in order, sign-ins included.
     public string?[] SessionsAskedAbout() =>

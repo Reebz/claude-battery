@@ -25,8 +25,11 @@ public interface IClaudeApi
     /// response shape (legacy tiers and/or the newer <c>limits[]</c>/<c>spend</c>); the caller
     /// (U4) resolves it into a <see cref="UsageSnapshot"/>.
     /// </summary>
-    /// <exception cref="ClaudeAuthException">Thrown on a 401/403 so the caller can mark the
-    /// account auth-failed without a credential prompt being raised.</exception>
+    /// <exception cref="ClaudeAuthException">claude.ai refused, for the reason it carries. No credential
+    /// prompt is raised.</exception>
+    /// <exception cref="System.Net.Http.HttpRequestException">With a <c>StatusCode</c>, claude.ai
+    /// answered with nothing usable. Without one there was no connection. A timeout throws
+    /// <see cref="TaskCanceledException"/> instead.</exception>
     Task<UsageApiResponse> GetUsageAsync(string organizationId, CancellationToken cancellationToken);
 
     /// <summary>
@@ -78,7 +81,7 @@ public interface IClaudeApi
     /// <exception cref="System.Net.Http.HttpRequestException">Thrown when the response is any other
     /// non-2xx (5xx, 429, a non-403 Cloudflare challenge) or a 2xx with an empty body, so a transient
     /// outage reads as a connection error rather than "no organizations". The message is a constant
-    /// with no body or header material (redaction gate).</exception>
+    /// with no body or header material (redaction gate). It carries the status.</exception>
     /// <remarks>The parameters are those of <see cref="GetSessionOwnerAsync"/>.</remarks>
     Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
         string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken);
@@ -111,43 +114,43 @@ public enum SessionOwnerKind
 }
 
 /// <summary>
-/// Raised by <see cref="IClaudeApi"/> when claude.ai returns 401 or 403, so the polling layer
-/// (U4) maps it to the auth-failed tray state (R10) instead of treating it as a transient transport
-/// failure. Carries the offending status code.
+/// Raised by <see cref="IClaudeApi"/> when claude.ai refuses a request, so that the poll and the
+/// sign-in can say why instead of treating it as a transient transport failure. Carries the offending
+/// status code.
 /// </summary>
 public sealed class ClaudeAuthException : Exception
 {
     public int StatusCode { get; }
 
     /// <summary>
-    /// What the 401/403 most likely means. Only <see cref="AuthFailureKind.Session"/> is a sign-out;
-    /// the poller (U4) backs off on the other two. Derived from headers, plus a bool-only read of a
-    /// small JSON 403 body for <see cref="AuthFailureKind.RegionUnavailable"/>; nothing else from the
-    /// response is retained (redaction gate). Defaults to <see cref="AuthFailureKind.Session"/>, so
-    /// a block is never assumed where the tells are not computed. When a response carries both a
-    /// region body and a Cloudflare tell, <see cref="AuthFailureKind.RegionUnavailable"/> wins.
+    /// Why claude.ai refused, as <see cref="RefusedAnswer.ReasonFor"/> decides it. Only
+    /// <see cref="AuthFailureKind.Session"/> is a sign-out; the poller backs off on the others.
+    /// Nothing else from the response is retained (redaction gate). Defaults to
+    /// <see cref="AuthFailureKind.Session"/>, so a block is never assumed where the tells are not computed.
     /// </summary>
     public AuthFailureKind Kind { get; }
 
     public ClaudeAuthException(int statusCode, AuthFailureKind kind = AuthFailureKind.Session)
-        : base($"claude.ai returned HTTP {statusCode} (authentication failure)")
+        : base($"claude.ai refused the request with HTTP {statusCode}")
     {
         StatusCode = statusCode;
         Kind = kind;
     }
 }
 
-/// <summary>Why claude.ai answered 401/403. See <see cref="ClaudeAuthException.Kind"/>.</summary>
+/// <summary>Why claude.ai refused a request. See <see cref="ClaudeAuthException.Kind"/>.</summary>
 public enum AuthFailureKind
 {
-    /// <summary>A genuine auth rejection (e.g. <c>account_session_invalid</c>): sign in again.</summary>
+    /// <summary>
+    /// The session has ended (e.g. <c>account_session_invalid</c>): sign in again. Also any 403 that
+    /// names no other reason, because signing in again recovers from the most causes.
+    /// </summary>
     Session,
 
     /// <summary>
-    /// A Cloudflare bot-block tell (a <c>cf-mitigated: challenge</c> header, or a 403 with an HTML
+    /// A 403 with a Cloudflare bot-block tell (a <c>cf-mitigated: challenge</c> header, or an HTML
     /// content type). The poller gives the FIRST restored poll one penalty-free retry - the shared
-    /// jar re-earns a fresh <c>__cf_bm</c> via <c>Set-Cookie</c> - then backs off. Header-only and
-    /// status-independent, so the poller still requires a 403 before trusting it.
+    /// jar re-earns a fresh <c>__cf_bm</c> via <c>Set-Cookie</c> - then backs off.
     /// </summary>
     CloudflareBlock,
 
@@ -156,4 +159,13 @@ public enum AuthFailureKind
     /// claude.ai refusing an unsupported region (a VPN that dropped). Backs off, never signs out.
     /// </summary>
     RegionUnavailable,
+
+    /// <summary>
+    /// A 403 for an organization with the API and no Claude plan. claude.ai says no more than for an
+    /// ended session, so what the organization can do has to be known.
+    /// </summary>
+    NoPlanUsage,
+
+    /// <summary>A 404 for an organization this session cannot see: the person has left it, say.</summary>
+    OrganizationNotVisible,
 }

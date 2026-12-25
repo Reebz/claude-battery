@@ -114,12 +114,6 @@ public partial class App : Application
     // so the fact is captured here and fed into the flyout's distinct re-auth surface (U6/R4).
     private bool _securityDataUnreadable;
 
-    // Mirrors "the polling transport currently runs the frozen DefaultUserAgent" (no persisted
-    // per-account UA). Read live by the UsageService CF-block escalation (review F1); written only
-    // at the initial seed and in RebuildApiWithUserAgent. UI-thread writes, poll-thread reads - a
-    // stale read is benign (one extra backoff round before escalation).
-    private bool _transportUaIsFallback;
-
     // The User-Agent the current inner transport was built with. RebuildApiWithUserAgent skips the
     // swap when the next UA is the same string, so an account change that keeps the UA does not
     // dispose the transport under an in-flight request (review F2). UI-thread only.
@@ -313,7 +307,6 @@ public partial class App : Application
         // DefaultUserAgent. The SwappableClaudeApi wrapper is unchanged - a live login still swaps the
         // freshest UA in via OnAuthSuccess; this only fixes the no-login-this-session restore path.
         var seedUserAgent = ResolveSeedUserAgent(_accountStore.ActiveAccount);
-        _transportUaIsFallback = seedUserAgent == DefaultUserAgent;
         _api = new SwappableClaudeApi(new ClaudeApi(_cookieJar, seedUserAgent));
         _transportUserAgent = seedUserAgent;
         PublishPolledAccount();
@@ -326,10 +319,6 @@ public partial class App : Application
         // lock, so a stale value only ever looks superseded.
         _usageService = new UsageService(_api, _network, _clock,
             () => _accountStore?.CurrentGeneration ?? 0,
-            // Live fallback-UA signal for the CF-block escalation (review F1): true only while the
-            // transport runs the frozen DefaultUserAgent. Updated on every re-seed in
-            // RebuildApiWithUserAgent, so a login swap or activation re-seed retires it.
-            () => _transportUaIsFallback,
             // The account being polled, so a reading carries the conversion for the plan that
             // actually produced it (KTD9). UsageService reads it on the UI thread when polling starts
             // or switches and pairs it with the org; the read is the UI-published snapshot, never
@@ -457,11 +446,6 @@ public partial class App : Application
             _api.Swap(new ClaudeApi(_cookieJar, userAgent));
             _transportUserAgent = userAgent;
         }
-
-        // Single invariant for the CF-block escalation: the flag mirrors "the transport UA is the
-        // frozen fallback" and is maintained ONLY here and at the initial seed - every re-seed
-        // (login swap with a captured UA, activation re-seed from a persisted UA) passes through.
-        _transportUaIsFallback = userAgent == DefaultUserAgent;
     }
 
     /// <summary>
@@ -1377,8 +1361,7 @@ public partial class App : Application
                 // Re-seed the transport with the activated account's persisted UA (review F2): the
                 // U2 cold-start seed alone left an in-session switch polling the target account's
                 // cookies under the PREVIOUS account's UA (a Cloudflare mismatch when their captured
-                // UAs differ). Same swap plumbing as the login path; also keeps the fallback-UA
-                // escalation flag honest for accounts with no persisted UA.
+                // UAs differ). Same swap plumbing as the login path.
                 RebuildApiWithUserAgent(ResolveSeedUserAgent(active));
                 _usageService?.SwitchAccount(active.OrganizationId);
             }

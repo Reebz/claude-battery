@@ -169,6 +169,23 @@ public class ClaudeApiTests
         var ex = await Assert.ThrowsAsync<HttpRequestException>(
             () => api.GetUsageAsync("org-1", CancellationToken.None));
         Assert.IsNotType<ClaudeAuthException>(ex);
+        Assert.Equal(HttpStatusCode.InternalServerError, ex.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("application/json", "")]
+    [InlineData("application/json", "{\"five_hour\":")]
+    [InlineData("text/html", "<html>sk-ant-LEAK</html>")]
+    public async Task GetUsageAsync_OnA200ItCannotRead_SaysThatClaudeAnswered(string contentType, string body)
+    {
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.OK, contentType: contentType, body: body));
+        using var client = new HttpClient(handler);
+        var api = new ClaudeApi(client, TestUserAgent);
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.OK, ex.StatusCode);
+        Assert.DoesNotContain("sk-ant-", ex.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
     // --- Organizations: an outage is not "no organizations" (B2) -------------------------------
@@ -177,6 +194,7 @@ public class ClaudeApiTests
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     [InlineData(HttpStatusCode.InternalServerError)]
     [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.NotFound)]
     public async Task GetOrganizationsAsync_OnNonAuthNonSuccess_ThrowsTransportError_NotEmptyList(HttpStatusCode status)
     {
         // The old mapping turned any non-2xx other than 401/403 into an empty list, so a transient
@@ -191,6 +209,7 @@ public class ClaudeApiTests
         var ex = await Assert.ThrowsAsync<HttpRequestException>(
             () => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
         Assert.IsNotType<ClaudeAuthException>(ex);
+        Assert.Equal(status, ex.StatusCode);
         Assert.DoesNotContain("sk-ant-", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("sessionKey", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
@@ -308,7 +327,8 @@ public class ClaudeApiTests
     [Fact]
     public async Task AuthException_401_IsNeverCloudflareBlock()
     {
-        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Unauthorized, contentType: "application/json"));
+        // Not even with Cloudflare's own header on it.
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Unauthorized, cfMitigated: "challenge", contentType: "text/html"));
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
@@ -348,6 +368,33 @@ public class ClaudeApiTests
 
         var ex = await Assert.ThrowsAsync<ClaudeAuthException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
         Assert.NotEqual(AuthFailureKind.RegionUnavailable, ex.Kind);
+    }
+
+    [Fact]
+    public async Task GetUsageAsync_On404NotFoundError_SaysTheOrganizationCannotBeSeen()
+    {
+        using var client = new HttpClient(new CapturingHandler(_ => FakeClaudeServer.Answer("404 not_found_error")));
+        var api = new ClaudeApi(client, TestUserAgent);
+
+        var ex = await Assert.ThrowsAsync<ClaudeAuthException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
+
+        Assert.Equal((404, AuthFailureKind.OrganizationNotVisible), (ex.StatusCode, ex.Kind));
+        Assert.DoesNotContain("Not found", ex.Message, StringComparison.OrdinalIgnoreCase); // body not echoed
+    }
+
+    [Theory]
+    [InlineData("application/json", "{}")]
+    [InlineData("application/json", "{\"error\":{\"type\":\"permission_error\"}}")]
+    [InlineData("text/html", "<html></html>")]
+    public async Task GetUsageAsync_OnAnyOther404_IsAnOrdinaryFailure(string contentType, string body)
+    {
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.NotFound, contentType: contentType, body: body));
+        using var client = new HttpClient(handler);
+        var api = new ClaudeApi(client, TestUserAgent);
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.NotFound, ex.StatusCode);
     }
 
     [Fact]

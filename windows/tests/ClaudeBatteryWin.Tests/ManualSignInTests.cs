@@ -376,6 +376,7 @@ public sealed class ManualSignInTests : IDisposable
     [InlineData("Cloudflare check", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.ConnectionBlocked, false)]
     // Cloudflare stops a key that comes without its cookies, and pasting those too is the way out.
     [InlineData("Cloudflare check", "sk-1", ManualSignInResult.ResultKind.AuthFailed, true)]
+    [InlineData("401 with Cloudflare's header", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.AuthFailed, false)]
     public async Task ARefusedPaste_SaysWhatRefusedIt(
         string answer, string pasted, ManualSignInResult.ResultKind expected, bool asksForTheFullHeader)
     {

@@ -102,6 +102,7 @@ public sealed class AccountOwnerTests
     [InlineData("200 in another shape")]
     [InlineData("200 web page")]
     [InlineData("404")]
+    [InlineData("404 not_found_error")]
     public async Task AnAnswerWithNoAddressInIt_NamesNobody(string answer)
     {
         AnswerWith(account: answer, organizations: null);
@@ -125,6 +126,7 @@ public sealed class AccountOwnerTests
 
     [Theory]
     [InlineData("401")]
+    [InlineData("401 with Cloudflare's header")]
     [InlineData("403")]
     public async Task ARefusedSession_IsRefusedWithoutAskingFurther(string answer)
     {

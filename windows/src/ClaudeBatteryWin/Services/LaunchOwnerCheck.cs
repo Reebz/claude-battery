@@ -142,7 +142,7 @@ internal sealed class LaunchOwnerCheck
 
     /// The entry's own cookies, as a restart sends them: without __cf_bm, which lives for about half an
     /// hour and which Cloudflare replaces.
-    private static string? CookiesToAskWith(Account entry) =>
+    internal static string? CookiesToAskWith(Account entry) =>
         entry.AllCookieHeader is { } header
             ? string.Join(";", header.Split(';').Where(
                 pair => !pair.TrimStart().StartsWith("__cf_bm=", StringComparison.Ordinal)))

@@ -26,8 +26,8 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// Credential-prompt safety: <c>Credentials=null</c>, <c>UseDefaultCredentials=false</c>,
 /// <c>PreAuthenticate=false</c> ensure a 401/403 never raises a Windows credential dialog (the
-/// .NET analog of the Mac ephemeral-session fix). A 401/403 is mapped to
-/// <see cref="ClaudeAuthException"/> for the polling layer (U4) to flag the account auth-failed.
+/// .NET analog of the Mac ephemeral-session fix). A refusal is mapped to
+/// <see cref="ClaudeAuthException"/> with its reason, for the poll and both sign-in routes.
 ///
 /// Per the U2 spike verdict, this <c>SocketsHttpHandler</c> transport is used when an
 /// out-of-process <c>HttpClient</c> poll clears Cloudflare; if the TLS/JA3 fingerprint gates it
@@ -165,7 +165,8 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         // path-special character would otherwise reach the URL unescaped. Same-origin GET, low risk,
         // but a defensive default.
         var path = $"/api/organizations/{Uri.EscapeDataString(organizationId)}/usage";
-        var bytes = await SendRawAsync(path, throwOnAuth: true, cancellationToken).ConfigureAwait(false);
+        var (status, bytes) = await SendAsync(
+            path, throwOnAuth: true, cancellationToken, asksAboutOneOrganization: true).ConfigureAwait(false);
 
         // Decode /usage through the tolerant per-field parser (Mac KTD1), NOT strict STJ: a drifted
         // field type (is_active as a string, percent as a non-numeric string, scope as a scalar)
@@ -173,16 +174,33 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         // resets_at to ResetDateParser (AssumeUniversal | AdjustToUniversal), so an offset-naive ISO
         // value resolves as UTC. The 25 UsageParsingTests exercise this exact parser, so the tested
         // decode is the shipped decode.
-        // A null/empty body here means SendRawAsync saw a non-success, non-auth status (5xx, 429,
+        // A null/empty body here means SendAsync saw a non-success, non-auth status (5xx, 429,
         // a non-403 Cloudflare challenge) or an empty 2xx - NOT a usable usage payload. Throw so the
         // poller's catch-all arm classifies it as a hard failure with backoff (review #5): the old
         // `new UsageApiResponse()` fallback published an empty snapshot as a SUCCESSFUL poll,
         // masking server incidents with fresh-looking data. Message is a constant - no body or
-        // header material (redaction gate).
-        return bytes is { Length: > 0 }
-            ? UsageResponseParser.Parse(bytes)
-            : throw new HttpRequestException("claude.ai /usage returned no usable body (non-success status or empty response).");
+        // header material (redaction gate). A body that is not JSON ends here too, and the parser's own
+        // exception is left out because it can quote the body.
+        if (bytes is { Length: > 0 })
+        {
+            try
+            {
+                return UsageResponseParser.Parse(bytes);
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        throw NothingUsable("claude.ai /usage returned no usable body (non-success status, empty response or no JSON).", status);
     }
+
+    /// <summary>
+    /// The failure for an answer with nothing usable in it. It carries the status, because that is how a
+    /// caller tells it from no answer at all.
+    /// </summary>
+    private static HttpRequestException NothingUsable(string message, int status) =>
+        new(message, inner: null, (HttpStatusCode)status);
 
     /// <inheritdoc />
     public async Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
@@ -203,7 +221,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         }
         catch
         {
-            // Includes a request timeout: SendRawAsync's own 30s deadline cancels only its linked
+            // Includes a request timeout: SendAsync's own 30s deadline cancels only its linked
             // token, so the TaskCanceledException it raises arrives with the caller's token still
             // un-cancelled. That is a credits failure like any other and degrades to null (R13).
             return null;
@@ -216,9 +234,9 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     {
         const string path = "/api/organizations";
         using var session = ForSession(sessionKey, cookieHeader, userAgent);
-        var bytes = await session.SendRawAsync(path, throwOnAuth: true, cancellationToken).ConfigureAwait(false);
+        var (status, bytes) = await session.SendAsync(path, throwOnAuth: true, cancellationToken).ConfigureAwait(false);
 
-        // A null/empty body means SendRawAsync saw a non-success, non-auth status (5xx, 429, a
+        // A null/empty body means SendAsync saw a non-success, non-auth status (5xx, 429, a
         // non-403 Cloudflare challenge) or an empty 2xx - an outage, NOT "this login has no
         // organizations". Mapping it to an empty list told the user a Pro or Max plan may be required
         // during a transient incident. Throw a plain transport error instead so org discovery shows
@@ -227,7 +245,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         // constant - no body or header material (redaction gate).
         if (bytes is not { Length: > 0 })
         {
-            throw new HttpRequestException("claude.ai /api/organizations returned no usable body (non-success status or empty response).");
+            throw NothingUsable("claude.ai /api/organizations returned no usable body (non-success status or empty response).", status);
         }
 
         var orgs = JsonSerializer.Deserialize<List<Organization>>(bytes, JsonOptions);
@@ -348,12 +366,12 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     /// Build, send, and STJ-decode a GET to <paramref name="path"/> for the small, stable-shape
     /// endpoints (credits). The polymorphic, drift-prone <c>/usage</c> body does NOT
     /// use this path - it decodes via <see cref="UsageResponseParser"/> for per-field tolerance.
-    /// Maps 401/403 to <see cref="ClaudeAuthException"/> when <paramref name="throwOnAuth"/> is set;
+    /// Maps a refusal to <see cref="ClaudeAuthException"/> when <paramref name="throwOnAuth"/> is set;
     /// any other non-2xx returns the default (null) so the caller can treat it as a soft failure.
     /// </summary>
     private async Task<T?> SendAndDecodeAsync<T>(string path, bool throwOnAuth, CancellationToken cancellationToken)
     {
-        var bytes = await SendRawAsync(path, throwOnAuth, cancellationToken).ConfigureAwait(false);
+        var (_, bytes) = await SendAsync(path, throwOnAuth, cancellationToken).ConfigureAwait(false);
         if (bytes is not { Length: > 0 })
         {
             return default;
@@ -362,19 +380,17 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         return JsonSerializer.Deserialize<T>(bytes, JsonOptions);
     }
 
-    /// <summary><see cref="SendAsync"/> for callers that do not need the status.</summary>
-    private async Task<byte[]?> SendRawAsync(string path, bool throwOnAuth, CancellationToken cancellationToken) =>
-        (await SendAsync(path, throwOnAuth, cancellationToken).ConfigureAwait(false)).Body;
-
     /// <summary>
     /// Build, send, and return the status and raw response body bytes for a GET to <paramref name="path"/>.
-    /// Maps 401/403 to <see cref="ClaudeAuthException"/> when <paramref name="throwOnAuth"/> is set;
-    /// any other non-2xx (or an auth status when <paramref name="throwOnAuth"/> is false) returns a
+    /// Maps a refusal to <see cref="ClaudeAuthException"/> when <paramref name="throwOnAuth"/> is set;
+    /// any other non-2xx (or a refusal when <paramref name="throwOnAuth"/> is false) returns a
     /// null body so the caller treats it as a soft failure. The body is read in full so the caller can
     /// choose its own decoder (strict STJ for stable shapes, the tolerant parser for <c>/usage</c>).
     /// </summary>
+    /// <param name="asksAboutOneOrganization">Whether a 404 can mean that the session cannot see the
+    /// organization. On any other path it means that the endpoint moved, which refuses nobody.</param>
     private async Task<(int Status, byte[]? Body)> SendAsync(
-        string path, bool throwOnAuth, CancellationToken cancellationToken)
+        string path, bool throwOnAuth, CancellationToken cancellationToken, bool asksAboutOneOrganization = false)
     {
         using var request = BuildRequest(path);
 
@@ -397,23 +413,17 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
 
         var status = (int)response.StatusCode;
 
-        if (status is 401 or 403)
+        if (throwOnAuth && (status is 401 or 403 || (status == 404 && asksAboutOneOrganization)))
         {
-            if (throwOnAuth)
+            // The tells are the headers and two short strings from a small JSON body. Only the reason they
+            // lead to reaches the exception (redaction gate). A 401 needs none: it means the same whatever its body says.
+            var (errorCode, errorType) = status == 401
+                ? default
+                : await ReadErrorAsync(response, timeoutToken).ConfigureAwait(false);
+            if (RefusedAnswer.ReasonFor(status, LooksLikeCloudflareBlock(response), errorCode, errorType) is { } reason)
             {
-                // The Cloudflare-block tell comes from response HEADERS only. The one body read on
-                // this path is IsRegionUnavailableAsync, which reduces a small JSON 403 to a bool and
-                // drops the bytes, so no body material reaches the exception (redaction gate). U4
-                // decides what to do with the kind.
-                var regionUnavailable = status == 403
-                    && await IsRegionUnavailableAsync(response, timeoutToken).ConfigureAwait(false);
-                var kind = regionUnavailable ? AuthFailureKind.RegionUnavailable
-                    : LooksLikeCloudflareBlock(status, response) ? AuthFailureKind.CloudflareBlock
-                    : AuthFailureKind.Session;
-                throw new ClaudeAuthException(status, kind);
+                throw new ClaudeAuthException(status, reason);
             }
-
-            return (status, null);
         }
 
         if (!response.IsSuccessStatusCode)
@@ -426,17 +436,16 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     }
 
     /// <summary>
-    /// Discriminate a Cloudflare bot-block 403 from a genuine auth 401/403 using RESPONSE HEADERS
-    /// ONLY (never the body - the redaction gate cannot sanitize uncontrolled body content, and a
-    /// body read is not even reachable on the auth path). True when Cloudflare's documented
-    /// challenge-mitigation header <c>cf-mitigated: challenge</c> is present (its only valid value),
-    /// or the status is 403 with an HTML content type (a belt for edge configs that omit the header).
+    /// Whether Cloudflare answered instead of claude.ai, told from RESPONSE HEADERS ONLY. True when
+    /// Cloudflare's documented challenge-mitigation header <c>cf-mitigated: challenge</c> is present (its
+    /// only valid value), or the content type is HTML (a belt for edge configs that omit the header).
     /// Bare <c>cf-ray</c>/<c>Server: cloudflare</c> are deliberately NOT used: claude.ai sits entirely
     /// behind Cloudflare, so those are on every response (a 200, a genuine 401, a real auth 403 alike)
     /// and add no discrimination. Mirrors the validated spike signal
     /// (<c>windows/spikes/auth-spike/SpikeRunner.cs</c>) - keep the two definitions in sync (KTD3).
+    /// Means something on a 403 only, which <see cref="RefusedAnswer.ReasonFor"/> sees to.
     /// </summary>
-    private static bool LooksLikeCloudflareBlock(int status, HttpResponseMessage response)
+    private static bool LooksLikeCloudflareBlock(HttpResponseMessage response)
     {
         if (response.Headers.TryGetValues("cf-mitigated", out var values))
         {
@@ -450,50 +459,56 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         }
 
         // ContentType reads the response HEADER, not the body (no ReadAsStringAsync/ByteArrayAsync).
-        return status == 403
-            && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
-    /// True when a 403's JSON body is claude.ai's region refusal,
-    /// <c>{"error":{"details":{"error_code":"region_unavailable"}}}</c> (captured live from a Moscow IP
-    /// on 2026-10-06). An expired session is ALSO a JSON 403 (<c>account_session_invalid</c>), so the
-    /// headers cannot tell them apart and the body has to be read. Only the derived bool escapes this
-    /// method; the bytes are dropped here and never logged (redaction gate). Any read or parse failure
-    /// answers false, which keeps the pre-existing auth-failure behavior. Caller cancellation still
-    /// propagates.
+    /// The <c>error.details.error_code</c> and <c>error.type</c> of a refusal's JSON body, such as
+    /// <c>{"error":{"type":"permission_error","details":{"error_code":"region_unavailable"}}}</c> (captured
+    /// live from a Moscow IP on 2026-10-06). An expired session is ALSO a JSON 403
+    /// (<c>account_session_invalid</c>), so the headers cannot tell them apart and the body has to be read.
+    /// Only these two strings leave this method, and no further than <see cref="RefusedAnswer"/>; the bytes
+    /// are dropped here and never logged (redaction gate). Any read or parse failure answers null, which
+    /// names no reason. Caller cancellation still propagates.
     /// </summary>
-    private static async Task<bool> IsRegionUnavailableAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private static async Task<(string? Code, string? Type)> ReadErrorAsync(
+        HttpResponseMessage response, CancellationToken cancellationToken)
     {
         if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return default;
         }
 
         // The error body is a few hundred bytes; refuse anything that announces itself as large.
         if (response.Content.Headers.ContentLength is > 64 * 1024)
         {
-            return false;
+            return default;
         }
 
         try
         {
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(bytes);
-            return doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("error", out var error)
-                && error.ValueKind == JsonValueKind.Object
-                && error.TryGetProperty("details", out var details)
-                && details.ValueKind == JsonValueKind.Object
-                && details.TryGetProperty("error_code", out var code)
-                && code.ValueKind == JsonValueKind.String
-                && code.GetString() == "region_unavailable";
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("error", out var error)
+                || error.ValueKind != JsonValueKind.Object)
+            {
+                return default;
+            }
+
+            var code = error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object
+                ? StringIn(details, "error_code")
+                : null;
+            return (code, StringIn(error, "type"));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return false;
+            return default;
         }
     }
+
+    private static string? StringIn(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     /// <summary>
     /// Construct the request with the exact header set and values from Mac <c>ClaudeAPI.swift</c>.
