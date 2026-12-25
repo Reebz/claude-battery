@@ -158,7 +158,7 @@ public abstract record TrayRenderState
     {
         if (!isAuthenticated) return new Unauthenticated();
         if (!serviceReady) return new StatusLoading();
-        if (refusal is AuthFailureKind.Session or AuthFailureKind.NoPlanUsage or AuthFailureKind.OrganizationNotVisible)
+        if (refusal.NeedsUser())
         {
             return new AuthFailed();
         }

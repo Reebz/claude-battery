@@ -69,27 +69,27 @@ public sealed record FailureCard(string Icon, string Title, string Message, bool
             "\uF384", // NetworkOffline
             "Claude isn't available in your region",
             "Check your VPN. Retrying automatically.",
-            CanRetry: true, CanSignIn: false),
+            CanRetry: !refusal.NeedsUser(), CanSignIn: false),
         AuthFailureKind.CloudflareBlock => new(
             "\uE7BA", // Warning
             "Claude is blocking this connection",
             "This can happen on a VPN or shared network.",
-            CanRetry: true, CanSignIn: true),
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
         AuthFailureKind.NoPlanUsage => new(
             "\uE8D7", // Permissions, a key
             "This organization has no plan usage",
             "It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings.",
-            CanRetry: false, CanSignIn: true),
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
         AuthFailureKind.OrganizationNotVisible => new(
             "\uE8D7", // Permissions, a key
             "This sign-in can no longer see this organization",
             "Sign in again if you still belong to it, or remove this account in Settings.",
-            CanRetry: false, CanSignIn: true),
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
         AuthFailureKind.Session => new(
             "\uE8D7", // Permissions, a key
             "Session expired",
             "Please sign in again to continue.",
-            CanRetry: false, CanSignIn: true),
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
         _ => hasReading ? null : new(
             "\uE7BA", // Warning
             "Unable to reach Claude",

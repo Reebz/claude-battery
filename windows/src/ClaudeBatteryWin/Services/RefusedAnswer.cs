@@ -32,4 +32,11 @@ internal static class RefusedAnswer
             404 when errorType == "not_found_error" => AuthFailureKind.OrganizationNotVisible,
             _ => null,
         };
+
+    /// <summary>
+    /// Whether claude.ai goes on refusing until the user does something about it, so that asking again
+    /// cannot help. The icon and the card both go by this. False when nothing was refused.
+    /// </summary>
+    public static bool NeedsUser(this AuthFailureKind? refusal) =>
+        refusal is AuthFailureKind.Session or AuthFailureKind.NoPlanUsage or AuthFailureKind.OrganizationNotVisible;
 }

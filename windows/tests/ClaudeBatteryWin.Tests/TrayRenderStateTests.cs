@@ -1,6 +1,7 @@
 using ClaudeBatteryWin.Icons;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
+using ClaudeBatteryWin.ViewModels;
 using Xunit;
 
 namespace ClaudeBatteryWin.Tests;
@@ -72,6 +73,20 @@ public class TrayRenderStateTests
         {
             Assert.IsType<TrayRenderState.AuthFailed>(TrayRenderState.Resolve(
                 isAuthenticated: true, serviceReady: true, refusal, latestUsage: reading, isFailing: true));
+        }
+    }
+
+    [Fact]
+    public void TheIconAndTheCard_AgreeOnWhetherARefusalNeedsTheUser()
+    {
+        foreach (var refusal in Enum.GetValues<AuthFailureKind>())
+        {
+            var icon = TrayRenderState.Resolve(
+                isAuthenticated: true, serviceReady: true, refusal, latestUsage: Reading(), isFailing: true);
+            var card = FailureCard.For(refusal, hasReading: true, noAnswerCame: false);
+
+            Assert.NotNull(card); // every refusal has one
+            Assert.Equal((refusal, icon is TrayRenderState.AuthFailed), (refusal, !card.CanRetry));
         }
     }
 
