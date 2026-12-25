@@ -72,7 +72,8 @@ public interface IClaudeApi
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Fetch and decode <c>GET /api/organizations</c> for the session that is signing in (U7). Never
+    /// Fetch and decode <c>GET /api/organizations</c> for the session it is given. A sign-in asks for its
+    /// own, the check of a stored entry for the stored one, and the poll for the one it polls with. Never
     /// returns the first org as a default; the caller decides auto-select vs picker. An empty list means
     /// a 2xx response whose body decoded to an empty array: no organizations were found (a Pro/Max plan
     /// may be required). A failed request is never reported as an empty list.

@@ -39,8 +39,9 @@ public sealed record Organization
     public string? RateLimitTier { get; init; }
 
     /// <summary>
-    /// What the organization can do: "chat" is a Claude plan and "api" is the API. Nothing in the dial
-    /// or conversion logic reads it.
+    /// What the organization can do: "chat" is a Claude plan and "api" is the API. It decides
+    /// <see cref="IsApiOnly"/>, so a sign-in goes by it when it offers organizations, and the poll when
+    /// claude.ai refuses. The dial and the conversion do not read it.
     /// </summary>
     [JsonConverter(typeof(TolerantJsonConverter<List<string>>))]
     public List<string>? Capabilities { get; init; }

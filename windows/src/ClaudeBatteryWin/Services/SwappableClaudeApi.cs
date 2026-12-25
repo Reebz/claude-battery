@@ -8,14 +8,15 @@ namespace ClaudeBatteryWin.Services;
 /// at login (necessary, not sufficient, for Cloudflare), but a <see cref="ClaudeApi"/> fixes its UA
 /// at construction. The <see cref="UsageService"/> (U4) and <see cref="ManualSignIn"/> (U11) hold
 /// their <see cref="IClaudeApi"/> by reference and never re-acquire it; injecting this wrapper lets
-/// the composition root replace the inner transport in place when a login captures the real UA,
+/// the composition root replace the inner transport in place when the account to poll has another UA,
 /// without modifying those units or their tests.
 ///
 /// <para>
-/// The inner transport starts as a <see cref="ClaudeApi"/> seeded with a plausible fallback UA so a
-/// restored-account first poll works; <see cref="Swap"/> replaces it with a UA-matched transport on
-/// the first successful login and disposes the prior one. All calls forward to whatever inner is
-/// current at call time, so an in-flight account switch sees the new transport on its next request.
+/// The inner transport starts as a <see cref="ClaudeApi"/> with the restored account's stored UA, or a
+/// plausible fallback when it has none. When an account becomes active or its session changes,
+/// <see cref="Swap"/> replaces it with one that has that account's UA, unless the UA is the same, and
+/// disposes the prior one. All calls forward to whatever inner is current at call time, so an in-flight
+/// account switch sees the new transport on its next request.
 /// </para>
 ///
 /// <para>
@@ -40,9 +41,9 @@ public sealed class SwappableClaudeApi : IClaudeApi, IDisposable
     }
 
     /// <summary>
-    /// Replace the inner transport (e.g. with a UA-matched <see cref="ClaudeApi"/> after a login
-    /// captures the WebView2 session UA) and dispose the prior one. The shared cookie jar is
-    /// unchanged, so the new transport keeps the active account's primed cookies.
+    /// Replace the inner transport (e.g. with a <see cref="ClaudeApi"/> that has the UA of the account
+    /// that became active) and dispose the prior one. The shared cookie jar is unchanged, so the new
+    /// transport keeps the active account's primed cookies.
     /// </summary>
     public void Swap(IClaudeApi next)
     {

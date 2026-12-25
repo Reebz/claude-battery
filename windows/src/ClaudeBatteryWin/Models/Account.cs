@@ -78,7 +78,12 @@ public sealed record Account
     /// </summary>
     public string? RateLimitTier { get; init; }
 
-    /// <summary>Plan capabilities, carried for the diagnostics record. Nothing in the dial reads it.</summary>
+    /// <summary>
+    /// What this organization can do, as the last sign-in found it. See
+    /// <see cref="Organization.Capabilities"/>. The poll needs it when claude.ai refuses: an organization
+    /// with only the API gets the same 403 as a session that has ended. Null on an entry from an earlier
+    /// version, and then the poll asks. It is in the diagnostics record too.
+    /// </summary>
     public IReadOnlyList<string>? Capabilities { get; init; }
 
     /// <summary>How this organization pays, carried for the diagnostics record. It cannot identify a
