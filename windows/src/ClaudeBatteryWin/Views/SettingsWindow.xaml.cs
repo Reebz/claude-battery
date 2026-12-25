@@ -80,6 +80,10 @@ public partial class SettingsWindow : Window
 
         InitializeComponent();
 
+        // Centering does not keep a window on the screen: one taller than the work area opens with its
+        // title bar above the top edge.
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+
         // Follow the store while open so an account added via the login window, or a switch made
         // from the flyout, shows up here without a reopen. Unsubscribe on close: the window is
         // recreated per open (App nulls its reference on Closed) and must not outlive itself.

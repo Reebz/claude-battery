@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.IO;
+using System.Xml.Linq;
 using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.Models;
 using Xunit;
@@ -148,8 +150,62 @@ public class AppHelpersTests
         Assert.Contains("TrayPinHelp.Text = ClaudeBatteryWin.App.TrayNoticeBody", code, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void EverySettingsCheckBoxLabel_StandsOutFromWhatIsBehindIt()
+    {
+        // A check box does not take the window's text colour. The Windows theme gives it a colour of
+        // its own, black, and this window is nearly black, so the window has to set one.
+        const string windowsThemeText = "#FF000000";
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var window = XDocument.Load(Path.Combine(SourceDir(), "Views", "SettingsWindow.xaml")).Root!;
+
+        var colours = window.Descendants(ui + "SolidColorBrush")
+            .ToDictionary(b => (string)b.Attribute(x + "Key")!, b => (string)b.Attribute("Color")!);
+        var styledText = window.Descendants(ui + "Style")
+            .Where(s => (string?)s.Attribute("TargetType") == "CheckBox" && s.Attribute(x + "Key") is null)
+            .Elements(ui + "Setter")
+            .Where(s => (string?)s.Attribute("Property") == "Foreground")
+            .Select(s => (string?)s.Attribute("Value"))
+            .SingleOrDefault();
+
+        var checkBoxes = window.Descendants(ui + "CheckBox").ToList();
+        Assert.NotEmpty(checkBoxes);
+        foreach (var checkBox in checkBoxes)
+        {
+            var text = (string?)checkBox.Attribute("Foreground") ?? styledText;
+            var textColour = text is null
+                ? windowsThemeText
+                : colours[text.Replace("{DynamicResource ", string.Empty).TrimEnd('}')];
+            var inACard = checkBox.Ancestors(ui + "Border")
+                .Any(b => (string?)b.Attribute("Style") == "{StaticResource Card}");
+            var behind = colours[inACard ? "SettingsCardBrush" : "SettingsBackgroundBrush"];
+
+            var contrast = Contrast(textColour, behind);
+            Assert.True(contrast >= 4.5, $"{(string?)checkBox.Attribute("Content")}: {contrast:0.00} to 1");
+        }
+    }
+
+    /// <summary>The WCAG contrast ratio of two opaque <c>#AARRGGBB</c> colours.</summary>
+    private static double Contrast(string first, string second)
+    {
+        static double Luminance(string argb)
+        {
+            double Channel(int start)
+            {
+                var value = int.Parse(argb.AsSpan(start, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture) / 255.0;
+                return value <= 0.03928 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4);
+            }
+
+            return (0.2126 * Channel(3)) + (0.7152 * Channel(5)) + (0.0722 * Channel(7));
+        }
+
+        var (a, b) = (Luminance(first), Luminance(second));
+        return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
+    }
+
     /// <summary>Locate <c>src/ClaudeBatteryWin</c> by walking up from the test output directory.</summary>
-    private static string SourceDir()
+    internal static string SourceDir()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)

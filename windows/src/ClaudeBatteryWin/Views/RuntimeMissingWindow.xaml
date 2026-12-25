@@ -41,7 +41,7 @@
                    Margin="0,12,0,0"
                    TextWrapping="Wrap"
                    Foreground="{DynamicResource RuntimeMissingMutedBrush}"
-                   Text="Claude Battery signs in to claude.ai through the Microsoft WebView2 runtime. It is not installed on this PC. Install it to sign in (about 2 MB download, then Microsoft's installer runs)." />
+                   Text="Claude Battery signs in to claude.ai through the Microsoft WebView2 runtime. It is not installed on this PC. Install it to sign in. Microsoft's installer downloads about 300 MB, which can take several minutes." />
 
         <!-- Status line: shows install progress or the failure reason. Hidden until an attempt runs. -->
         <TextBlock x:Name="StatusText"

@@ -1,0 +1,75 @@
+using System.Windows;
+using ClaudeBatteryWin.Views;
+using Xunit;
+
+namespace ClaudeBatteryWin.Tests;
+
+/// <summary>
+/// The sign-in window's own cards. The browser is a separate child window that Windows paints over
+/// anything WPF draws in the same place, so a card can only be seen while the browser is hidden.
+///
+/// These pin the switch between the two. Nothing in a test run shows what was painted: the
+/// smoke-launch job's <c>sign-in-card</c> picture is the check for that.
+/// </summary>
+public sealed class LoginWindowTests
+{
+    /// <summary>
+    /// The constructor posts the browser start to the current context. Dropping that post keeps the
+    /// test from starting a real browser and writing a profile folder.
+    /// </summary>
+    private sealed class DropsPostedWork : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+        }
+    }
+
+    private static LoginWindow NewWindowWithoutABrowser()
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DropsPostedWork());
+        try
+        {
+            return new LoginWindow();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [WpfFact]
+    public void AnError_HidesTheBrowserUntilTheCardIsGone()
+    {
+        var window = NewWindowWithoutABrowser();
+
+        window.ShowError("Connection error. Please try again.");
+
+        Assert.Equal(Visibility.Hidden, window.WebView.Visibility);
+        Assert.Equal(Visibility.Visible, window.ErrorOverlay.Visibility);
+        Assert.Equal("Connection error. Please try again.", window.ErrorMessageText.Text);
+
+        window.HideOverlays();
+
+        Assert.Equal(Visibility.Visible, window.WebView.Visibility);
+    }
+
+    [WpfFact]
+    public void FinishingSignIn_HidesTheBrowserUntilTheCardIsGone()
+    {
+        var window = NewWindowWithoutABrowser();
+
+        window.ShowSigningInOverlay();
+
+        Assert.Equal(Visibility.Hidden, window.WebView.Visibility);
+        Assert.Equal(Visibility.Visible, window.SigningInOverlay.Visibility);
+
+        // A sign-in that then fails goes straight from one card to the other.
+        window.ShowError("Connection error. Please try again.");
+        Assert.Equal(Visibility.Hidden, window.WebView.Visibility);
+        Assert.Equal(Visibility.Collapsed, window.SigningInOverlay.Visibility);
+
+        window.HideOverlays();
+        Assert.Equal(Visibility.Visible, window.WebView.Visibility);
+    }
+}

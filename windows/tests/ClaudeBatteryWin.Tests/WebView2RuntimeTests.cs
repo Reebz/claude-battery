@@ -1,7 +1,12 @@
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography.X509Certificates;
+using System.Windows;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Threading;
 using ClaudeBatteryWin.Services;
+using ClaudeBatteryWin.Views;
 using Xunit;
 
 namespace ClaudeBatteryWin.Tests;
@@ -14,6 +19,8 @@ namespace ClaudeBatteryWin.Tests;
 ///   1. runtime reported absent -> login is blocked (IsAvailable false) and a bootstrap is needed,
 ///   2. a successful bootstrap transitions to the normal login flow (Installed),
 ///   3. a failed/offline bootstrap surfaces a retry (Failed), not a crash.
+/// What only the window decides (closing it during an install, what it says) is at the end, and the
+/// tests that open it run on Windows only.
 /// </summary>
 public class WebView2RuntimeTests
 {
@@ -497,5 +504,135 @@ public class WebView2RuntimeTests
         {
             File.Delete(path);
         }
+    }
+
+    // --- The install window -----------------------------------------------------------------------
+
+    /// <summary>A bootstrapper whose attempts, taken in order, end when the test ends them.</summary>
+    private sealed class HeldBootstrapper(params Task<bool>[] attempts) : IWebView2Bootstrapper
+    {
+        private int _next;
+
+        public Task<bool> InstallAsync(CancellationToken cancellationToken) => attempts[_next++];
+    }
+
+    /// <summary>
+    /// The context a click handler runs under, so a test can wait for an <c>async void</c> handler to
+    /// reach its end. An exception that escapes one is posted here before the end is reported, so by
+    /// the time <see cref="Finished"/> is observed the dispatcher has already raised it.
+    /// </summary>
+    private sealed class HandlerWatch(Dispatcher dispatcher) : SynchronizationContext
+    {
+        private readonly TaskCompletionSource _finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Finished => _finished.Task;
+
+        public override void Post(SendOrPostCallback d, object? state) => dispatcher.BeginInvoke(d, state);
+
+        public override void OperationCompleted() => _finished.TrySetResult();
+    }
+
+    private static HandlerWatch Click(ButtonBase button)
+    {
+        var watch = new HandlerWatch(button.Dispatcher);
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(watch);
+        try
+        {
+            button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+
+        return watch;
+    }
+
+    [WpfTheory]
+    [InlineData(false)] // the title-bar X, or Alt+F4
+    [InlineData(true)]
+    public async Task InstallWindow_ClosedDuringAnInstallThatThenSucceeds_RaisesNothing(bool withNotNow)
+    {
+        var probe = new FakeProbe(initialVersion: null);
+        var install = new TaskCompletionSource<bool>();
+        var window = new RuntimeMissingWindow(new WebView2Runtime(probe, new HeldBootstrapper(install.Task)));
+
+        // An exception that escapes the window's click handler ends the real app from here.
+        var raised = new List<Exception>();
+        window.Dispatcher.UnhandledException += (_, e) =>
+        {
+            raised.Add(e.Exception);
+            e.Handled = true;
+        };
+
+        var closed = false;
+        window.Closed += (_, _) => closed = true;
+        var closedByNotNow = false;
+        HandlerWatch? installing = null;
+        _ = window.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            installing = Click(window.InstallButton);
+            if (withNotNow)
+            {
+                Click(window.CancelButton);
+            }
+            closedByNotNow = closed;
+            window.Close();
+        }));
+        window.ShowDialog();
+
+        Assert.Equal(withNotNow, closedByNotNow);
+        Assert.False(window.RuntimeReady);
+
+        probe.Version = "120.0.0.0";
+        install.SetResult(true);
+        await installing!.Finished.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Empty(raised);
+    }
+
+    [WpfFact]
+    public void InstallWindow_StillOpenWhenTheInstallSucceeds_UnblocksSignIn()
+    {
+        var probe = new FakeProbe(initialVersion: null);
+        var window = new RuntimeMissingWindow(
+            new WebView2Runtime(probe, new FakeBootstrapper(result: true, probeToFlip: probe)));
+
+        _ = window.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            Click(window.InstallButton);
+            window.Close(); // already closed by the install; without this a regression would hang here
+        }));
+
+        Assert.True(window.ShowDialog());
+        Assert.True(window.RuntimeReady);
+    }
+
+    [WpfFact]
+    public void InstallWindow_Retry_ShowsProgressInTheNormalTextColour()
+    {
+        var secondAttempt = new TaskCompletionSource<bool>();
+        var window = new RuntimeMissingWindow(new WebView2Runtime(
+            new FakeProbe(initialVersion: null), new HeldBootstrapper(Task.FromResult(false), secondAttempt.Task)));
+        Color StatusColour() => ((SolidColorBrush)window.StatusText.Foreground).Color;
+        var normal = StatusColour();
+
+        Click(window.InstallButton);
+        Assert.NotEqual(normal, StatusColour()); // the failure is red
+
+        Click(window.InstallButton);
+        Assert.Equal(normal, StatusColour());
+    }
+
+    [Fact]
+    public void InstallWindow_SaysHowLargeTheWholeDownloadIs()
+    {
+        // The app fetches a 2 MB stub, and that stub then downloads the runtime itself. Someone on a
+        // metered connection needs the second number.
+        var xaml = File.ReadAllText(Path.Combine(AppHelpersTests.SourceDir(), "Views", "RuntimeMissingWindow.xaml"));
+
+        Assert.DoesNotContain("2 MB", xaml, StringComparison.Ordinal);
+        Assert.Contains("300 MB", xaml, StringComparison.Ordinal);
     }
 }

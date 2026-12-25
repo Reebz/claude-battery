@@ -1,5 +1,9 @@
 using System.IO;
 using System.Net;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.Views;
@@ -796,6 +800,58 @@ public sealed class RepairAllTests : IDisposable
             new[] { Org("org-a", name: "Acme"), Org("org-b", name: "Beta") });
 
         Assert.Equal(new[] { "Acme", "Beta" }, labels.ToArray());
+    }
+
+    [WpfFact]
+    public async Task PasteThatFindsTwoOrganisations_NamesEachOneInTheSettingsBox()
+    {
+        var store = NewStore();
+        var api = new FakeClaudeApi { Orgs = new[] { Org("org-a", name: "Acme"), Org("org-b", name: "Beta") } };
+        // The window is laid out but never shown, so nothing asks the updater or the registry anything.
+        var window = new SettingsWindow(
+            store,
+            new ManualSignIn(api, store),
+            new AutostartService(),
+            new AppSettings(Path.Combine(_root, "settings.json")),
+            new UpdateService(updater: null!, teardown: null!));
+
+        window.CookieHeaderBox.Password = "sessionKey=sk-pasted; __cf_bm=cf-new";
+        window.ValidateAddButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        for (var i = 0; i < 100 && window.OrgPickerPanel.Visibility != Visibility.Visible; i++)
+        {
+            await Task.Delay(50);
+        }
+        Assert.Equal(Visibility.Visible, window.OrgPickerPanel.Visibility);
+
+        Assert.Equal("Acme", TextShownIn(window, window.OrgPicker));
+        window.OrgPicker.SelectedIndex = 1;
+        Assert.Equal("Beta", TextShownIn(window, window.OrgPicker));
+    }
+
+    /// <summary>The text a control draws once the window's content has been laid out.</summary>
+    private static string TextShownIn(Window window, DependencyObject control)
+    {
+        var content = (FrameworkElement)window.Content;
+        content.Measure(new Size(window.Width, window.Height));
+        content.Arrange(new Rect(0, 0, window.Width, window.Height));
+        content.UpdateLayout();
+        return string.Concat(TextBlocksIn(control).Select(t => t.Text));
+    }
+
+    private static IEnumerable<TextBlock> TextBlocksIn(DependencyObject parent)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is TextBlock text)
+            {
+                yield return text;
+            }
+            foreach (var nested in TextBlocksIn(child))
+            {
+                yield return nested;
+            }
+        }
     }
 
     // --- A paste repairs without moving the user ------------------------------------------------

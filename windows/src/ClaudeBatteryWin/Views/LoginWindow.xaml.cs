@@ -128,6 +128,10 @@ public partial class LoginWindow : Window, ILoginWebView
     {
         InitializeComponent();
 
+        // Centering does not keep a window on the screen: one taller than the work area opens with its
+        // title bar above the top edge.
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+
         _userDataFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ClaudeBatteryWin",
@@ -304,8 +308,13 @@ public partial class LoginWindow : Window, ILoginWebView
 
     // ---- Overlay surfaces (driven by AuthManager.LoginStateChanged) ----------------------------
 
+    // The browser is a child window of its own, so Windows paints it over anything WPF draws in the
+    // same place, whatever the order in the XAML. A card can only be seen while the browser is hidden.
+    // Hidden rather than Collapsed keeps the layout as it is, and cookies can still be read behind it.
+
     public void ShowSigningInOverlay()
     {
+        WebView.Visibility = Visibility.Hidden;
         ErrorOverlay.Visibility = Visibility.Collapsed;
         SigningInOverlay.Visibility = Visibility.Visible;
     }
@@ -314,13 +323,23 @@ public partial class LoginWindow : Window, ILoginWebView
     {
         SigningInOverlay.Visibility = Visibility.Collapsed;
         ErrorMessageText.Text = message;
+        WebView.Visibility = Visibility.Hidden;
         ErrorOverlay.Visibility = Visibility.Visible;
+
+        // The keyboard was inside the browser that was just hidden, so without this Enter would not
+        // reach the default button. Only in the active window: taking the focus would also bring this
+        // window in front of the one the user is in.
+        if (IsActive)
+        {
+            RetryButton.Focus();
+        }
     }
 
     public void HideOverlays()
     {
         SigningInOverlay.Visibility = Visibility.Collapsed;
         ErrorOverlay.Visibility = Visibility.Collapsed;
+        WebView.Visibility = Visibility.Visible;
     }
 
     /// <summary>The "Try again" affordance. Wired by the integration layer to <c>AuthManager.RetryLogin</c>.</summary>
@@ -419,6 +438,7 @@ public partial class LoginWindow : Window, ILoginWebView
         // from GetDeferral itself - can leave WebView2 awaiting an uncompleted deferral (U9). A null
         // deferral (GetDeferral threw before assignment) makes the finally a no-op.
         CoreWebView2Deferral? deferral = null;
+        OAuthPopupWindow? popupWindow = null;
         try
         {
             deferral = e.GetDeferral();
@@ -436,7 +456,7 @@ public partial class LoginWindow : Window, ILoginWebView
             // Host the popup control in a real, shown window FIRST: the WPF WebView2 is an HwndHost
             // whose EnsureCoreWebView2Async waits for the host HWND, so a control that is not in a
             // visual tree never finishes initialising (the await below would hang forever).
-            var popupWindow = new OAuthPopupWindow();
+            popupWindow = new OAuthPopupWindow();
             // Field assignment before any await so the catch's TeardownPopup disposes it on failure.
             _popup = popupWindow;
 
@@ -497,6 +517,10 @@ public partial class LoginWindow : Window, ILoginWebView
                 args.Cancel = !allowed;
             };
 
+            // A window opened from inside the popup would be a browser window this app can neither limit
+            // nor close, so it is refused. The popup stays; its help and privacy links do nothing.
+            popupCore.NewWindowRequested += (_, args) => args.Handled = true;
+
             // OAuth pages call window.close() once the callback has posted back to the opener.
             // Tear the popup down then - off the COM callback frame (BeginInvoke), since disposing
             // a CoreWebView2 from inside its own event handler is re-entrant - and only if it is
@@ -524,8 +548,15 @@ public partial class LoginWindow : Window, ILoginWebView
             // (Handled = true), close the half-built popup window, and surface a retry error instead
             // of a silent no-op (U8).
             DebugLog($"OAuth popup host init failed: {ex.GetType().Name}");
-            TeardownPopup();
             e.Handled = true;
+            if (popupWindow is not null && !ReferenceEquals(_popup, popupWindow))
+            {
+                // The popup was closed while it was still starting, normally by the user, and that ends
+                // its start with an error too. It is a choice, not a failure, so the page simply stays.
+                return;
+            }
+
+            TeardownPopup();
             RaiseInitFailed("Could not open the sign-in popup. Please try again.");
         }
         finally
@@ -535,7 +566,19 @@ public partial class LoginWindow : Window, ILoginWebView
     }
 
     /// <inheritdoc />
-    public void ClosePopup() => TeardownPopup();
+    public void ClosePopup()
+    {
+        // Called from inside the popup's own navigation event, and disposing a browser from inside its
+        // own event is re-entrant. Close it once that event has returned, if it is still the popup.
+        var popup = _popup;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (ReferenceEquals(_popup, popup))
+            {
+                TeardownPopup();
+            }
+        });
+    }
 
     private void TeardownPopup()
     {
