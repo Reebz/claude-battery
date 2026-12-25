@@ -163,10 +163,14 @@ jobs:
       #   - a refused session leaves a card the user can see. The browser is a child window that Windows
       #     paints over whatever the app draws, so UI Automation can find a card nobody sees. The check
       #     therefore looks for the page's colour on the screen,
-      #   - Try again then signs in, and the panel shows the numbers the server sent,
+      #   - Try again then signs in with a new session, not with the refused one, and the panel shows the
+      #     numbers the server sent,
       #   - a second person in the same organization gets an entry of their own (issue #64),
       #   - the panel is right in every state after a sign-in: each refusal, with and without the last
       #     numbers, no 5-hour limit, no limits at all, loading and out of reach. Each has a picture,
+      #   - the accounts and their sessions are still there when the app starts again. It then corrects an
+      #     entry with somebody else's address and an old path under "Launch at login",
+      #   - opening the panel asks again after a failure, and the tray icon comes back with a new taskbar,
       #   - each of the app's own requests carries the session and names the browser it was given to.
       # They cannot show whether the real claude.ai, or Cloudflare in front of it, accepts those requests.
       - name: Sign in against a stand-in for claude.ai and play every state that follows

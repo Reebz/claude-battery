@@ -48,6 +48,9 @@ $ada = 'ada@example.com'
 $grace = 'grace@example.com'
 $adaInFirst = 'ada@example.com (Stand-in Organization)'
 $adaInSecond = 'ada@example.com (Stand-in Team)'
+# Where Windows keeps what starts with it, and the name of the app's entry there.
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$runValue = 'ClaudeBatteryWin'
 # Windows' own button that shows the hidden tray icons.
 $hiddenIcons = 'Show Hidden Icons'
 
@@ -413,6 +416,48 @@ try {
   Confirm-Panel 'no-limits-panel' ($always + 'Claude is not reporting usage limits for this account.',
     'Credits', '$42.17') ('*%', 'Weekly', 'Session')
 
+  # The app is ended from outside, as when the PC is switched off, and starts again. The accounts, their
+  # sessions and the open account have to be there without a new sign-in.
+  #
+  # It also finds two things that an earlier beta could leave behind, and has to correct both by itself: an
+  # entry with the address of somebody else (issue #64), and a "Launch at login" for a copy that is gone.
+  $ended, $app = $app, $null # so that Wait-For does not take this for a crash
+  $ended | Stop-Process -Force
+  $ended.WaitForExit()
+  $accountList = Join-Path $appSettings 'accounts.json'
+  $stored = Get-Content $accountList -Raw
+  if (-not $stored.Contains("`"$grace`"")) { throw "The stored accounts do not name $grace." }
+  $stored.Replace("`"$grace`"", '"somebody@example.com"') | Set-Content $accountList -NoNewline
+  if (-not (Test-Path $runKey)) { New-Item $runKey | Out-Null }
+  Set-ItemProperty $runKey $runValue '"C:\an older version\ClaudeBatteryWin.exe"'
+
+  Set-StandIn 'answers/numbers'
+  $app = Start-Process -FilePath $Exe -PassThru
+  Start-Sleep -Seconds 12
+  Open-Panel
+  Confirm-Panel 'after-restart-panel' ($always + '64%', '90%') ('somebody*', 'Session expired', $signInAgain)
+  $startsWithWindows = (Get-ItemProperty $runKey).$runValue
+  if ($startsWithWindows -ne "`"$Exe`"") { throw "Windows would start this at the next login: $startsWithWindows" }
+
+  # Opening the panel asks again after a failure. By itself the app would only do so minutes later.
+  Set-StandIn 'answers/failing'
+  Press-InPanel $grace
+  Confirm-Panel 'unreachable-again-panel' ($always + $retryNow, 'Unable to reach Claude') ('*%')
+  Set-StandIn 'answers/numbers'
+  Start-Sleep -Seconds 15
+  Open-Panel
+  Confirm-Panel 'reachable-again-panel' ($always + '55%', '71%') ($retryNow, 'Unable to reach Claude')
+
+  # A taskbar that starts again has lost every icon. Without its icon there is no way into the app.
+  $explorer = Get-Process -Name explorer
+  $explorer | Stop-Process -Force
+  $explorer | Wait-Process -Timeout 30
+  $isChevron = [PropertyCondition]::new([AutomationElement]::NameProperty, $hiddenIcons)
+  Wait-For 'The taskbar does not come back with its hidden icons.' {
+    $null -ne [AutomationElement]::RootElement.FindFirst([TreeScope]::Descendants, $isChevron)
+  } 60 | Out-Null
+  Confirm-TrayTooltip 'tray-after-taskbar-restart' 'Claude Battery - Session 55% - Weekly 71%'
+
   # What the real claude.ai would have been asked. Cloudflare can refuse a session that comes from
   # another browser than the one it was given to.
   $requests = Get-Requests
@@ -444,6 +489,7 @@ try {
   if ($trusted.IsOpen) { $trusted.Remove($authority) }
   $trusted.Dispose()
   if (Test-Path $certificateFile) { Remove-Item $certificateFile -Force }
+  Remove-ItemProperty $runKey $runValue -ErrorAction SilentlyContinue
 
   if (Test-Path "$appData.aside") {
     Copy-Item (Join-Path $appData 'Logs/*') $pictures -ErrorAction SilentlyContinue
