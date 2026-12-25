@@ -15,7 +15,6 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
 
     <!-- Match the referenced project's self-contained win-x64 build so the ProjectReference is
          allowed (a non-self-contained app cannot reference a self-contained exe - NETSDK1151). No
