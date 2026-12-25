@@ -1,3 +1,5 @@
+using System.IO;
+using System.Net;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using Xunit;
@@ -137,6 +139,73 @@ public class PollingSuspendTests
         Assert.Equal(1, api.UsageCalls);
     }
 
+    // --- The sign-in's side of it ---------------------------------------------------------------
+
+    [Fact]
+    public async Task ACookieTheLastPollBringsBack_NeverReplacesTheNewSignInsOwn()
+    {
+        // The suspend waits for the poll in flight, and that poll's answer may still write to the
+        // shared jar. So the new sign-in's cookies go in after the wait, not before it.
+        using var files = new TempFolder();
+        var jar = new CookieContainer();
+        var store = files.NewStore(jar);
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Manager.OnSuspendPolling = () =>
+        {
+            jar.Add(new Cookie("sessionKey", "sk-ALICE", "/", ".claude.ai") { Secure = true });
+            return Task.CompletedTask;
+        };
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Equal(
+            new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB" },
+            rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task ClosingTheWindowWhileTheLastPollFinishes_LeavesTheActiveAccountsCookiesInTheJar()
+    {
+        using var files = new TempFolder();
+        var jar = new CookieContainer();
+        var store = files.NewStore(jar);
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Manager.OnSuspendPolling = () =>
+        {
+            rig.Window.RaiseClosed();
+            return Task.CompletedTask;
+        };
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Empty(rig.Server.Requests); // the closed sign-in asked claude.ai nothing
+        Assert.Equal(("sk-ALICE", "UA/Alice"), Assert.Single(rig.Resumes));
+    }
+
+    private sealed class TempFolder : IDisposable
+    {
+        private readonly string _root = Path.Combine(Path.GetTempPath(), "cbw-suspend-tests", Guid.NewGuid().ToString("N"));
+
+        public AccountStore NewStore(CookieContainer jar) =>
+            new(jar, new SecretStore(Path.Combine(_root, "secrets")), Path.Combine(_root, "accounts.json"));
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
     // --- Fakes ---------------------------------------------------------------------------------
 
     private sealed class FakeApi : IClaudeApi
@@ -153,7 +222,8 @@ public class PollingSuspendTests
         public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
             => Task.FromResult<Credits?>(null);
 
-        public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+        public Task<string?> GetAccountEmailAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
             => Task.FromResult<string?>(null);
 
         public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)

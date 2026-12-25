@@ -234,7 +234,10 @@ public sealed class ManualSignIn
         string? resolvedEmail;
         try
         {
-            resolvedEmail = await AuthManager.ResolveEmailAsync(_api, orgs, cancellationToken).ConfigureAwait(true);
+            // No User-Agent to give: the browser the header was copied from is not known here.
+            resolvedEmail = await AuthManager.ResolveEmailAsync(
+                _api, orgs, parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken)
+                .ConfigureAwait(true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

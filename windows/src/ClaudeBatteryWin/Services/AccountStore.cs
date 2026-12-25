@@ -130,6 +130,17 @@ public sealed class AccountStore
     /// </summary>
     public static CookieContainer CreateCookieJar() => new() { PerDomainCapacity = CookieJarPerDomainCapacity };
 
+    /// <summary>
+    /// A jar that holds one session and nothing else, for a question about that session alone. Filled
+    /// the way <see cref="PrimeCookies"/> fills the shared one.
+    /// </summary>
+    internal static CookieContainer CreateCookieJar(string sessionKey, string? cookieHeader)
+    {
+        var jar = CreateCookieJar();
+        InjectCookies(jar, string.IsNullOrEmpty(cookieHeader) ? $"sessionKey={sessionKey}" : cookieHeader);
+        return jar;
+    }
+
     // MARK: - Observable state
 
     public IReadOnlyList<Account> Accounts => _accounts;
@@ -748,7 +759,11 @@ public sealed class AccountStore
     /// drop later cookies), trim, split on the first <c>"="</c> only, and skip a pair whose name or
     /// value is empty.
     /// </summary>
-    private void InjectCookies(string headerString, bool skipCfBm = false)
+    private void InjectCookies(string headerString, bool skipCfBm = false) =>
+        InjectCookies(_cookieJar, headerString, skipCfBm);
+
+    /// <inheritdoc cref="InjectCookies(string, bool)"/>
+    private static void InjectCookies(CookieContainer jar, string headerString, bool skipCfBm = false)
     {
         foreach (var rawPair in headerString.Split(';'))
         {
@@ -783,7 +798,7 @@ public sealed class AccountStore
 
             try
             {
-                _cookieJar.Add(new Cookie(name, value, "/", ".claude.ai")
+                jar.Add(new Cookie(name, value, "/", ".claude.ai")
                 {
                     Secure = true,
                 });

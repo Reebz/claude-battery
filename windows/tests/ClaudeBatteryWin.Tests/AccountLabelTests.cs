@@ -153,6 +153,48 @@ public sealed class AccountLabelTests : IDisposable
         Assert.Equal("from-org@example.com", Assert.Single(store.Accounts).Email);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ChoosingAnOrganisationInThePicker_StoresTheAddressOfThePersonWhoSignedIn(bool someoneElseIsActive)
+    {
+        // While the picker is up, the shared jar goes back to the active account, or to nobody.
+        var store = NewStore();
+        if (someoneElseIsActive)
+        {
+            store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a"));
+        }
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b", "org-c");
+        rig.Picker.Choice = Org("org-c");
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Equal("bob@example.com", store.Accounts.Single(a => a.OrganizationId == "org-c").Email);
+    }
+
+    [Theory]
+    [InlineData("switch", new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
+    [InlineData("remove", new[] { "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
+    public async Task ChangingAccountsWhileAWindowSignInIsChecked_StillStoresTheRightAddress(string change, string[] expected)
+    {
+        // Both accounts were captured in the same browser version, so the change keeps the transport.
+        // With another version it cuts the request off, and the user is asked to try again.
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", SignInRig.WindowUserAgent));
+        store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-c", SignInRig.WindowUserAgent));
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.ChangeAccountsWhileChecking(change);
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Equal(expected, rig.StoredEntries());
+    }
+
     // --- What counts as a placeholder ----------------------------------------------------------
 
     [Theory]

@@ -141,6 +141,14 @@ public sealed class AuthManager
     public Action? OnResumePolling { get; set; }
 
     /// <summary>
+    /// Points the shared transport at the browser identity that goes with the cookies in the shared
+    /// jar: the sign-in window's own User-Agent once its cookies are in, or null for the active
+    /// account's when those go back. The app may replace the transport to do it, so nothing may be
+    /// running on the old one: polling is suspended, and an abandoned lookup is cancelled first.
+    /// </summary>
+    public Action<string?>? OnTransportUserAgent { get; set; }
+
+    /// <summary>
     /// The WebView2 session User-Agent, read from <c>CoreWebView2.Settings.UserAgent</c> after the
     /// first <c>NavigationCompleted</c> and asserted non-empty. Handed to U3's <see cref="ClaudeApi"/>
     /// so the outbound poll UA equals the login session UA verbatim (necessary, not sufficient, for
@@ -406,18 +414,16 @@ public sealed class AuthManager
     /// The address to label an account with (R19). The account endpoint first, because it is the
     /// signed-in user's own address; the organizations response second, because an organization's
     /// address is whoever set it up. Null when neither has one, and the caller falls back to
-    /// "Account N".
+    /// "Account N". The session asked about is the one passed in, never whatever the shared jar holds.
     /// </summary>
-    private Task<string?> ResolveEmailAsync(IReadOnlyList<Organization> orgs, CancellationToken token) =>
-        ResolveEmailAsync(_api, orgs, token);
-
-    /// <inheritdoc cref="ResolveEmailAsync(IReadOnlyList{Organization}, CancellationToken)"/>
     public static async Task<string?> ResolveEmailAsync(
-        IClaudeApi api, IReadOnlyList<Organization> orgs, CancellationToken token)
+        IClaudeApi api, IReadOnlyList<Organization> orgs, string sessionKey, string? cookieHeader,
+        string? userAgent, CancellationToken token)
     {
         try
         {
-            var fromAccount = await api.GetAccountEmailAsync(token).ConfigureAwait(true);
+            var fromAccount = await api.GetAccountEmailAsync(sessionKey, cookieHeader, userAgent, token)
+                .ConfigureAwait(true);
             if (!string.IsNullOrEmpty(fromAccount))
             {
                 return fromAccount;
@@ -504,15 +510,9 @@ public sealed class AuthManager
     /// add. The switch runs last, after all the writes, so it stays the only thing that re-primes the
     /// live cookie jar.
     /// </summary>
-    private async Task RepairAllStoredOrganizationsAsync(
-        IReadOnlyList<Organization> orgs, string sessionKey, CancellationToken token)
+    private void RepairAllStoredOrganizations(
+        IReadOnlyList<Organization> orgs, string sessionKey, string? resolvedEmail)
     {
-        var resolvedEmail = await ResolveEmailAsync(orgs, token).ConfigureAwait(true);
-        if (token.IsCancellationRequested)
-        {
-            return;
-        }
-
         var target = MatchedAccount(orgs);
         if (target is null)
         {
@@ -715,8 +715,10 @@ public sealed class AuthManager
         // Undo any PrimeCookies done during this (now-abandoned) login: a capture may have clobbered
         // the active account's cookies in the shared jar. Mirror ManualSignIn's jar discipline so a
         // healthy active account is never left signed out by a cancelled add. No-op / clears when
-        // there is no active account (first-login cancel).
-        _accountStore.RestoreActiveCookies();
+        // there is no active account (first-login cancel). A lookup still running is cancelled first,
+        // because restoring may replace the transport it runs on.
+        _orgDiscoveryCts?.Cancel();
+        RestoreActiveSession();
 
         LoginState = LoginState.Idle;
         StopLoginWindow();
@@ -1030,7 +1032,7 @@ public sealed class AuthManager
         _pendingCookieHeader = null;
         // Same jar restore as the cancel path: a timeout after capture must not leave the active
         // account's cookies clobbered by the abandoned add.
-        _accountStore.RestoreActiveCookies();
+        RestoreActiveSession();
         LoginState = LoginState.Idle;
         StopLoginWindow();
     }
@@ -1199,12 +1201,6 @@ public sealed class AuthManager
         // fails (the failure handler resets the guard) or the user taps Try again, the poll backstop
         // resumes automatically without being re-created. Mirrors the Mac note.
 
-        // Prime the shared jar so the discovery request and the first poll carry the captured set.
-        if (_pendingSessionKey is { } key)
-        {
-            _accountStore.PrimeCookies(key, _pendingCookieHeader);
-        }
-
         _orgDiscoveryCts?.Cancel();
         _orgDiscoveryCts?.Dispose();
         var cts = new CancellationTokenSource();
@@ -1243,12 +1239,33 @@ public sealed class AuthManager
         await SuspendPollingAsync().ConfigureAwait(true);
         try
         {
+            if (token.IsCancellationRequested)
+            {
+                return; // closed while the last poll finished, so the jar already holds what it should
+            }
+
+            // Only now is nothing else using the jar: the poll just waited for could still write a
+            // cookie of the active account into it. The User-Agent goes with the cookies, because
+            // Cloudflare ties them to the browser they were issued to.
+            _accountStore.PrimeCookies(sessionKey, _pendingCookieHeader);
+            if (CapturedUserAgent is { Length: > 0 } userAgent)
+            {
+                OnTransportUserAgent?.Invoke(userAgent);
+            }
+
             await DiscoverOrganizationsCoreAsync(sessionKey, token).ConfigureAwait(true);
         }
         finally
         {
             OnResumePolling?.Invoke();
         }
+    }
+
+    /// Puts the active account's cookies and its User-Agent back after a sign-in took their place.
+    private void RestoreActiveSession()
+    {
+        _accountStore.RestoreActiveCookies();
+        OnTransportUserAgent?.Invoke(null);
     }
 
     private async Task SuspendPollingAsync()
@@ -1307,6 +1324,15 @@ public sealed class AuthManager
                 return;
             }
 
+            // Asked once, for every outcome below, and before the picker: that can stay open for minutes
+            // while the session just accepted grows old.
+            var resolvedEmail = await ResolveEmailAsync(
+                _api, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
             Organization chosenOrg;
             switch (SelectOrg(orgs, _accountStore.Accounts))
             {
@@ -1317,7 +1343,7 @@ public sealed class AuthManager
                 case { Kind: OrgSelectionKind.AllAlreadyAdded } all:
                     // Every organization in the response is already stored, so there is nothing to
                     // choose: this sign-in repairs all of them at once (R16, F2).
-                    await RepairAllStoredOrganizationsAsync(all.Orgs!, sessionKey, token).ConfigureAwait(true);
+                    RepairAllStoredOrganizations(all.Orgs!, sessionKey, resolvedEmail);
                     return;
 
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
@@ -1327,7 +1353,7 @@ public sealed class AuthManager
                     // wait. Restore the active account's cookies for its duration so its poll is undisturbed
                     // (the chosen account re-primes on commit via UpsertAccount/SwitchTo). On cancel/timeout
                     // the teardown paths restore again; on pick-cancel HandleOrgDiscoveryFailure does.
-                    _accountStore.RestoreActiveCookies();
+                    RestoreActiveSession();
                     // The picker waits on a person and can sit open for minutes. Polling resumes for
                     // that wait and is suspended again once the choice triggers the next write.
                     OnResumePolling?.Invoke();
@@ -1370,11 +1396,6 @@ public sealed class AuthManager
                 return;
             }
 
-            var resolvedEmail = await ResolveEmailAsync(orgs, token).ConfigureAwait(true);
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
             var email = resolvedEmail ?? $"Account {_accountStore.Accounts.Count + 1}";
 
             var account = new Account
@@ -1483,7 +1504,7 @@ public sealed class AuthManager
         // Discovery failed after the capture primed the jar with the (possibly invalid) new identity.
         // Restore the active account's cookies so it keeps polling normally behind the error card,
         // instead of being clobbered until the user retries or restarts (mirrors ManualSignIn).
-        _accountStore.RestoreActiveCookies();
+        RestoreActiveSession();
         LoginState = LoginState.ErrorWith(message);
     }
 

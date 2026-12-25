@@ -12,8 +12,9 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// All methods are cancelable. The active account's cookies must already be primed into the
 /// shared cookie jar (via the AccountStore activation boundary) before these are called; the
-/// transport does not take a session key per call. Mirrors the Mac <c>ClaudeAPI</c> request
-/// surface (Services/ClaudeAPI.swift): same endpoints, same header set.
+/// transport does not take a session key per call. The one exception is
+/// <see cref="GetAccountEmailAsync"/>, which is told whose session to ask about. Mirrors the Mac
+/// <c>ClaudeAPI</c> request surface (Services/ClaudeAPI.swift): same endpoints, same header set.
 /// </summary>
 public interface IClaudeApi
 {
@@ -41,8 +42,16 @@ public interface IClaudeApi
     /// Returns null on anything at all that goes wrong - a non-200, a Cloudflare block, a decode
     /// failure, a timeout - because this is a cosmetic label lookup and a sign-in must never fail
     /// over it. Runs once per sign-in, never on the poll.
+    ///
+    /// The request goes out on a transport of its own, with only the given session's cookies. The
+    /// shared jar can change hands at any moment (an account switch, a removal, a second sign-in),
+    /// and the answer would then name somebody else.
     /// </summary>
-    Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken);
+    /// <param name="cookieHeader">The session's full cookie set, or null to send the session key alone.</param>
+    /// <param name="userAgent">The browser the cookies were issued to, or null when that is not known,
+    /// which keeps the User-Agent this transport already sends.</param>
+    Task<string?> GetAccountEmailAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken);
 
     /// <summary>
     /// Fetch and decode <c>GET /api/organizations</c> for org discovery (U7). Never returns the

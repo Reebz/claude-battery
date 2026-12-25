@@ -100,7 +100,8 @@ public class SwappableClaudeApiTests
         public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
             => Task.FromResult<Credits?>(null);
 
-        public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+        public Task<string?> GetAccountEmailAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
         {
             AccountEmailCalls++;
             return Task.FromResult<string?>(null);

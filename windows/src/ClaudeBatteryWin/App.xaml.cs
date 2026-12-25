@@ -403,6 +403,9 @@ public partial class App : Application
         // half-written credentials marks a healthy account expired and stops (R22).
         _authManager.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _authManager.OnResumePolling = () => _usageService?.ResumePolling();
+        // The sign-in window's User-Agent while it signs in, and the active account's own after that.
+        _authManager.OnTransportUserAgent =
+            ua => RebuildApiWithUserAgent(ua ?? ResolveSeedUserAgent(_accountStore?.ActiveAccount));
         _manualSignIn.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _manualSignIn.OnResumePolling = () => _usageService?.ResumePolling();
 
@@ -419,8 +422,9 @@ public partial class App : Application
     /// the login session UA verbatim. The <see cref="SwappableClaudeApi"/> replaces its inner
     /// transport in place and disposes the prior one, so the <see cref="UsageService"/>,
     /// <see cref="ManualSignIn"/>, and <see cref="AuthManager"/> keep their single reference. Called
-    /// from <see cref="OnAuthSuccess"/> after capture, when the AuthManager has a non-null UA. A
-    /// re-seed with the UA the transport already runs keeps the current transport (review F2).
+    /// when a sign-in starts and ends (<see cref="AuthManager.OnTransportUserAgent"/>), after one
+    /// succeeds, and when another account becomes active. A re-seed with the UA the transport
+    /// already runs keeps the current transport (review F2).
     /// </summary>
     private void RebuildApiWithUserAgent(string userAgent)
     {

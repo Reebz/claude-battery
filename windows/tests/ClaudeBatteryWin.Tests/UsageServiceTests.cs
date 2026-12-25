@@ -1296,7 +1296,8 @@ internal sealed class FakeApi : IClaudeApi
     /// The poll never calls this; a test asserts the count stays zero.
     public int AccountEmailCalls { get; private set; }
 
-    public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+    public Task<string?> GetAccountEmailAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
         AccountEmailCalls++;
         return Task.FromResult<string?>(null);

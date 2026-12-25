@@ -81,7 +81,8 @@ public sealed class ManualSignInTests : IDisposable
 
         public string? AccountEmail;
 
-        public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+        public Task<string?> GetAccountEmailAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
         {
             if (CancelOnEmailLookup is not null)
             {
@@ -697,6 +698,77 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("sk-B", api.SessionKeySeenAtDiscovery);
         Assert.Single(store.Accounts);
         Assert.Equal("sk-A", JarSessionKey(jar));
+    }
+
+    // ---- a paste asks about its own session, whatever else happens meanwhile ----
+
+    [Theory]
+    [InlineData("switch", new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
+    [InlineData("remove", new[] { "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
+    public async Task ChangingAccountsWhileAPasteIsChecked_StillStoresTheRightAddress(string change, string[] expected)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a"));
+        store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-c"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.ChangeAccountsWhileChecking(change);
+
+        var result = await rig.Paste.SignInAsync("sessionKey=sk-BOB; __cf_bm=cf");
+
+        Assert.Equal(ManualSignInResult.ResultKind.Success, result.Kind);
+        Assert.Equal(expected, rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task APasteDuringSomeoneElsesWindowSignIn_StoresEachUnderTheirOwnAddress()
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
+        Task<ManualSignInResult>? paste = null;
+        rig.Server.WhileAnswering = path =>
+        {
+            if (path == "/api/account")
+            {
+                rig.Server.WhileAnswering = null;
+                paste = rig.Paste.SignInAsync("sessionKey=sk-CAT; __cf_bm=cf");
+            }
+        };
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Equal(ManualSignInResult.ResultKind.Success, (await paste!).Kind);
+        Assert.Equal(
+            new[] { "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" },
+            rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task APaste_IsCheckedUnderOneUserAgent()
+    {
+        // The browser a header was copied from is not known here, but both requests of one paste
+        // still have to look like the same browser.
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+
+        await rig.Paste.SignInAsync("sessionKey=sk-BOB; __cf_bm=cf");
+
+        Assert.Equal(
+            new[]
+            {
+                ("/api/organizations", "sk-BOB", "UA/Alice"),
+                ("/api/account", "sk-BOB", "UA/Alice"),
+            },
+            rig.Server.Requests.ToArray());
     }
 
     // ---- what a paste writes onto accounts it already knows ----

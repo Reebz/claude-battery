@@ -367,6 +367,65 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.Empty(store.Accounts);
     }
 
+    // ---- one browser identity from the first request to the last --------------------------------
+
+    [Theory]
+    [InlineData("nobody is signed in")]
+    [InlineData("another person signed in through the window earlier")]
+    [InlineData("another person pasted their session")]
+    [InlineData("the same person signs in again after a browser update")]
+    public async Task EveryRequestOfASignIn_CarriesThatWindowsOwnUserAgent(string before)
+    {
+        // Cloudflare ties its clearance cookie to the browser it was issued to, so a sign-in that
+        // sends it under another browser's name can be refused right after a good sign-in.
+        var store = NewStore();
+        if (before != "nobody is signed in")
+        {
+            store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a",
+                userAgent: before == "another person pasted their session" ? null : "UA/Earlier"));
+        }
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-NEW", "new@example.com",
+            before == "the same person signs in again after a browser update" ? "org-a" : "org-b");
+
+        await rig.SignInThroughTheWindowAsync("sk-NEW");
+
+        Assert.Equal(LoginStateKind.Active, rig.Manager.LoginState.Kind);
+        Assert.Equal(
+            new[]
+            {
+                ("/api/organizations", "sk-NEW", SignInRig.WindowUserAgent),
+                ("/api/account", "sk-NEW", SignInRig.WindowUserAgent),
+            },
+            rig.Server.Requests.ToArray());
+    }
+
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("closed")]
+    [InlineData("cancelled in the picker")]
+    public async Task ASignInThatDoesNotFinish_LeavesPollingOnTheActiveAccountsCookiesAndUserAgent(string ending)
+    {
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        var rig = new SignInRig(store, _jar);
+        if (ending != "refused")
+        {
+            rig.Server.Knows("sk-NEW", "new@example.com", "org-b", "org-c");
+        }
+        if (ending == "closed")
+        {
+            rig.Server.WhileAnswering = _ => rig.Window.RaiseClosed();
+        }
+
+        await rig.SignInThroughTheWindowAsync("sk-NEW");
+
+        Assert.NotEmpty(rig.Resumes);
+        Assert.All(rig.Resumes, resume => Assert.Equal(("sk-ALICE", "UA/Alice"), resume));
+        Assert.Equal(ending == "cancelled in the picker", rig.Picker.WasAsked);
+        Assert.Equal("sk-ALICE", Assert.Single(store.Accounts).SessionKey);
+    }
+
     // ---- save failure surfaces a visible error instead of a silently faulted task ---------------
 
     [Fact]

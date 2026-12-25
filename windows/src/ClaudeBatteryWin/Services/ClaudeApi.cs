@@ -55,6 +55,9 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     // Set-Cookie absorption can be exercised end-to-end. Null in every production path.
     private readonly string _origin;
 
+    // Builds a transport like this one on another cookie jar and User-Agent, for ForSession below.
+    private readonly Func<CookieContainer, string, ClaudeApi> _createSibling;
+
     /// <summary>
     /// JSON options for the stable-shape endpoints (credits, organizations): <c>convertFromSnakeCase</c>
     /// (so <c>billing_type</c>, <c>amount_minor</c> map to the C# record properties), case-insensitive
@@ -76,6 +79,15 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     /// <c>NavigationCompleted</c> (U6) and handed in here. UA match is necessary (not sufficient)
     /// for Cloudflare; it must equal the login session's UA verbatim.</param>
     public ClaudeApi(CookieContainer cookieJar, string userAgent)
+        : this(cookieJar, userAgent, CreateHandler)
+    {
+    }
+
+    /// <summary>
+    /// The production construction with the handler left to the caller, so a test can stand in for
+    /// claude.ai and still see which cookie jar each request was given.
+    /// </summary>
+    internal ClaudeApi(CookieContainer cookieJar, string userAgent, Func<CookieContainer, HttpMessageHandler> createHandler)
     {
         ArgumentNullException.ThrowIfNull(cookieJar);
         if (string.IsNullOrEmpty(userAgent))
@@ -84,26 +96,26 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         }
 
         _userAgent = userAgent;
-
-        var handler = new SocketsHttpHandler
-        {
-            UseCookies = true,
-            CookieContainer = cookieJar,
-            // No credential path: a 401/403 must surface as data, never as a Windows credential
-            // prompt (the .NET analog of the Mac ephemeral-session urlCredentialStorage = nil).
-            Credentials = null,
-            PreAuthenticate = false,
-            AutomaticDecompression = DecompressionMethods.All,
-        };
-
-        _httpClient = new HttpClient(handler, disposeHandler: true)
+        _httpClient = new HttpClient(createHandler(cookieJar), disposeHandler: true)
         {
             // Mirrors the Mac timeoutIntervalForRequest = 30.
             Timeout = TimeSpan.FromSeconds(30),
         };
         _ownsHttpClient = true;
         _origin = BaseUrl;
+        _createSibling = (jar, agent) => new ClaudeApi(jar, agent, createHandler);
     }
+
+    private static HttpMessageHandler CreateHandler(CookieContainer cookieJar) => new SocketsHttpHandler
+    {
+        UseCookies = true,
+        CookieContainer = cookieJar,
+        // No credential path: a 401/403 must surface as data, never as a Windows credential
+        // prompt (the .NET analog of the Mac ephemeral-session urlCredentialStorage = nil).
+        Credentials = null,
+        PreAuthenticate = false,
+        AutomaticDecompression = DecompressionMethods.All,
+    };
 
     /// <summary>
     /// Test seam. Accepts a caller-built <see cref="HttpMessageHandler"/> (e.g. a stub that
@@ -119,6 +131,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
             : userAgent;
         _ownsHttpClient = ownsHttpClient;
         _origin = originOverride ?? BaseUrl;
+        _createSibling = (_, agent) => new ClaudeApi(httpClient, agent, originOverride);
     }
 
     /// <summary>
@@ -219,15 +232,27 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         return orgs ?? new List<Organization>();
     }
 
+    /// <summary>
+    /// A second transport for asking about one session, on a cookie jar that holds nothing else.
+    /// Whatever the user does to the shared jar meanwhile cannot reach it, and cookies claude.ai
+    /// sends back to it cannot reach the shared jar. The caller disposes it.
+    /// </summary>
+    private ClaudeApi ForSession(string sessionKey, string? cookieHeader, string? userAgent) =>
+        _createSibling(
+            AccountStore.CreateCookieJar(sessionKey, cookieHeader),
+            string.IsNullOrEmpty(userAgent) ? _userAgent : userAgent);
+
     /// <inheritdoc />
-    public async Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+    public async Task<string?> GetAccountEmailAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
         // Every failure reads as "no address". A sign-in that worked must never be turned into a
         // failure by a lookup whose only job is to put a nicer label on the account row - including
         // a Cloudflare block, which is why this never touches the poll path's block counter.
         try
         {
-            var bytes = await SendRawAsync("/api/account", throwOnAuth: false, cancellationToken).ConfigureAwait(false);
+            using var session = ForSession(sessionKey, cookieHeader, userAgent);
+            var bytes = await session.SendRawAsync("/api/account", throwOnAuth: false, cancellationToken).ConfigureAwait(false);
             if (bytes is not { Length: > 0 })
             {
                 return null;

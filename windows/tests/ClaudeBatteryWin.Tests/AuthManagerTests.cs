@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using Xunit;
@@ -148,7 +149,11 @@ public sealed class AuthManagerTests : IDisposable
         // is OrgDiscovery (the gate never completes on its own - the close below must cancel it).
         Assert.Equal(LoginStateKind.OrgDiscovery, manager.LoginState.Kind);
 
-        // User closes the window mid-discovery.
+        // User closes the window mid-discovery. Putting the active account's User-Agent back replaces
+        // the transport, which breaks whatever still runs on it. By then the lookup must already be
+        // cancelled, or a sign-in the user walked away from ends as a connection error.
+        manager.OnTransportUserAgent =
+            _ => api.OrganizationsGate.TrySetException(new HttpRequestException("transport replaced"));
         web.RaiseClosed();
 
         Assert.Equal(LoginStateKind.Idle, manager.LoginState.Kind);
@@ -736,7 +741,8 @@ internal sealed class FakeClaudeApi : IClaudeApi
 
     public int AccountEmailCalls { get; private set; }
 
-    public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+    public Task<string?> GetAccountEmailAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
         AccountEmailCalls++;
         if (AccountEmailThrows is not null)

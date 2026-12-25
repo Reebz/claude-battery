@@ -68,13 +68,14 @@ it, and the commit that closed it. This section lists only what CI can never set
 Verified in the field or on CI:
 
 - The app builds, tests, and launches on the runner, and has shipped to a beta tester.
-- Cookie replay works. A `SocketsHttpHandler` seeded with WebView2-captured cookies and the matched
-  user agent polls `/api/organizations/{org}/usage` without a Cloudflare 403, which was the port's
-  biggest open risk. The `IClaudeApi` / `SwappableClaudeApi` seam that would have let polling move
-  inside WebView2 stays in place but is not needed.
 
 Field-gated, and written down as unverified rather than assumed fixed:
 
+- **Whether claude.ai answers the app's own requests.** Nobody has confirmed a saved account or a
+  usage number on a real Windows PC. The app sends its requests from a `SocketsHttpHandler` with the
+  sign-in window's cookies and user agent, and Cloudflare can still refuse them with a 403, because
+  it also judges the connection itself. This is the port's biggest open risk. If it happens, polling
+  has to move inside WebView2, and the `IClaudeApi` / `SwappableClaudeApi` seam is there for that.
 - **Anything judged by eye on a real Windows screen.** Tray icon legibility in the live notification
   area, flyout layout at non-integer DPI scales, and Fluent theming against a real desktop.
 - **A real sign-in against claude.ai.** The login state machine is driven by `ILoginWebView` fakes in

@@ -65,8 +65,9 @@ public sealed class SwappableClaudeApi : IClaudeApi, IDisposable
     public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
         => Current.GetCreditsAsync(organizationId, cancellationToken);
 
-    public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
-        => Current.GetAccountEmailAsync(cancellationToken);
+    public Task<string?> GetAccountEmailAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
+        => Current.GetAccountEmailAsync(sessionKey, cookieHeader, userAgent, cancellationToken);
 
     public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
         => Current.GetOrganizationsAsync(cancellationToken);
