@@ -234,8 +234,7 @@ public class SessionConversionTests
         var tooltip = App.BuildTooltip(reading, "");
         var card = BuildSessionCard(reading);
         var trayState = (TrayRenderState.Battery)TrayRenderState.Resolve(
-            isAuthenticated: true, serviceReady: true, authFailed: false,
-            latestUsage: reading, consecutiveFailures: 0, isStale: false);
+            isAuthenticated: true, serviceReady: true, refusal: null, latestUsage: reading, isFailing: false);
 
         Assert.Contains("Session 76%", tooltip, StringComparison.Ordinal);
         Assert.Equal("76%", card.PercentLabel);

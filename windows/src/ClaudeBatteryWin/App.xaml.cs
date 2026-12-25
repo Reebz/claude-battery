@@ -418,6 +418,10 @@ public partial class App : Application
         _flyoutViewModel.SwitchAccountRequested += id => _accountStore?.SwitchTo(id);
         // Renaming from the panel writes through the same store call Settings uses (R36).
         _flyoutViewModel.RenameAccountRequested += (id, name) => _accountStore?.UpdateNickname(id, name);
+        // The failure card: retry now, or sign in again. HandleResume restarts polling with the one-shot
+        // no-network grace and is a no-op when auth has failed or nothing is being polled.
+        _flyoutViewModel.RetryRequested += () => _usageService?.HandleResume();
+        _flyoutViewModel.SignInRequested += BeginLogin;
     }
 
     /// <summary>
@@ -927,10 +931,10 @@ public partial class App : Application
 
     /// <summary>
     /// Map the polling/auth state to the tray render branch. The branch logic lives in the pure,
-    /// unit-tested <see cref="TrayRenderState.Resolve"/>: auth-failed -> faded "!"; an account with a
-    /// usable snapshot -> the battery (even when stale, matching the flyout, issue #9); no account ->
-    /// the hollow outline; with no snapshot, repeated hard failures -> "!", a sustained stale window
-    /// -> "...", an in-flight first poll -> a solid "...".
+    /// unit-tested <see cref="TrayRenderState.Resolve"/>: a refusal the user has to act on -> faded "!";
+    /// an account with a usable snapshot -> the battery (even when old, matching the flyout, issue #9);
+    /// no account -> the hollow outline; with no snapshot, a failure -> "!", an in-flight first poll ->
+    /// a solid "...".
     /// </summary>
     private TrayRenderState ResolveTrayState()
     {
@@ -940,10 +944,9 @@ public partial class App : Application
         return TrayRenderState.Resolve(
             isAuthenticated: store?.IsAuthenticated ?? false,
             serviceReady: svc is not null,
-            authFailed: svc?.AuthFailed ?? false,
+            refusal: svc?.Refusal,
             latestUsage: svc?.LatestReading,
-            consecutiveFailures: svc?.ConsecutiveFailures ?? 0,
-            isStale: svc?.IsStale ?? true);
+            isFailing: svc?.IsFailing ?? false);
     }
 
     // ============================================================================================
@@ -1005,15 +1008,10 @@ public partial class App : Application
     private void WireFlyoutInteractions(FlyoutWindow flyout)
     {
         HookButton(flyout, "SignInButton", BeginLogin);
-        HookButton(flyout, "ReauthButton", BeginLogin);
         HookButton(flyout, "ReauthSecurityButton", BeginLogin);
         HookButton(flyout, "AddAccountLinkButton", BeginLogin);
         HookButton(flyout, "LoginErrorTryAgainButton", () => _authManager?.RetryLogin());
         HookButton(flyout, "UpdateLinkButton", () => _ = ApplyUpdateAsync());
-        // Error panel: sign in again, or retry now. HandleResume restarts polling with the one-shot
-        // no-network grace and is a no-op when auth has failed or nothing is being polled.
-        HookButton(flyout, "ErrorSignInButton", BeginLogin);
-        HookButton(flyout, "ErrorRetryButton", () => _usageService?.HandleResume());
     }
 
     /// <summary>
@@ -1066,8 +1064,8 @@ public partial class App : Application
             if (svc is not null)
             {
                 _flyoutViewModel.LatestReading = svc.LatestReading;
-                _flyoutViewModel.AuthFailed = svc.AuthFailed;
-                _flyoutViewModel.ConsecutiveFailures = svc.ConsecutiveFailures;
+                _flyoutViewModel.Refusal = svc.Refusal;
+                _flyoutViewModel.IsFailing = svc.IsFailing;
                 _flyoutViewModel.LastSuccessfulFetch = svc.LastSuccessfulFetch;
             }
 

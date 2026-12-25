@@ -17,8 +17,8 @@ namespace ClaudeBatteryWin.Icons;
 /// point canvas to the cell the shell actually gives us.
 ///
 /// The status states carry the Mac's glyphs so they can be told apart: "!" at half strength for an
-/// expired session or repeated failures, "..." at half strength for stale, "..." at full strength
-/// for loading, and no glyph for signed out. The Mac draws the glyph to the right of the rings on a
+/// account that claude.ai refuses or cannot be reached for, "..." at full strength for loading, and no
+/// glyph for signed out. The Mac draws the glyph to the right of the rings on a
 /// wider canvas; the tray cell is square, so here it sits centred over the empty rings, the same way
 /// the Stacked Bars style centres it over its hollow bar.
 /// </summary>
@@ -76,7 +76,6 @@ public sealed class DualArcGaugeRenderer : ITrayIconRenderer
             TrayRenderState.Unauthenticated => MakeEmptyBitmap(baseColor, size),
             TrayRenderState.AuthFailed => MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusError => MakeStatusBitmap("!", baseColor, 0.5, size),
-            TrayRenderState.StatusStale => MakeStatusBitmap("...", baseColor, 0.5, size),
             TrayRenderState.StatusLoading => MakeStatusBitmap("...", baseColor, 1.0, size),
             _ => throw new ArgumentOutOfRangeException(nameof(state)),
         };

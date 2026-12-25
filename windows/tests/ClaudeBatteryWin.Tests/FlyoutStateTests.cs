@@ -1,5 +1,6 @@
 using System.IO;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.ViewModels;
 using ClaudeBatteryWin.Views;
 using Xunit;
@@ -9,7 +10,7 @@ namespace ClaudeBatteryWin.Tests;
 /// <summary>
 /// Behavioral tests for U10 <see cref="FlyoutViewModel"/> and the pure placement math
 /// <see cref="FlyoutPlacement"/>. These are state-machine/arithmetic tests against the view-model
-/// and the placement function, NOT rendered-visual assertions: the eight content states resolve for
+/// and the placement function, NOT rendered-visual assertions: the content states resolve for
 /// their inputs, the Models card is omitted (and Resets spans full width) with no per-model limits,
 /// the credits row colors by the spend scale with a right-pinned balance, and a secondary-monitor /
 /// different-DPI placement lands inside that monitor's work area. The live DynamicResource re-theme
@@ -32,7 +33,7 @@ public class FlyoutStateTests
         ModelUsages = models,
     };
 
-    // MARK: - The eight content states resolve in the Mac cascade order
+    // MARK: - The content states resolve in the Mac cascade order
 
     [Theory]
     [InlineData(LoginStateKind.SigningIn)]
@@ -44,24 +45,24 @@ public class FlyoutStateTests
         // ResolveState must show the signing-in panel for ALL four login-in-progress kinds, matching
         // SuppressDismissOnDeactivate - otherwise the flyout suppresses its deactivate-dismissal during
         // org-discovery/picker while rendering a non-signing-in panel (the review-caught drift fix).
-        // Inputs are deliberately authenticated-with-snapshot + authFailed so a regression to the old
+        // Inputs are deliberately authenticated-with-snapshot + failing so a regression to the old
         // SigningIn-only mapping falls through to Authenticated and fails this for the other three kinds.
         Assert.Equal(FlyoutContentState.SigningIn,
-            FlyoutViewModel.ResolveState(new LoginState(kind), isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: true, consecutiveFailures: 99));
+            FlyoutViewModel.ResolveState(new LoginState(kind), isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: true));
     }
 
     [Fact]
     public void State_LoginError_WhenLoginStateIsError()
     {
         Assert.Equal(FlyoutContentState.LoginError,
-            FlyoutViewModel.ResolveState(LoginState.ErrorWith("nope"), isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: false, consecutiveFailures: 0));
+            FlyoutViewModel.ResolveState(LoginState.ErrorWith("nope"), isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: false));
     }
 
     [Fact]
     public void State_Unauthenticated_WhenNoActiveAccount()
     {
         Assert.Equal(FlyoutContentState.Unauthenticated,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null, authFailed: false, consecutiveFailures: 0));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null, isFailing: false));
     }
 
     // MARK: - ReauthRequired (DPAPI drop) is distinct from a plain signed-out user (U6/R4)
@@ -71,7 +72,7 @@ public class FlyoutStateTests
     {
         Assert.Equal(FlyoutContentState.ReauthRequired,
             FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null,
-                authFailed: false, consecutiveFailures: 0, securityDataUnreadable: true));
+                isFailing: false, securityDataUnreadable: true));
     }
 
     [Fact]
@@ -81,7 +82,7 @@ public class FlyoutStateTests
         // only the securityDataUnreadable flag differs.
         Assert.Equal(FlyoutContentState.Unauthenticated,
             FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null,
-                authFailed: false, consecutiveFailures: 0, securityDataUnreadable: false));
+                isFailing: false, securityDataUnreadable: false));
     }
 
     [Fact]
@@ -91,7 +92,7 @@ public class FlyoutStateTests
         // signed in normally; the ReauthRequired surface must NOT show (the guard is !isAuthenticated).
         Assert.Equal(FlyoutContentState.Authenticated,
             FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(),
-                authFailed: false, consecutiveFailures: 0, securityDataUnreadable: true));
+                isFailing: false, securityDataUnreadable: true));
     }
 
     [Fact]
@@ -113,36 +114,59 @@ public class FlyoutStateTests
     public void State_Authenticated_WhenSnapshotPresent()
     {
         Assert.Equal(FlyoutContentState.Authenticated,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: false, consecutiveFailures: 0));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: false));
     }
 
     [Fact]
-    public void State_Authenticated_WinsOverAuthFailed_WhenBothSet()
+    public void State_Authenticated_WinsOverAFailure_WhileThereAreNumbersToShow()
     {
-        // The Mac shows the last good usage even if a later poll set authFailed but usage is non-null.
         Assert.Equal(FlyoutContentState.Authenticated,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: true, consecutiveFailures: 20));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: true));
     }
 
     [Fact]
-    public void State_AuthFailed_WhenAuthFailedAndNoSnapshot()
+    public void State_Failed_WhenSomethingFailedAndThereIsNoSnapshot()
     {
-        Assert.Equal(FlyoutContentState.AuthFailed,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, authFailed: true, consecutiveFailures: 1));
+        Assert.Equal(FlyoutContentState.Failed,
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, isFailing: true));
     }
 
     [Fact]
-    public void State_Error_WhenTenFailuresAndNoSnapshot()
-    {
-        Assert.Equal(FlyoutContentState.Error,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, authFailed: false, consecutiveFailures: 10));
-    }
-
-    [Fact]
-    public void State_Loading_WhenAuthedNoSnapshotFewFailures()
+    public void State_Loading_WhenAuthedNoSnapshotAndNothingFailedYet()
     {
         Assert.Equal(FlyoutContentState.Loading,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, authFailed: false, consecutiveFailures: 3));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, isFailing: false));
+    }
+
+    [Theory]
+    [InlineData(true, FlyoutContentState.SigningIn)]
+    [InlineData(false, FlyoutContentState.Unauthenticated)]
+    public void AFailureCard_IsNotShownDuringASignInOrWithoutAnAccount(bool isAuthenticated, FlyoutContentState expected)
+    {
+        var vm = new FlyoutViewModel(() => Now)
+        {
+            IsAuthenticated = isAuthenticated,
+            Refusal = AuthFailureKind.Session,
+            IsFailing = true,
+            LoginState = isAuthenticated ? LoginState.SigningIn : LoginState.Idle,
+        };
+
+        Assert.Equal(expected, vm.State);
+        Assert.False(vm.HasFailureCard);
+    }
+
+    [Fact]
+    public void TheFailureCardsButtons_AskForARetryAndForASignIn()
+    {
+        var vm = new FlyoutViewModel(() => Now);
+        var asked = new List<string>();
+        vm.RetryRequested += () => asked.Add("retry");
+        vm.SignInRequested += () => asked.Add("sign in");
+
+        vm.RetryCommand.Execute(null);
+        vm.SignInCommand.Execute(null);
+
+        Assert.Equal(new[] { "retry", "sign in" }, asked);
     }
 
     [Fact]
@@ -676,15 +700,6 @@ public class FlyoutStateTests
     // MARK: - Source-scan contracts for the flyout XAML / code-behind (no WPF host needed)
 
     [Fact]
-    public void FlyoutXaml_ErrorPanel_HasSignInAndRetryButtons()
-    {
-        // The error card must not be a dead end: App.WireFlyoutInteractions hooks these by x:Name.
-        var xaml = File.ReadAllText(Path.Combine(FindSourceDir(), "Views", "FlyoutWindow.xaml"));
-        Assert.Contains("x:Name=\"ErrorSignInButton\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("x:Name=\"ErrorRetryButton\"", xaml, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void FlyoutXaml_BarFills_DoNotUseHardCodedTrackWidths()
     {
         // Every fill is a fraction of its track's ActualWidth (PercentOfWidth MultiBinding); a literal
@@ -846,7 +861,7 @@ public class FlyoutStateTests
         using (vm.SuspendRefresh())
         {
             vm.IsAuthenticated = true;
-            vm.ConsecutiveFailures = 4;
+            vm.IsFailing = true;
             vm.CanAddAccount = false;
             vm.AvailableUpdateVersion = "1.51";
         }
@@ -862,7 +877,7 @@ public class FlyoutStateTests
         vm.PropertyChanged += (_, e) => { if (string.IsNullOrEmpty(e.PropertyName)) reevaluations++; };
 
         vm.IsAuthenticated = true;
-        vm.ConsecutiveFailures = 4;
+        vm.IsFailing = true;
         vm.CanAddAccount = false;
 
         Assert.Equal(3, reevaluations); // baseline contrast: three changing setters -> three re-evals

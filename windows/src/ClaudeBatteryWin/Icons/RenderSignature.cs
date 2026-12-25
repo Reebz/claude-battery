@@ -14,7 +14,7 @@ namespace ClaudeBatteryWin.Icons;
 /// </summary>
 internal readonly struct RenderSignature : IEquatable<RenderSignature>
 {
-    // 0 unauth, 1 authFailed, 2 statusError, 3 statusStale, 4 statusLoading, 5 battery.
+    // 0 unauth, 1 authFailed, 2 statusError, 4 statusLoading, 5 battery.
     private readonly int _branch;
     private readonly int _sessionPercent;
     private readonly int _weeklyPercent;
@@ -37,7 +37,6 @@ internal readonly struct RenderSignature : IEquatable<RenderSignature>
             TrayRenderState.Unauthenticated => new RenderSignature(0, 0, 0, theme, size),
             TrayRenderState.AuthFailed => new RenderSignature(1, 0, 0, theme, size),
             TrayRenderState.StatusError => new RenderSignature(2, 0, 0, theme, size),
-            TrayRenderState.StatusStale => new RenderSignature(3, 0, 0, theme, size),
             TrayRenderState.StatusLoading => new RenderSignature(4, 0, 0, theme, size),
             TrayRenderState.Battery battery => new RenderSignature(
                 5,

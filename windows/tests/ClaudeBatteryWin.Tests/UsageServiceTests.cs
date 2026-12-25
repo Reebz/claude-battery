@@ -2,6 +2,7 @@ using System.IO;
 using System.Net;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
+using ClaudeBatteryWin.ViewModels;
 using Xunit;
 
 namespace ClaudeBatteryWin.Tests;
@@ -147,24 +148,6 @@ public sealed class UsageServiceTests : IDisposable
         Assert.Equal(0, service.ConsecutiveFailures);
         Assert.False(service.AuthFailed);
         Assert.Equal(clock.Now, service.LastSuccessfulFetch);
-    }
-
-    [Fact]
-    public async Task IsStale_TrueBeforeFetch_FalseRightAfter_TrueAfter660s()
-    {
-        var clock = new FakeClock();
-        var net = new FakeNetwork { IsAvailable = true };
-        var api = new FakeApi();
-
-        using var service = new UsageService(api, net, clock);
-        Assert.True(service.IsStale); // never fetched
-
-        service.StartPolling(Org);
-        await service.PollUsageAsync(CancellationToken.None);
-        Assert.False(service.IsStale);
-
-        clock.Advance(TimeSpan.FromSeconds(661));
-        Assert.True(service.IsStale);
     }
 
     // MARK: - Connectivity gate
@@ -646,6 +629,58 @@ public sealed class UsageServiceTests : IDisposable
     }
 
     [Theory]
+    // answer, what the organization is, a reading from before, the card, whether it offers to try again
+    // and to sign in, icon
+    [InlineData("region block", "plan", true, Region, true, false, "battery")]
+    [InlineData("region block", "plan", false, Region, true, false, "!")]
+    [InlineData("Cloudflare check", "plan", true, Blocked, true, true, "battery")]
+    [InlineData("Cloudflare check", "plan", false, Blocked, true, true, "!")]
+    [InlineData("403", "API", true, NoPlan, false, true, "!")]
+    [InlineData("403", "API", false, NoPlan, false, true, "!")]
+    [InlineData("403", "plan", true, Expired, false, true, "!")]
+    [InlineData("401", "plan", false, Expired, false, true, "!")]
+    [InlineData("404 not_found_error", "plan", true, NotVisible, false, true, "!")]
+    [InlineData("404 not_found_error", "plan", false, NotVisible, false, true, "!")]
+    [InlineData("500", "plan", true, null, false, false, "battery")]
+    [InlineData("500", "plan", false, Unreachable, true, false, "!")]
+    [InlineData("200 web page", "plan", false, Unreachable, true, false, "!")]
+    [InlineData("no connection", "plan", true, null, false, false, "battery")]
+    [InlineData("no connection", "plan", false, Unreachable, true, false, "!")]
+    public async Task EachFailedAnswer_ShowsItsCardAndItsIcon(
+        string answer, string organization, bool afterAReading, string? card, bool offersRetry, bool offersSignIn, string icon)
+    {
+        var rig = Launch(Alice(organization == "API" ? ApiOnly : Plan));
+        if (afterAReading)
+        {
+            await rig.RunScheduledPollAsync();
+        }
+
+        AnswerUsageWith(rig, answer);
+        await rig.RunScheduledPollAsync();
+
+        var panel = rig.Panel();
+        Assert.Equal(card, CardOn(panel));
+        Assert.Equal(card is not null, panel.HasFailureCard);
+        Assert.Equal((offersRetry, offersSignIn), (panel.FailureCard?.CanRetry == true, panel.FailureCard?.CanSignIn == true));
+        // The card stands above the numbers while there are any, and alone when there are none.
+        Assert.Equal(
+            rig.Usage.LatestReading is null ? FlyoutContentState.Failed : FlyoutContentState.Authenticated, panel.State);
+        Assert.Equal(icon, rig.Icon());
+    }
+
+    private const string Region = "Claude isn't available in your region / Check your VPN. Retrying automatically.";
+    private const string Blocked = "Claude is blocking this connection / This can happen on a VPN or shared network.";
+    private const string NoPlan = "This organization has no plan usage / "
+        + "It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings.";
+    private const string Expired = "Session expired / Please sign in again to continue.";
+    private const string NotVisible = "This sign-in can no longer see this organization / "
+        + "Sign in again if you still belong to it, or remove this account in Settings.";
+    private const string Unreachable = "Unable to reach Claude / Check your connection. Retrying automatically.";
+
+    private static string? CardOn(FlyoutViewModel panel) =>
+        panel.FailureCard is { } card ? $"{card.Title} / {card.Message}" : null;
+
+    [Theory]
     [InlineData("API", null, AuthFailureKind.NoPlanUsage)]
     [InlineData("plan", null, AuthFailureKind.Session)]
     [InlineData("API", "403", AuthFailureKind.Session)]
@@ -765,6 +800,16 @@ public sealed class UsageServiceTests : IDisposable
         }
 
         Assert.Equal(reason, rig.Usage.Refusal);
+        // Above the numbers, which stay unless another account was opened.
+        Assert.Equal(
+            reason switch
+            {
+                AuthFailureKind.RegionUnavailable => Region,
+                AuthFailureKind.CloudflareBlock => Blocked,
+                _ => null,
+            },
+            CardOn(rig.Panel()));
+        Assert.Equal(next == "a switch", rig.Usage.LatestReading is null);
     }
 
     [Theory]
@@ -783,6 +828,12 @@ public sealed class UsageServiceTests : IDisposable
 
         Assert.Equal((reason, true, 0), (rig.Usage.Refusal, rig.Usage.IsFailing, rig.Usage.ConsecutiveFailures));
         Assert.Equal(1, published);
+        Assert.Equal((FlyoutContentState.Failed, "!"), (rig.Panel().State, rig.Icon()));
+
+        AnswerUsageWith(rig, null);
+        await rig.RunScheduledPollAsync();
+        Assert.Equal((FlyoutContentState.Authenticated, "battery"), (rig.Panel().State, rig.Icon()));
+        Assert.False(rig.Panel().HasFailureCard);
     }
 
     [Theory]
@@ -802,12 +853,14 @@ public sealed class UsageServiceTests : IDisposable
 
         AnswerUsageWith(rig, answer);
         rig.Store.SwitchTo(rig.Store.ActiveAccountId!.Value);
-        Assert.True(rig.Usage.AuthFailed); // while it is asked about, too
+        Assert.Equal(Expired, CardOn(rig.Panel())); // while it is asked about, too
         var asked = rig.Server.Requests.Count;
         await rig.RunScheduledPollAsync();
 
         Assert.Equal(asked + 1, rig.Server.Requests.Count);
         Assert.True(rig.Usage.AuthFailed);
+        Assert.Equal((Expired, "!"), (CardOn(rig.Panel()), rig.Icon()));
+        Assert.True(rig.Panel().FailureCard!.CanSignIn);
         Assert.False(rig.IsPollScheduled);
     }
 
@@ -880,41 +933,53 @@ public sealed class UsageServiceTests : IDisposable
         Assert.Equal(asked + 1, rig.Server.Requests.Count); // it is on its way
         Assert.False(poll.IsCompleted);
         Assert.Equal((null, false), (rig.Usage.Refusal, rig.Usage.IsFailing));
+        Assert.Equal((FlyoutContentState.Loading, "..."), (rig.Panel().State, rig.Icon()));
 
         answer.SetResult();
         await poll;
-        Assert.True(rig.Usage.IsFailing);
+        Assert.Equal((FlyoutContentState.Failed, "!"), (rig.Panel().State, rig.Icon()));
     }
 
     [Fact]
-    public async Task WithNoNetwork_TheSecondSkippedPollInARowIsAFailure_AndTheFirstIsNot()
+    public async Task WithNoNetwork_TheSecondSkippedPollIsAFailure_AndTheFirstIsNot()
     {
         // Right after Windows starts the adapter is often a few seconds late.
         var rig = Launch(Alice(Plan));
         var published = 0;
         rig.Usage.StateChanged += (_, _) => published++;
-
         rig.Network.IsAvailable = false;
-        await rig.RunScheduledPollAsync();
-        Assert.Equal((false, 0), (rig.Usage.IsFailing, published));
 
-        // A poll that got through in between starts the count again.
-        rig.Network.IsAvailable = true;
         await rig.RunScheduledPollAsync();
-        rig.Network.IsAvailable = false;
-        published = 0;
-        await rig.RunScheduledPollAsync();
-        Assert.Equal((false, 0), (rig.Usage.IsFailing, published));
+        Assert.Equal((FlyoutContentState.Loading, "...", 0), (rig.Panel().State, rig.Icon(), published));
 
         await rig.RunScheduledPollAsync();
         await rig.RunScheduledPollAsync();
-        Assert.Equal((true, 1), (rig.Usage.IsFailing, published));
+        Assert.Equal((Unreachable, "!", 1), (CardOn(rig.Panel()), rig.Icon(), published));
         Assert.Equal(0, rig.Usage.ConsecutiveFailures); // the wait does not grow for this
-        Assert.NotNull(rig.Usage.LatestReading);
+        Assert.Empty(rig.Server.Requests);
 
         rig.Network.IsAvailable = true;
         await rig.RunScheduledPollAsync();
-        Assert.False(rig.Usage.IsFailing);
+        Assert.Equal((FlyoutContentState.Authenticated, "battery"), (rig.Panel().State, rig.Icon()));
+    }
+
+    [Fact]
+    public async Task SkippedPollsAreCountedInARow_AndAReadingStaysOnScreenThroughThem()
+    {
+        var rig = Launch(Alice(Plan));
+        rig.Network.IsAvailable = false;
+        await rig.RunScheduledPollAsync();
+        rig.Network.IsAvailable = true;
+        await rig.RunScheduledPollAsync();
+        rig.Network.IsAvailable = false;
+
+        await rig.RunScheduledPollAsync();
+        Assert.False(rig.Usage.IsFailing); // the first since a poll got through
+
+        await rig.RunScheduledPollAsync();
+        Assert.True(rig.Usage.IsFailing);
+        Assert.Equal((FlyoutContentState.Authenticated, "battery"), (rig.Panel().State, rig.Icon()));
+        Assert.False(rig.Panel().HasFailureCard);
     }
 
     // MARK: - Credits degradation

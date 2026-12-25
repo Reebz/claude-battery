@@ -9,7 +9,7 @@ namespace ClaudeBatteryWin.Services;
 /// <summary>
 /// Background usage polling with exponential backoff, tolerant parsing, and Windows-correct
 /// failure classification. Mirrors the Mac <c>UsageService</c> (Services/UsageService.swift):
-/// same backoff constants, same stale threshold, same task-chaining restart model, same
+/// same backoff constants, same task-chaining restart model, same
 /// auth-failure semantics.
 ///
 /// Windows-specific deltas from the Mac (the platform reasons each one is here):
@@ -41,7 +41,6 @@ public sealed class UsageService : IDisposable
     private static class Constants
     {
         // Verbatim from the Mac Services/UsageService.swift Constants enum.
-        public const double StaleThresholdSeconds = 660;
         public const double BaseInterval = 120;
         public const double BackoffInterval1 = 300;
         public const double BackoffInterval2 = 600;
@@ -216,17 +215,6 @@ public sealed class UsageService : IDisposable
     /// Raised when a poll surfaces a 401/403, mirroring the Mac <c>onAuthFailure</c> callback so
     /// the auth layer can offer re-login.
     public event EventHandler? AuthFailureDetected;
-
-    /// True when the last successful fetch is older than the stale threshold (or never happened).
-    public bool IsStale
-    {
-        get
-        {
-            var last = LastSuccessfulFetch;
-            if (last is null) return true;
-            return (_clock.Now - last.Value).TotalSeconds > Constants.StaleThresholdSeconds;
-        }
-    }
 
     /// Current poll interval in seconds, stepped by the consecutive-failure count. Mirrors the
     /// Mac <c>pollInterval</c> exactly: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800.

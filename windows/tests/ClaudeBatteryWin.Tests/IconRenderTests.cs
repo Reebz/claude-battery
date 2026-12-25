@@ -37,7 +37,6 @@ public class IconRenderTests
         yield return ("unauthenticated", new TrayRenderState.Unauthenticated());
         yield return ("authfailed", new TrayRenderState.AuthFailed());
         yield return ("statuserror", new TrayRenderState.StatusError());
-        yield return ("statusstale", new TrayRenderState.StatusStale());
         yield return ("statusloading", new TrayRenderState.StatusLoading());
     }
 
@@ -213,13 +212,11 @@ public class IconRenderTests
         using Bitmap? unauth = renderer.Render(new TrayRenderState.Unauthenticated(), ThemeBucket.Dark, "");
         using Bitmap? authFailed = renderer.Render(new TrayRenderState.AuthFailed(), ThemeBucket.Dark, "");
         using Bitmap? error = renderer.Render(new TrayRenderState.StatusError(), ThemeBucket.Light, "");
-        using Bitmap? stale = renderer.Render(new TrayRenderState.StatusStale(), ThemeBucket.Light, "");
         using Bitmap? loading = renderer.Render(new TrayRenderState.StatusLoading(), ThemeBucket.Dark, "");
 
         Assert.NotNull(unauth);
         Assert.NotNull(authFailed);
         Assert.NotNull(error);
-        Assert.NotNull(stale);
         Assert.NotNull(loading);
     }
 
@@ -236,7 +233,6 @@ public class IconRenderTests
             new TrayRenderState.Unauthenticated(),
             new TrayRenderState.AuthFailed(),
             new TrayRenderState.StatusError(),
-            new TrayRenderState.StatusStale(),
             new TrayRenderState.StatusLoading(),
         };
 
@@ -576,7 +572,7 @@ public class IconRenderTests
     {
         // Every status state used to draw the same two faint rings, so an expired session gave no
         // cue in the tray. They now carry the Mac's glyphs: "!" faded for auth failed and error,
-        // "..." faded for stale, "..." solid for loading, none for signed out.
+        // "..." for loading, none for signed out.
         string Hash(TrayRenderState state)
         {
             using var renderer = new DualArcGaugeRenderer(); // fresh: the signature cache must not suppress
@@ -588,7 +584,6 @@ public class IconRenderTests
         string unauth = Hash(new TrayRenderState.Unauthenticated());
         string authFailed = Hash(new TrayRenderState.AuthFailed());
         string error = Hash(new TrayRenderState.StatusError());
-        string stale = Hash(new TrayRenderState.StatusStale());
         string loading = Hash(new TrayRenderState.StatusLoading());
 
         // The ones that need the user's attention differ from the ones that do not.
@@ -597,11 +592,7 @@ public class IconRenderTests
         Assert.NotEqual(unauth, error);
         Assert.NotEqual(loading, error);
 
-        // Stale and loading differ from each other and from signed out.
-        Assert.NotEqual(stale, loading);
-        Assert.NotEqual(unauth, stale);
         Assert.NotEqual(unauth, loading);
-        Assert.NotEqual(stale, authFailed);
     }
 
     [Theory]

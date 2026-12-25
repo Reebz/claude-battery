@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Xunit;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.ViewModels;
 using ClaudeBatteryWin.Views;
 using ShapePath = System.Windows.Shapes.Path;
@@ -241,6 +242,83 @@ public class FlyoutSnapshotSpikeTests
         Assert.True(
             HasNonUniformPixels(target),
             $"the panel rendered as one flat colour at {scale:0.#}x scale; apply the KD12 fallback.");
+    }
+
+    /// <summary>
+    /// The failure card where the user meets it: above the numbers while there are any, and alone when
+    /// there are none. The pictures show how its longer texts wrap.
+    /// </summary>
+    [WpfTheory]
+    [InlineData("region", AuthFailureKind.RegionUnavailable, true, "Retry Now")]
+    [InlineData("blocked", AuthFailureKind.CloudflareBlock, false, "Retry Now, Sign In Again")]
+    [InlineData("no-plan", AuthFailureKind.NoPlanUsage, true, "Sign In Again")]
+    [InlineData("expired", AuthFailureKind.Session, false, "Sign In Again")]
+    [InlineData("not-visible", AuthFailureKind.OrganizationNotVisible, false, "Sign In Again")]
+    [InlineData("unreachable", null, false, "Retry Now")]
+    public void FailureCard_IsDrawnWithItsTextAndButtonsThatWork(
+        string name, AuthFailureKind? refusal, bool aboveNumbers, string buttons)
+    {
+        EnableHeadlessRendering();
+        EnsureApplication();
+
+        var vm = BusyPanelViewModel();
+        vm.Refusal = refusal;
+        vm.IsFailing = true;
+        if (!aboveNumbers)
+        {
+            vm.LatestReading = null;
+        }
+        var asked = new List<string>();
+        vm.RetryRequested += () => asked.Add("Retry Now");
+        vm.SignInRequested += () => asked.Add("Sign In Again");
+
+        var window = new FlyoutWindow { DataContext = vm };
+        var root = (FrameworkElement)window.Content;
+        // Twice, for the reason given above.
+        for (var pass = 0; pass < 2; pass++)
+        {
+            root.Measure(new Size(300, double.PositiveInfinity));
+            root.Arrange(new Rect(new Size(300, root.DesiredSize.Height)));
+            root.UpdateLayout();
+        }
+        var picture = new RenderTargetBitmap(300, (int)Math.Ceiling(root.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+        picture.Render(root);
+        SavePng(picture, $"flyout-failure-{name}");
+
+        var texts = Drawn<TextBlock>(root).ToList();
+        var title = Assert.Single(texts, t => t.Text == vm.FailureCard!.Title);
+        Assert.Single(texts, t => t.Text == vm.FailureCard!.Message);
+        var dial = texts.SingleOrDefault(t => t.Text == "Session");
+        Assert.Equal(aboveNumbers, dial is not null);
+        if (dial is not null)
+        {
+            Assert.True(title.TranslatePoint(default, root).Y < dial.TranslatePoint(default, root).Y);
+        }
+
+        var shown = Drawn<Button>(root).Where(b => b.Content is "Retry Now" or "Sign In Again").ToList();
+        Assert.Equal(buttons, string.Join(", ", shown.Select(b => b.Content)));
+        shown.ForEach(b => b.Command.Execute(b.CommandParameter));
+        Assert.Equal(buttons, string.Join(", ", asked));
+    }
+
+    /// The elements of one kind that are laid out, without those inside a collapsed panel.
+    private static IEnumerable<T> Drawn<T>(DependencyObject parent) where T : UIElement
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            if (VisualTreeHelper.GetChild(parent, i) is not UIElement { Visibility: Visibility.Visible } child)
+            {
+                continue;
+            }
+            if (child is T found)
+            {
+                yield return found;
+            }
+            foreach (var nested in Drawn<T>(child))
+            {
+                yield return nested;
+            }
+        }
     }
 
     /// <summary>The window expects an Application instance to resolve its resources through. The

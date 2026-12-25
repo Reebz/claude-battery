@@ -3,6 +3,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 
 namespace ClaudeBatteryWin.Icons;
 
@@ -114,7 +115,9 @@ public abstract record TrayRenderState
     /// <summary>No account yet: hollow battery outline.</summary>
     public sealed record Unauthenticated : TrayRenderState;
 
-    /// <summary>401/403: faded "!" glyph (session expired).</summary>
+    /// <summary>
+    /// claude.ai refuses this account until the user does something about it: faded "!" glyph.
+    /// </summary>
     public sealed record AuthFailed : TrayRenderState;
 
     /// <summary>Usage present: the dual-horizontal battery.</summary>
@@ -127,50 +130,40 @@ public abstract record TrayRenderState
         public UsageSnapshot Usage => Reading.Snapshot;
     }
 
-    /// <summary>Repeated failures with no usable snapshot: faded "!".</summary>
+    /// <summary>Blocked or unreachable, with no usable snapshot: faded "!".</summary>
     public sealed record StatusError : TrayRenderState;
-
-    /// <summary>Stale snapshot: faded "...".</summary>
-    public sealed record StatusStale : TrayRenderState;
 
     /// <summary>Poll in flight, no prior snapshot: solid "...".</summary>
     public sealed record StatusLoading : TrayRenderState;
 
-    // Failure-count thresholds, mirroring UsageService.Constants (StaleFailureThreshold = 3,
-    // ErrorFailureThreshold = 10). Duplicated as literals because those constants are private to the
-    // poller; kept in sync by name.
-    private const int StaleFailureThreshold = 3;
-    private const int ErrorFailureThreshold = 10;
-
     /// <summary>
-    /// Pure mapping from polling/auth state to the tray render branch, mirroring the Mac
-    /// <c>MenuBarController.renderState</c> selection. A PRESENT snapshot always renders the battery,
-    /// even when stale - the open flyout shows the same reading, so staleness alone must never hide a
-    /// known value behind "..." (issue #9). The stale glyph is reached ONLY with no snapshot, after a
-    /// sustained stale window (&gt;=3 hard failures and past the stale threshold), sitting between the
-    /// &gt;=10 error branch and the first-poll loading branch. Extracted from <c>App</c> so the branch
-    /// order is unit-testable.
+    /// Pure mapping from polling/auth state to the tray render branch. A refusal the user has to act on
+    /// shows "!" even while an old reading is kept. Anything else can pass by itself, so a PRESENT
+    /// snapshot renders the battery, however old it is - the open flyout shows the same reading, and a
+    /// known value must never be hidden (issue #9). Extracted from <c>App</c> so the branch order is
+    /// unit-testable.
     /// </summary>
     /// <param name="serviceReady">Whether the polling service exists yet (false very early in startup).</param>
+    /// <param name="refusal">See <see cref="UsageService.Refusal"/>.</param>
+    /// <param name="isFailing">See <see cref="UsageService.IsFailing"/>.</param>
     public static TrayRenderState Resolve(
         bool isAuthenticated,
         bool serviceReady,
-        bool authFailed,
+        AuthFailureKind? refusal,
         UsageReading? latestUsage,
-        int consecutiveFailures,
-        bool isStale)
+        bool isFailing)
     {
         if (!isAuthenticated) return new Unauthenticated();
         if (!serviceReady) return new StatusLoading();
-        if (authFailed) return new AuthFailed();
+        if (refusal is AuthFailureKind.Session or AuthFailureKind.NoPlanUsage or AuthFailureKind.OrganizationNotVisible)
+        {
+            return new AuthFailed();
+        }
 
-        // A known reading always wins, stale or not (matches the flyout and the Mac).
+        // A known reading always wins, however old (matches the flyout and the Mac).
         if (latestUsage is { } reading) return new Battery(reading);
 
-        // No snapshot from here down.
-        if (consecutiveFailures >= ErrorFailureThreshold) return new StatusError();
-        if (consecutiveFailures >= StaleFailureThreshold && isStale) return new StatusStale();
-        return new StatusLoading();
+        return isFailing ? new StatusError() : new StatusLoading();
     }
 }
 
@@ -296,8 +289,6 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
                 MakeStatusBitmap("!", baseColor, 0.5, size),
             TrayRenderState.StatusError =>
                 MakeStatusBitmap("!", baseColor, 0.5, size),
-            TrayRenderState.StatusStale =>
-                MakeStatusBitmap("...", baseColor, 0.5, size),
             TrayRenderState.StatusLoading =>
                 MakeStatusBitmap("...", baseColor, 1.0, size),
             _ => throw new ArgumentOutOfRangeException(nameof(state))

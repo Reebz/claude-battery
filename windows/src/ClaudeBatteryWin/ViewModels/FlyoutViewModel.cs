@@ -5,16 +5,17 @@ using System.Runtime.CompilerServices;
 using System.Windows.Input;
 using ClaudeBatteryWin.Icons;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 
 namespace ClaudeBatteryWin.ViewModels;
 
 /// <summary>
-/// The eight popover content states, in the exact selection order of the Mac
+/// The popover content states, in the selection order of the Mac
 /// <c>UsagePopoverView.body</c> (Views/UsagePopoverView.swift). The view-model resolves one of
 /// these from its inputs every time a source changes; the XAML shows the matching panel. The
 /// FlyoutStateTests assert this resolution (a state-machine table test), never the rendered pixels.
 ///
-/// Order is load-bearing, mirroring the Mac if/else cascade exactly:
+/// Order is load-bearing, mirroring the Mac if/else cascade:
 /// <list type="number">
 ///   <item><see cref="SigningIn"/> -- login state is signing-in.</item>
 ///   <item><see cref="LoginError"/> -- login state is an error (carries <see cref="FlyoutViewModel.LoginErrorMessage"/>).</item>
@@ -23,15 +24,10 @@ namespace ClaudeBatteryWin.ViewModels;
 ///   (DPAPI blob) could not be read (profile copy / SID change); distinct from a plain signed-out
 ///   user so the flyout can say WHY (U6/R4). A Windows-only addition with no Mac analog.</item>
 ///   <item><see cref="Authenticated"/> -- a usable usage snapshot exists.</item>
-///   <item><see cref="AuthFailed"/> -- 401/403 surfaced (session expired).</item>
-///   <item><see cref="Error"/> -- >= 10 consecutive hard failures with no snapshot.</item>
+///   <item><see cref="Failed"/> -- polling failed and there is no snapshot: the
+///   <see cref="FailureCard"/> on its own. The Mac has a branch for each reason here.</item>
 ///   <item><see cref="Loading"/> -- a poll is in flight, no prior snapshot.</item>
 /// </list>
-/// The Mac also distinguishes the login-error card from the failure-error card; that is the
-/// <see cref="LoginError"/> vs <see cref="Error"/> split here. The cascade names the seven Mac
-/// branches (signing-in, login-error, unauthenticated, authenticated, auth-failed, failure-error,
-/// loading -- the "error" the plan lists twice is login-error and failure-error) plus the
-/// Windows-only <see cref="ReauthRequired"/> DPAPI-drop branch.
 /// </summary>
 public enum FlyoutContentState
 {
@@ -40,9 +36,59 @@ public enum FlyoutContentState
     Unauthenticated,
     ReauthRequired,
     Authenticated,
-    AuthFailed,
-    Error,
+    Failed,
     Loading
+}
+
+/// <summary>
+/// Why there is no fresh usage, and what the user can do about it. It stands above the numbers while the
+/// last ones are kept, and alone when there are none.
+/// </summary>
+/// <param name="Icon">One character. The card's font has the network one, and Windows draws the others
+/// from its symbol fonts.</param>
+/// <param name="CanRetry">Whether asking again now can help.</param>
+/// <param name="CanSignIn">Whether signing in again can help.</param>
+public sealed record FailureCard(string Icon, string Title, string Message, bool CanRetry, bool CanSignIn)
+{
+    /// <summary>
+    /// The card for what the last poll came to, or null when there is nothing the user can do: an ordinary
+    /// failure passes by itself, so while there are numbers they are enough.
+    /// </summary>
+    /// <param name="refusal">Why claude.ai refuses, or null when it does not.</param>
+    /// <param name="hasReading">Whether there are numbers to show.</param>
+    public static FailureCard? For(AuthFailureKind? refusal, bool hasReading) => refusal switch
+    {
+        AuthFailureKind.RegionUnavailable => new(
+            "\uF384", // NetworkOffline
+            "Claude isn't available in your region",
+            "Check your VPN. Retrying automatically.",
+            CanRetry: true, CanSignIn: false),
+        AuthFailureKind.CloudflareBlock => new(
+            "\u26A0",
+            "Claude is blocking this connection",
+            "This can happen on a VPN or shared network.",
+            CanRetry: true, CanSignIn: true),
+        AuthFailureKind.NoPlanUsage => new(
+            "🔑",
+            "This organization has no plan usage",
+            "It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings.",
+            CanRetry: false, CanSignIn: true),
+        AuthFailureKind.OrganizationNotVisible => new(
+            "🔑",
+            "This sign-in can no longer see this organization",
+            "Sign in again if you still belong to it, or remove this account in Settings.",
+            CanRetry: false, CanSignIn: true),
+        AuthFailureKind.Session => new(
+            "🔑",
+            "Session expired",
+            "Please sign in again to continue.",
+            CanRetry: false, CanSignIn: true),
+        _ => hasReading ? null : new(
+            "\u26A0",
+            "Unable to reach Claude",
+            "Check your connection. Retrying automatically.",
+            CanRetry: true, CanSignIn: false),
+    };
 }
 
 /// <summary>
@@ -270,8 +316,8 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     private bool _securityDataUnreadable;
     private UsageReading? _latestReading;
     private string _signInConfirmation = string.Empty;
-    private bool _authFailed;
-    private int _consecutiveFailures;
+    private AuthFailureKind? _refusal;
+    private bool _isFailing;
     private DateTimeOffset? _lastSuccessfulFetch;
     private IReadOnlyList<Account> _accounts = Array.Empty<Account>();
     private Guid? _activeAccountId;
@@ -301,7 +347,22 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
                 BeginRename(id);
             }
         });
+
+        RetryCommand = new RelayCommand(_ => RetryRequested?.Invoke());
+        SignInCommand = new RelayCommand(_ => SignInRequested?.Invoke());
     }
+
+    // MARK: - The failure card's buttons
+
+    /// <summary>Raised by Retry Now. The panel owns neither the poller nor the sign-in.</summary>
+    public event Action? RetryRequested;
+
+    /// <summary>Raised by Sign In Again.</summary>
+    public event Action? SignInRequested;
+
+    public ICommand RetryCommand { get; }
+
+    public ICommand SignInCommand { get; }
 
     // MARK: - Renaming from the panel (R36)
 
@@ -565,16 +626,18 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// <summary>The raw numbers from the latest reading, for the surfaces that need them unconverted.</summary>
     public UsageSnapshot? LatestUsage => _latestReading?.Snapshot;
 
-    public bool AuthFailed
+    /// <inheritdoc cref="UsageService.Refusal"/>
+    public AuthFailureKind? Refusal
     {
-        get => _authFailed;
-        set { if (_authFailed != value) { _authFailed = value; MaybeRefresh(); } }
+        get => _refusal;
+        set { if (_refusal != value) { _refusal = value; MaybeRefresh(); } }
     }
 
-    public int ConsecutiveFailures
+    /// <inheritdoc cref="UsageService.IsFailing"/>
+    public bool IsFailing
     {
-        get => _consecutiveFailures;
-        set { if (_consecutiveFailures != value) { _consecutiveFailures = value; MaybeRefresh(); } }
+        get => _isFailing;
+        set { if (_isFailing != value) { _isFailing = value; MaybeRefresh(); } }
     }
 
     public DateTimeOffset? LastSuccessfulFetch
@@ -656,6 +719,12 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// cleared on capture/cancel.
     /// </summary>
     public bool SuppressDismissOnDeactivate => _loginState.IsLoginInProgress;
+
+    /// <summary>What went wrong with the last poll. Null hides the card.</summary>
+    public FailureCard? FailureCard { get; private set; }
+
+    /// <summary>The card also has to be hidden when it is null: WPF draws a template for empty content too.</summary>
+    public bool HasFailureCard => FailureCard is not null;
 
     // MARK: - Authenticated-section models (null/empty outside the authenticated state)
 
@@ -743,8 +812,11 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// </summary>
     public void Refresh()
     {
-        State = ResolveState(_loginState, _isAuthenticated, _latestReading?.Snapshot, _authFailed, _consecutiveFailures, _securityDataUnreadable);
+        State = ResolveState(_loginState, _isAuthenticated, _latestReading?.Snapshot, _isFailing, _securityDataUnreadable);
         LoginErrorMessage = _loginState.Kind == LoginStateKind.Error ? _loginState.Message ?? string.Empty : string.Empty;
+        FailureCard = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed
+            ? FailureCard.For(_refusal, hasReading: State == FlyoutContentState.Authenticated)
+            : null;
 
         // An edit whose account has gone (removed, or signed out) has nothing left to rename.
         if (_editingAccountId is { } editing && !_accounts.Any(a => a.Id == editing))
@@ -886,7 +958,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     // MARK: - Pure resolution (static, side-effect-free -- the FlyoutStateTests target these)
 
     /// <summary>
-    /// Resolve the content state from the inputs, in the exact Mac if/else cascade order
+    /// Resolve the content state from the inputs, in the Mac if/else cascade order
     /// (Views/UsagePopoverView.swift body). Pure and static so the state table is testable without
     /// constructing the view-model or pumping the UI.
     /// </summary>
@@ -894,8 +966,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         LoginState loginState,
         bool isAuthenticated,
         UsageSnapshot? latestUsage,
-        bool authFailed,
-        int consecutiveFailures,
+        bool isFailing,
         bool securityDataUnreadable = false)
     {
         // 1. login in progress (signing-in / capturing / org-discovery / picker) wins over everything,
@@ -928,17 +999,12 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         {
             return FlyoutContentState.Authenticated;
         }
-        // 5. auth failed (401/403, no snapshot).
-        if (authFailed)
+        // 5. failed, for whatever reason, with no snapshot.
+        if (isFailing)
         {
-            return FlyoutContentState.AuthFailed;
+            return FlyoutContentState.Failed;
         }
-        // 6. failure error (>= 10 consecutive hard failures, no snapshot).
-        if (consecutiveFailures >= 10)
-        {
-            return FlyoutContentState.Error;
-        }
-        // 7. loading (a poll is in flight, nothing yet).
+        // 6. loading (a poll is in flight, nothing yet).
         return FlyoutContentState.Loading;
     }
 

@@ -2,8 +2,10 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using ClaudeBatteryWin.Icons;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
+using ClaudeBatteryWin.ViewModels;
 
 namespace ClaudeBatteryWin.Tests;
 
@@ -269,6 +271,28 @@ internal sealed class SignInRig
         await Usage.WaitForRearmAfterFireAsync();
         await _afterPoll;
     }
+
+    /// The panel as it is now, filled from the services the way the app fills it.
+    public FlyoutViewModel Panel() => new(() => _clock.Now)
+    {
+        IsAuthenticated = Store.IsAuthenticated,
+        Accounts = Store.Accounts,
+        ActiveAccountId = Store.ActiveAccountId,
+        LoginState = Manager.LoginState,
+        LatestReading = Usage.LatestReading,
+        Refusal = Usage.Refusal,
+        IsFailing = Usage.IsFailing,
+    };
+
+    /// What the tray icon shows now: "!", "..." or "battery".
+    public string Icon() => TrayRenderState.Resolve(
+        Store.IsAuthenticated, serviceReady: true, Usage.Refusal, Usage.LatestReading, Usage.IsFailing) switch
+        {
+            TrayRenderState.AuthFailed or TrayRenderState.StatusError => "!",
+            TrayRenderState.StatusLoading => "...",
+            TrayRenderState.Battery => "battery",
+            var other => other.ToString(),
+        };
 
     /// The sessions claude.ai was asked about, in order, sign-ins included.
     public string?[] SessionsAskedAbout() =>

@@ -154,6 +154,53 @@
                 </Border>
             </DataTemplate>
 
+            <!-- Why there is no fresh usage, and the buttons that can help. The orange is laid over the
+                 card colour, so the card stands out in both themes. The buttons' commands are on the
+                 view-model, which is what the ContentControl around this template is bound to. -->
+            <DataTemplate x:Key="FailureCardTemplate" DataType="{x:Type vm:FailureCard}">
+                <Border Style="{StaticResource CardBorderStyle}" Padding="0">
+                    <Grid>
+                        <Border CornerRadius="12" Background="{DynamicResource UsageOrangeBrush}" Opacity="0.12" />
+                        <StackPanel Margin="12">
+                            <TextBlock Text="{Binding Icon}"
+                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                       FontSize="24"
+                                       HorizontalAlignment="Center"
+                                       Foreground="{DynamicResource UsageOrangeBrush}" />
+                            <TextBlock Text="{Binding Title}"
+                                       Margin="0,8,0,0"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       Foreground="{DynamicResource ForegroundBrush}" />
+                            <TextBlock Text="{Binding Message}"
+                                       Margin="0,8,0,0"
+                                       FontSize="10"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       Foreground="{DynamicResource LabelMutedBrush}" />
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,4,0,0">
+                                <Button Content="Retry Now"
+                                        Margin="4,4,4,0"
+                                        Padding="12,5"
+                                        FontSize="13"
+                                        Command="{Binding DataContext.RetryCommand, RelativeSource={RelativeSource AncestorType={x:Type ContentControl}}}"
+                                        Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}"
+                                        AutomationProperties.Name="Retry fetching usage now" />
+                                <Button Content="Sign In Again"
+                                        Margin="4,4,4,0"
+                                        Padding="12,5"
+                                        FontSize="13"
+                                        Command="{Binding DataContext.SignInCommand, RelativeSource={RelativeSource AncestorType={x:Type ContentControl}}}"
+                                        Visibility="{Binding CanSignIn, Converter={StaticResource BoolToVisibility}}"
+                                        AutomationProperties.Name="Sign in again" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </DataTemplate>
+
             <!-- One model bar row: name + percent over a colored fill bar. -->
             <DataTemplate x:Key="ModelBarTemplate" DataType="{x:Type vm:ModelBarRow}">
                 <StackPanel Margin="0,0,0,8">
@@ -379,6 +426,13 @@
                            Foreground="{DynamicResource LabelMutedBrush}"
                            Visibility="{Binding HasSignInConfirmation, Converter={StaticResource BoolToVisibility}}" />
 
+                <!-- Why the numbers below are old, or can no longer be updated. -->
+                <ContentControl Margin="0,0,0,8"
+                                Focusable="False"
+                                Content="{Binding FailureCard}"
+                                ContentTemplate="{StaticResource FailureCardTemplate}"
+                                Visibility="{Binding HasFailureCard, Converter={StaticResource BoolToVisibility}}" />
+
                 <!-- Session + Weekly gauge cards side by side -->
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -513,52 +567,13 @@
                 </StackPanel>
             </StackPanel>
 
-            <!-- 5. Auth failed (session expired) -->
+            <!-- 5. Failed, with no numbers to show -->
             <StackPanel Margin="16"
                         VerticalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=AuthFailed}">
-                <TextBlock Text="🔑" FontSize="32" HorizontalAlignment="Center" Foreground="{DynamicResource LabelMutedBrush}" />
-                <TextBlock Text="Session expired" Margin="0,8,0,0" HorizontalAlignment="Center" Foreground="{DynamicResource ForegroundBrush}" />
-                <TextBlock Text="Please sign in again to continue."
-                           Margin="0,2,0,0"
-                           FontSize="11"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-                <Button x:Name="ReauthButton"
-                        Content="Sign In Again"
-                        Margin="0,12,0,0"
-                        HorizontalAlignment="Center"
-                        Padding="16,6"
-                        AutomationProperties.Name="Sign in again" />
-            </StackPanel>
-
-            <!-- 6. Failure error -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Error}">
-                <TextBlock Text="⚠" FontSize="32" HorizontalAlignment="Center" Foreground="{DynamicResource LabelMutedBrush}" />
-                <TextBlock Text="Unable to reach Claude" Margin="0,8,0,0" HorizontalAlignment="Center" Foreground="{DynamicResource ForegroundBrush}" />
-                <TextBlock Text="Check your connection, or sign in again."
-                           Margin="0,2,0,0"
-                           FontSize="11"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-                <!-- The error card must never be a dead end: a persistent Cloudflare block on the
-                     poll transport is only cleared by a fresh sign-in, so offer it here. Click
-                     handlers are attached by App.WireFlyoutInteractions (HookButton by x:Name). -->
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,0">
-                    <Button x:Name="ErrorSignInButton"
-                            Content="Sign In Again"
-                            Padding="16,6"
-                            AutomationProperties.Name="Sign in again" />
-                    <Button x:Name="ErrorRetryButton"
-                            Content="Retry Now"
-                            Margin="8,0,0,0"
-                            Padding="16,6"
-                            AutomationProperties.Name="Retry fetching usage now" />
-                </StackPanel>
+                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Failed}">
+                <ContentControl Focusable="False"
+                                Content="{Binding FailureCard}"
+                                ContentTemplate="{StaticResource FailureCardTemplate}" />
                 <TextBlock Text="Right-click the tray icon for Settings."
                            Margin="0,10,0,0"
                            FontSize="9"
@@ -567,7 +582,7 @@
                            Foreground="{DynamicResource LabelMutedBrush}" />
             </StackPanel>
 
-            <!-- 7. Loading -->
+            <!-- 6. Loading -->
             <StackPanel Margin="16"
                         VerticalAlignment="Center"
                         HorizontalAlignment="Center"
