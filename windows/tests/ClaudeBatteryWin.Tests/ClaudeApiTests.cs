@@ -175,6 +175,8 @@ public class ClaudeApiTests
     [Theory]
     [InlineData("application/json", "")]
     [InlineData("application/json", "{\"five_hour\":")]
+    [InlineData("application/json", "[]")] // an empty object would say that the account has no limits
+    [InlineData("application/json", "null")]
     [InlineData("text/html", "<html>sk-ant-LEAK</html>")]
     public async Task GetUsageAsync_OnA200ItCannotRead_SaysThatClaudeAnswered(string contentType, string body)
     {

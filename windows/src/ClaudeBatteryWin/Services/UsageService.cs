@@ -1165,7 +1165,8 @@ public static class UsageResponseParser
 
     public static UsageApiResponse Parse(JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object) return new UsageApiResponse();
+        // Not a usage answer at all. Read as an empty one, it would say that the account has no limits.
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("The usage answer is not an object.");
 
         return new UsageApiResponse
         {
