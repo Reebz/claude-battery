@@ -103,6 +103,30 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(_jar)); // the poll goes on with the session just checked
     }
 
+    [Fact]
+    public async Task AnEntryIsNotTakenOver_BeforeItsOwnSessionWasAskedAbout()
+    {
+        // The entry with Alice's address holds Bob's session. Hers is asked about first, and putting it on
+        // that entry right away would lose his. As long as nobody knows whose that one is, both stay.
+        var before = new AccountStore(new CookieContainer(), Secrets(), Path.Combine(_root, "accounts.json"));
+        SignInRig.StoreTogether(before, "org-1", ("Account 1", "sk-ALICE"), ("alice@example.com", "sk-BOB"));
+        var rig = Launch();
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-1");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, sessionKey) =>
+            path == "/api/account" && sessionKey == "sk-BOB" ? FakeClaudeServer.Answer("timeout") : null;
+
+        await rig.PollAsync();
+        Assert.Equal(
+            new[] { "org-1: Account 1 with sk-ALICE", "org-1: alice@example.com with sk-BOB" }, rig.StoredEntries());
+
+        rig.Server.AnswersInstead = null;
+        await rig.PollAsync();
+
+        Assert.Equal(
+            new[] { "org-1: alice@example.com with sk-ALICE", "org-1: bob@example.com with sk-BOB" }, rig.StoredEntries());
+    }
+
     // --- When it runs, and how often -------------------------------------------------------------
 
     [Theory]
@@ -238,7 +262,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
     public async Task AnAnswerThatArrivesDuringASignIn_WaitsForTheNextGoodPoll(string route)
     {
         // Giving the session to the entry its person has already puts that entry's cookies in the shared
-        // jar, and the sign-in would go on as somebody else.
+        // jar, which is the sign-in's until it ends.
         var rig = Launch(
             SignInRig.Stored("alice@example.com", "sk-BOB", "org-1"),
             SignInRig.Stored("bob@example.com", "sk-BOB-2", "org-1"));

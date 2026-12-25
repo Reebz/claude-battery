@@ -436,6 +436,13 @@ public sealed class AccountStore
             UpdateOrganizationName(account.Id, org.DisplayName);
         }
         AuthManager.RepairPlaceholderEmail(this, account, resolvedEmail);
+
+        var index = _accounts.FindIndex(a => a.Id == account.Id);
+        if (index >= 0)
+        {
+            SupersedeLockedEntries(index);
+            PersistMetadata();
+        }
     }
 
     /// <summary>
@@ -682,7 +689,7 @@ public sealed class AccountStore
     private static Account CarryOver(Account from, Account onto) => onto with
     {
         Nickname = onto.Nickname ?? from.Nickname,
-        // Every new entry starts at the default, so any other value was chosen this session.
+        // Every new entry starts at the default, so any other value was chosen for it.
         NotificationThreshold = onto.NotificationThreshold == Account.DefaultNotificationThreshold
             ? from.NotificationThreshold
             : onto.NotificationThreshold,
@@ -753,11 +760,10 @@ public sealed class AccountStore
     // MARK: - Cookie jar management (ported from Mac ClaudeAPI)
 
     /// <summary>
-    /// Prime the shared jar with a captured credential set BEFORE any account exists, so the U7
-    /// org-discovery request carries the full captured cookie set (including HttpOnly <c>__cf_bm</c>),
-    /// not <c>sessionKey</c> alone. This is the Windows analog of the Mac
-    /// <c>ClaudeAPI.activateCookies(sessionKey:cookieHeader:)</c> the auth flow calls right after
-    /// capture: clear every claude.ai cookie first, then inject from <paramref name="cookieHeader"/>,
+    /// Prime the shared jar with a captured credential set BEFORE any account exists: the full captured
+    /// cookie set (including HttpOnly <c>__cf_bm</c>), not <c>sessionKey</c> alone. This is the Windows
+    /// analog of the Mac <c>ClaudeAPI.activateCookies(sessionKey:cookieHeader:)</c> the auth flow calls
+    /// right after capture: clear every claude.ai cookie first, then inject from <paramref name="cookieHeader"/>,
     /// falling back to <c>sessionKey=&lt;value&gt;</c> when no header was captured. No account or
     /// generation state is touched - only the jar.
     /// </summary>
@@ -777,7 +783,7 @@ public sealed class AccountStore
     /// <summary>
     /// Re-prime the shared jar from the CURRENT active account, or clear all claude.ai cookies when
     /// there is none. Used to undo a transient <see cref="PrimeCookies"/> done for an operation that
-    /// then failed - e.g. manual sign-in primes the pasted credential for org discovery, and on a
+    /// then failed - e.g. manual sign-in primes the pasted credential while it is checked, and on a
     /// failed discovery the healthy active account's cookies must be restored rather than left
     /// clobbered by the (possibly invalid) pasted credential.
     /// </summary>

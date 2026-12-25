@@ -849,18 +849,31 @@ public sealed class AccountStoreTests : IDisposable
     }
 
     [Theory]
-    [InlineData("list")]
-    [InlineData("secret")]
-    public void AnEntryLockedAtLaunch_IsMergedOnceALaterSignInNamesThePerson(string locked)
+    [InlineData("list", false)]
+    [InlineData("secret", false)]
+    [InlineData("list", true)]
+    [InlineData("secret", true)]
+    public void AnEntryLockedAtLaunch_IsMergedOnceALaterSignInNamesThePerson(string locked, bool asARepair)
     {
-        // Nobody was named the first time, so both entries were kept. The second sign-in settles it.
+        // Nobody was named the first time, so both entries were kept. The second sign-in settles it,
+        // whether it is to this organization or repairs it along with another. Unmerged, the person would
+        // keep two rows, because after that neither of them is in doubt.
         var first = NewStore(new CookieContainer());
         var lockedId = first.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-LOCKED")).EntryId;
         first.UpdateNickname(lockedId, "Work");
         var store = LaunchWithLocked(locked, lockedId);
-        store.UpsertAccount(EntryOf("Account 1", "org-A", "sk-NEW"));
+        var id = store.UpsertAccount(EntryOf("Account 1", "org-A", "sk-NEW")).EntryId;
 
-        store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-NEWER"));
+        if (asARepair)
+        {
+            store.RepairFromSignIn(
+                store.Accounts.Single(a => a.Id == id), Array.Empty<Organization>(), "sk-NEWER",
+                cookieHeader: null, userAgent: null, "alice@example.com");
+        }
+        else
+        {
+            store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-NEWER"));
+        }
 
         var entry = Assert.Single(NewStore(new CookieContainer()).Accounts);
         Assert.Equal("alice@example.com", entry.Email);

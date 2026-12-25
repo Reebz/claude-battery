@@ -68,6 +68,7 @@ internal sealed class LaunchOwnerCheck
         try
         {
             _unanswered ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToList();
+            var waiting = new List<(string SessionKey, string Email)>();
             foreach (var sessionKey in _unanswered.ToList())
             {
                 // Looked up now, because the user can remove or repair an entry while another is asked about.
@@ -89,23 +90,53 @@ internal sealed class LaunchOwnerCheck
                     continue;
                 }
 
-                try
+                if (owner.Email is { } email && TakesOverAnUncheckedEntry(sessionKey, email))
                 {
-                    if (owner.Email is { } email && _store.NameSessionOwner(sessionKey, email))
-                    {
-                        OnCorrected?.Invoke();
-                    }
-                    _unanswered.Remove(sessionKey);
+                    waiting.Add((sessionKey, email));
+                    continue;
                 }
-                catch (AccountPersistenceException)
+
+                Settle(sessionKey, owner.Email);
+            }
+
+            foreach (var (sessionKey, email) in waiting)
+            {
+                if (!TakesOverAnUncheckedEntry(sessionKey, email))
                 {
-                    // The entry is as it was, and its session stays on the list for the next good poll.
+                    Settle(sessionKey, email);
                 }
             }
         }
         finally
         {
             _isAsking = false;
+        }
+    }
+
+    /// <summary>
+    /// Whether writing this address would put the session on an entry whose own session nobody was asked
+    /// about yet. That one can be another person's too, and would be lost.
+    /// </summary>
+    private bool TakesOverAnUncheckedEntry(string sessionKey, string email) => _store.Accounts.Any(own =>
+        own.SessionKey != sessionKey
+        && _unanswered!.Contains(own.SessionKey)
+        && AccountOwner.Compare(own, email) == OwnerMatch.Same
+        && _store.Accounts.Any(a => a.SessionKey == sessionKey && a.OrganizationId == own.OrganizationId));
+
+    /// Writes what claude.ai answered about a session, which is then done. Null when it named nobody.
+    private void Settle(string sessionKey, string? email)
+    {
+        try
+        {
+            if (email is not null && _store.NameSessionOwner(sessionKey, email))
+            {
+                OnCorrected?.Invoke();
+            }
+            _unanswered!.Remove(sessionKey);
+        }
+        catch (AccountPersistenceException)
+        {
+            // The entry is as it was, and its session stays on the list for the next good poll.
         }
     }
 
