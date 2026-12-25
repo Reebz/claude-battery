@@ -156,110 +156,19 @@ jobs:
           if ($alive) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
           if ($failed) { exit 1 }
 
-      # The sign-in window's own card, which tells the user why a sign-in failed. The browser in that
-      # window is a child window that Windows paints over whatever the app draws, so a card can be
-      # there for UI Automation and still not be visible: look at the sign-in-card picture.
-      #
-      # Every sign-in first creates a folder for its browser profile inside login-udf, and only then
-      # starts the browser and opens claude.ai. A plain file with that name makes the first of those
-      # fail, so the app shows its card, and without a browser nothing here can contact claude.ai.
-      - name: Make a sign-in fail, check the card's text and buttons, screenshot
+      # A whole sign-in in the app's own window with its own browser. claude.ai is a small server on this
+      # runner, reached through the hosts file with a certificate that only the runner trusts, so no
+      # request goes to the real one. It shows that
+      #   - the browser starts, and its page is on the screen,
+      #   - a refused session leaves a card the user can see. The browser is a child window that Windows
+      #     paints over whatever the app draws, so UI Automation can find a card nobody sees. The check
+      #     therefore looks for the page's colour on the screen,
+      #   - Try again then signs in, and the panel shows the numbers the server sent,
+      #   - each of the app's own requests carries the session and names the browser it was given to.
+      # It cannot show whether the real claude.ai, or Cloudflare in front of it, accepts those requests.
+      - name: Sign in against a stand-in for claude.ai, refused first and then accepted
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
-          Add-Type -Namespace Smoke -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);'
-
-          New-Item -ItemType Directory -Force -Path artifacts/smoke | Out-Null
-          $exe = Resolve-Path publish/ClaudeBatteryWin.exe
-          $appData = Join-Path $env:LOCALAPPDATA 'ClaudeBatteryWin'
-          $crash = Join-Path $appData 'crash.log'
-          $plainFile = Join-Path $appData 'login-udf'
-
-          function Take-Screenshot($name) {
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $bmp.Save("artifacts/smoke/$name.png")
-            $g.Dispose(); $bmp.Dispose()
-            Write-Host "screenshot $name.png ($($b.Width)x$($b.Height))"
-          }
-
-          # Waits until the app shows the element with this name (its x:Name in the XAML).
-          function Wait-ForElement([string]$name, [string]$description) {
-            $automation = [System.Windows.Automation.AutomationElement]
-            $conditions = [System.Windows.Automation.Condition[]]@(
-              [System.Windows.Automation.PropertyCondition]::new($automation::ProcessIdProperty, $app.Id)
-              [System.Windows.Automation.PropertyCondition]::new($automation::AutomationIdProperty, $name)
-            )
-            $condition = [System.Windows.Automation.AndCondition]::new($conditions)
-            $deadline = (Get-Date).AddSeconds(30)
-            do {
-              try {
-                $element = $automation::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
-                if ($null -ne $element -and -not $element.Current.IsOffscreen) { return $element }
-              } catch {
-                # The search covers the whole desktop, and a window that closes meanwhile can end it.
-                Write-Host "search for $name interrupted: $($_.Exception.Message)"
-              }
-              Start-Sleep -Milliseconds 500
-            } while ((Get-Date) -lt $deadline)
-            throw "The app does not show $description ($name) after 30 seconds."
-          }
-
-          $app = $null
-          $failed = $false
-          try {
-            # The step above has just stopped its copy, and a second copy only wakes the first one up.
-            Get-Process -Name ClaudeBatteryWin -ErrorAction SilentlyContinue | Wait-Process -Timeout 30
-
-            # Without -Force this fails if anything is there already, before a browser could start.
-            New-Item -ItemType Directory -Force -Path $appData | Out-Null
-            New-Item -ItemType File -Path $plainFile | Out-Null
-
-            $app = Start-Process -FilePath $exe -PassThru
-            Start-Sleep -Seconds 12
-            Start-Process -FilePath $exe # a second launch opens the running copy's panel, then ends
-            $signIn = Wait-ForElement 'SignInButton' "the panel's Sign In button"
-            $signIn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-
-            $message = Wait-ForElement 'ErrorMessageText' "the sign-in card's message"
-            $retry = Wait-ForElement 'RetryButton' "the sign-in card's Try again button"
-            Wait-ForElement 'ManualButton' "the sign-in card's Sign in manually button" | Out-Null
-            Write-Host "card message: $($message.Current.Name)"
-            Write-Host "Try again has the keyboard: $($retry.Current.HasKeyboardFocus)"
-            if ($message.Current.Name -notlike 'Could not start the sign-in browser*') {
-              throw "The sign-in card shows a different message: $($message.Current.Name)"
-            }
-
-            # The first-run notice sits in the middle of the screen too, and Windows may not let an app
-            # that was started from a script come to the front. Put the window on top for the picture.
-            $window = $message
-            while ($window.Current.NativeWindowHandle -eq 0) {
-              $window = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($window)
-            }
-            $onTop = [IntPtr]::new(-1)
-            $keepPlaceAndSize = 3
-            [Smoke.User32]::SetWindowPos([IntPtr]::new($window.Current.NativeWindowHandle), $onTop, 0, 0, 0, 0, $keepPlaceAndSize) | Out-Null
-            Start-Sleep -Seconds 2
-            Take-Screenshot 'sign-in-card'
-          } catch {
-            Write-Host "::error::$($_.Exception.Message)"
-            Take-Screenshot 'sign-in-card-check-failed'
-            $failed = $true
-          } finally {
-            if ($null -ne $app) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
-            if (Test-Path $plainFile -PathType Leaf) { Remove-Item $plainFile -Force }
-          }
-
-          if (Test-Path $crash) {
-            Write-Host "::error::crash.log was written:"
-            Get-Content $crash | Write-Host
-            Copy-Item $crash artifacts/smoke/crash.log
-            $failed = $true
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/smoke/sign-in.ps1 publish/ClaudeBatteryWin.exe
 
       # The exe unpacks its native DLLs to the temp folder, and the app does not load all of them until
       # its first window and its first sign-in. A temp-file cleaner must not be able to delete them, so
