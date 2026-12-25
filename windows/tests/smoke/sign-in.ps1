@@ -1,5 +1,6 @@
 # Signs in for real, in the app's own window with its own browser, against a stand-in for claude.ai that
-# runs on this machine (stand_in.py). For Windows CI only: it changes the hosts file and the trusted
+# runs on this machine (stand_in.py). Then it plays every state the panel can be in after a sign-in, takes
+# a picture of each and checks its texts. For Windows CI only: it changes the hosts file and the trusted
 # certificates of the machine for as long as it runs, and it needs an administrator and a desktop.
 using namespace System.Security.Cryptography
 using namespace System.Security.Cryptography.X509Certificates
@@ -13,6 +14,7 @@ Add-Type -Namespace Smoke -Name User32 -MemberDefinition @(
   '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);'
   '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);'
   '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);'
+  '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr command, IntPtr position);'
 )
 
 $Exe = Resolve-Path $Exe
@@ -24,9 +26,30 @@ $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $appData = Join-Path $env:LOCALAPPDATA 'ClaudeBatteryWin'
 $appSettings = Join-Path $env:APPDATA 'ClaudeBatteryWin'
 
+# Everything this script looks for by name. Change it together with the app.
+#
 # The titles of the app's two windows.
 $panelTitle = 'Claude Battery'
 $signInTitle = 'Sign in to Claude'
+# By x:Name in the XAML: the panel's button while nobody is signed in, and the sign-in window's card.
+$signInButton = 'SignInButton'
+$cardMessage = 'ErrorMessageText'
+$cardRetry = 'RetryButton'
+$cardManual = 'ManualButton'
+# The panel's other buttons, by the name a screen reader says. Upper and lower case count as the same.
+$retryNow = 'Retry fetching usage now'
+$signInAgain = 'Sign in again'
+$addSecondAccount = 'Add another account' # while one account is stored
+$addAccount = 'Add Account' # under the list of two or more
+$settings = 'Settings'
+# The panel's account rows, which are buttons too. An address that has two rows gets the organization's
+# name as well. The people and the organizations are the stand-in's.
+$ada = 'ada@example.com'
+$grace = 'grace@example.com'
+$adaInFirst = 'ada@example.com (Stand-in Organization)'
+$adaInSecond = 'ada@example.com (Stand-in Team)'
+# Windows' own button that shows the hidden tray icons.
+$hiddenIcons = 'Show Hidden Icons'
 
 function Take-Screenshot([string]$name) {
   $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -77,6 +100,96 @@ function Press([AutomationElement]$button) {
   $button.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
 }
 
+# Starting the exe again opens the running copy's panel, as a click on the tray icon does, and then ends.
+function Open-Panel {
+  Start-Process -FilePath $Exe
+}
+
+# Presses one of the panel's buttons. One that cannot be pressed yet, as Retry Now while a request is
+# running, is tried again.
+function Press-InPanel([string]$name) {
+  $condition = [AndCondition]::new(
+    [PropertyCondition]::new([AutomationElement]::NameProperty, $name, [PropertyConditionFlags]::IgnoreCase),
+    [PropertyCondition]::new([AutomationElement]::IsInvokePatternAvailableProperty, $true))
+  Wait-For "The panel has no button '$name' that can be pressed." {
+    $panel = Get-AppWindow $panelTitle
+    if ($panel) {
+      Press ([AutomationElement]::FromHandle($panel).FindFirst([TreeScope]::Descendants, $condition))
+      $true
+    }
+  } | Out-Null
+}
+
+# Waits until the panel shows all of the first names and none of the others, then takes a picture of it. A
+# name is a text on the panel or what a screen reader says for a button, and can have wildcards.
+function Confirm-Panel([string]$picture, [string[]]$shows, [string[]]$hides) {
+  $script:lastPanel = ''
+  $script:wrong = 'it is not on the screen'
+  try {
+    Wait-For "The panel is not as it should be for $picture" {
+      $panel = Get-AppWindow $panelTitle
+      if ($panel) {
+        $elements = [AutomationElement]::FromHandle($panel).FindAll([TreeScope]::Descendants, [Condition]::TrueCondition)
+        $names = @($elements | ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -Unique)
+        $now = "the panel shows: $($names -join ' | ')"
+        if ($now -cne $script:lastPanel) { Write-Host $now }
+        $script:lastPanel = $now
+        $script:wrong = @(
+          $shows.Where({ -not ($names -like $_) }) | ForEach-Object { "'$_' is missing" }
+          $hides.Where({ $names -like $_ }) | ForEach-Object { "'$_' must not be there" }) -join ', '
+        -not $script:wrong
+      }
+    } | Out-Null
+  } catch {
+    throw "$($_.Exception.Message): $script:wrong"
+  }
+  Start-Sleep -Seconds 1
+  Take-Screenshot $picture
+}
+
+# Checks what the tray icon says when the mouse rests on it. A screen reader gets that text as the icon's
+# name. Windows keeps a new icon behind the chevron, so that is opened first, and closed with Escape.
+function Confirm-TrayTooltip([string]$picture, [string]$tooltip) {
+  $desktop = [AutomationElement]::RootElement
+  $isChevron = [PropertyCondition]::new([AutomationElement]::NameProperty, $hiddenIcons)
+  $isButton = [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::Button)
+  $chevron = $desktop.FindFirst([TreeScope]::Descendants, $isChevron)
+  if ($null -ne $chevron) { Press $chevron }
+  $script:buttons = $script:tooltips = @()
+  try {
+    Wait-For "The tray icon does not say '$tooltip'." {
+      $script:buttons = @($desktop.FindAll([TreeScope]::Descendants, $isButton) | ForEach-Object { $_.Current.Name })
+      $script:tooltips = @($script:buttons -like "$panelTitle*")
+      $script:tooltips -like "$tooltip*"
+    } 10 | Out-Null
+    Write-Host "the tray icon says: $script:tooltips"
+  } catch {
+    if ($script:tooltips) { throw "$($_.Exception.Message) It says '$script:tooltips'." }
+    Write-Host "::warning::UI Automation finds no tray icon of the app, so its tooltip was not checked."
+    Write-Host "the buttons it finds: $($script:buttons -join ' | ')"
+  }
+  Start-Sleep -Seconds 1
+  Take-Screenshot $picture
+  if ($null -ne $chevron) { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') }
+}
+
+# Waits for the sign-in window and puts it on top, so that the screen shows all of it. Windows may not let
+# an app that was started from a script come to the front.
+function Show-SignInWindow {
+  $window = Wait-For 'The sign-in window does not open.' { Get-AppWindow $signInTitle }
+  $onTop = [IntPtr]::new(-1)
+  $keepPlaceAndSize = 3
+  [Smoke.User32]::SetWindowPos($window, $onTop, 0, 0, 0, 0, $keepPlaceAndSize) | Out-Null
+  $window
+}
+
+# Lets this person in on the page of the sign-in window that is opening, and waits until the app is done.
+function Complete-SignIn([string]$person) {
+  Wait-For 'The sign-in window does not open.' { Get-AppWindow $signInTitle } | Out-Null
+  Set-StandIn "sign-in/$person"
+  Wait-For "The sign-in window is still open after $person signed in." { $null -eq (Get-AppWindow $signInTitle) } 90 | Out-Null
+}
+
 # How much of the sign-in window shows the colour of the stand-in's page, in percent. Read from the
 # screen, because only the screen knows what Windows painted on top.
 function Get-PageShare {
@@ -99,8 +212,9 @@ function Get-PageShare {
   $share
 }
 
-function Set-StandInState([string]$state) {
-  Invoke-RestMethod "https://claude.ai/stand-in/state/$state" -Method Post -TimeoutSec 10 | Out-Null
+# Tells the stand-in how to answer from now on, or whom to let in. stand_in.py lists both.
+function Set-StandIn([string]$what) {
+  Invoke-RestMethod "https://claude.ai/stand-in/$what" -Method Post -TimeoutSec 10 | Out-Null
 }
 
 # Writes a certificate for claude.ai and its key for the server, and returns the authority that signed
@@ -170,24 +284,19 @@ try {
 
   $app = Start-Process -FilePath $Exe -PassThru
   Start-Sleep -Seconds 12
-  Start-Process -FilePath $Exe # a second launch opens the running copy's panel, then ends
-  Press (Wait-ForElement $panelTitle 'SignInButton' "the panel's Sign In button")
-
-  # Windows may not let an app that was started from a script come to the front. Put the window on top,
-  # so that the screen shows all of it.
-  $signInWindow = Wait-For 'The sign-in window does not open.' { Get-AppWindow $signInTitle }
-  $onTop = [IntPtr]::new(-1)
-  $keepPlaceAndSize = 3
-  [Smoke.User32]::SetWindowPos($signInWindow, $onTop, 0, 0, 0, 0, $keepPlaceAndSize) | Out-Null
+  Open-Panel
+  Press (Wait-ForElement $panelTitle $signInButton "the panel's Sign In button")
+  $signInWindow = Show-SignInWindow
 
   # The browser's first start on a machine can take a while.
   Wait-For "The sign-in window does not show the stand-in's login page." { (Get-PageShare) -ge 50 } 90 | Out-Null
   Take-Screenshot 'sign-in-page'
 
-  Set-StandInState 'refusing'
-  $message = Wait-ForElement $signInTitle 'ErrorMessageText' "the sign-in card's message"
-  $retry = Wait-ForElement $signInTitle 'RetryButton' "the sign-in card's Try again button"
-  Wait-ForElement $signInTitle 'ManualButton' "the sign-in card's Sign in manually button" | Out-Null
+  Set-StandIn 'answers/refused'
+  Set-StandIn 'sign-in/ada'
+  $message = Wait-ForElement $signInTitle $cardMessage "the sign-in card's message"
+  $retry = Wait-ForElement $signInTitle $cardRetry "the sign-in card's Try again button"
+  Wait-ForElement $signInTitle $cardManual "the sign-in card's Sign in manually button" | Out-Null
   Write-Host "card message: $($message.Current.Name)"
   Write-Host "Try again has the keyboard: $($retry.Current.HasKeyboardFocus)"
   if ($message.Current.Name -notlike 'Sign-in failed*') {
@@ -200,30 +309,105 @@ try {
     throw "The browser is painted over the sign-in card: its page still covers $share% of the window, so the user cannot see why the sign-in failed."
   }
 
-  Set-StandInState 'accepting'
+  Set-StandIn 'answers/numbers'
   Press $retry
-  Wait-For 'The sign-in window is still open after Try again.' { $null -eq (Get-AppWindow $signInTitle) } | Out-Null
+  Complete-SignIn 'ada'
+  Open-Panel
+  Confirm-Panel 'signed-in-panel' ('82%', '37%', $addSecondAccount, $settings) ($addAccount)
 
-  Start-Process -FilePath $Exe
-  $isText = [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::Text)
-  Wait-For "The panel does not show the 37% of the week that the stand-in's answer leaves." {
-    $panel = Get-AppWindow $panelTitle
-    if ($panel) {
-      $texts = @([AutomationElement]::FromHandle($panel).FindAll([TreeScope]::Descendants, $isText) | ForEach-Object { $_.Current.Name })
-      Write-Host "the panel shows: $($texts -join ' | ')"
-      $texts -contains '37%'
-    }
-  } | Out-Null
-  Start-Sleep -Seconds 2
-  Take-Screenshot 'signed-in-panel'
+  # From here on, every state needs a new answer, and the app asks by itself only every 2 minutes. It asks
+  # at once when the user
+  #   - opens another account by a click on its row. That starts without numbers.
+  #   - presses Retry Now, or clicks the row of the open account while that is refused. Both keep the last
+  #     numbers.
+  #   - tries to sign in. The app asks nothing meanwhile, because both use the same cookies, and asks about
+  #     the open account as soon as the attempt ends, also when it was refused. Nothing else in the app makes
+  #     it ask again about an open account that works, so this is the way to a refusal over numbers.
+
+  # Two people in one organization (issue #64). The stand-in answers by the session a request carries, so
+  # an entry that got the other person's session shows the other person's numbers.
+  Press-InPanel $addSecondAccount
+  Complete-SignIn 'grace'
+  Open-Panel
+  $always = $ada, $grace, $addAccount, $settings # in every state, whatever happens to the numbers
+  Confirm-Panel 'second-person-panel' ($always + '55%', '71%') ('82%', '37%', $addSecondAccount)
+  Press-InPanel $ada
+  Confirm-Panel 'first-person-panel' ($always + '82%', '37%') ('55%', '71%')
+
+  Set-StandIn 'answers/region'
+  Press-InPanel $addAccount
+  $signInWindow = Show-SignInWindow
+  Set-StandIn 'sign-in/ada'
+  $message = Wait-ForElement $signInTitle $cardMessage "the sign-in card's message"
+  if ($message.Current.Name -ne "Claude isn't available in your region. Check your VPN, then try again.") {
+    throw "The sign-in card shows a different message: $($message.Current.Name)"
+  }
+  Start-Sleep -Seconds 1
+  Take-Screenshot 'region-sign-in-card'
+  $systemCommand = 0x0112
+  $close = [IntPtr]::new(0xF060) # what the window's own close button sends
+  [Smoke.User32]::PostMessage($signInWindow, $systemCommand, $close, [IntPtr]::Zero) | Out-Null
+  Wait-For 'The sign-in window does not close.' { $null -eq (Get-AppWindow $signInTitle) } | Out-Null
+  Open-Panel
+  Confirm-Panel 'region-panel' ($always + '82%', '37%', $retryNow,
+    "Claude isn't available in your region", 'Check your VPN. Retrying automatically.') ($signInAgain)
+
+  Set-StandIn 'answers/cloudflare'
+  Press-InPanel $retryNow
+  Confirm-Panel 'cloudflare-panel' ($always + '82%', '37%', $retryNow, $signInAgain,
+    'Claude is blocking this connection', 'This can happen on a VPN or shared network.') ("*isn't available*")
+
+  # The person may have left the organization, so the numbers go.
+  Set-StandIn 'answers/not-visible'
+  Press-InPanel $retryNow
+  Confirm-Panel 'organization-not-visible-panel' ($always + $signInAgain,
+    'This sign-in can no longer see this organization',
+    'Sign in again if you still belong to it, or remove this account in Settings.') ('*%', $retryNow)
+
+  Set-StandIn 'answers/refused'
+  Press-InPanel $ada
+  Confirm-Panel 'session-expired-panel' ($always + $signInAgain,
+    'Session expired', 'Please sign in again to continue.') ('*%', $retryNow)
+
+  # The first organization is an API organization by now, so this sign-in leads to ada's other one. It also
+  # tells the app what the first one can do, and from then on the app knows why its usage is refused.
+  Set-StandIn 'answers/api-only'
+  Press-InPanel $signInAgain
+  Complete-SignIn 'ada'
+  Open-Panel
+  $always = $adaInFirst, $grace, $adaInSecond, $addAccount, $settings
+  Confirm-Panel 'signed-in-again-panel' ($always + '64%', '90%') ('Session expired', $signInAgain)
+  Press-InPanel $adaInFirst
+  Confirm-Panel 'api-organization-panel' ($always + $signInAgain, 'This organization has no plan usage',
+    'It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings.') ('*%', $retryNow)
+
+  Set-StandIn 'answers/none-yet'
+  Press-InPanel $grace
+  Confirm-Panel 'loading-panel' ($always + 'Fetching usage...') ('*%', $retryNow, $signInAgain)
+
+  # The request that is still waiting gets this answer.
+  Set-StandIn 'answers/failing'
+  Confirm-Panel 'unreachable-panel' ($always + $retryNow,
+    'Unable to reach Claude', 'Check your connection. Retrying automatically.') ('*%', $signInAgain)
+
+  Set-StandIn 'answers/weekly-only'
+  Press-InPanel $retryNow
+  Confirm-Panel 'weekly-only-panel' ($always + 'Weekly', '71%') ('*Session*', $retryNow)
+  Confirm-TrayTooltip 'weekly-only-tray' 'Claude Battery - Weekly 71%'
+
+  Set-StandIn 'answers/no-limits'
+  Open-Panel
+  Press-InPanel $adaInSecond
+  Confirm-Panel 'no-limits-panel' ($always + 'Claude is not reporting usage limits for this account.',
+    'Credits', '$42.17') ('*%', 'Weekly', 'Session')
 
   # What the real claude.ai would have been asked. Cloudflare can refuse a session that comes from
   # another browser than the one it was given to.
   $requests = Invoke-RestMethod 'https://claude.ai/stand-in/requests' -TimeoutSec 10
-  $requests | ForEach-Object { Write-Host "$($_.status) $($_.path), session cookie: $($_.hasSession), $($_.userAgent)" }
+  $requests | ForEach-Object { Write-Host "$($_.status) $($_.path), session: $($_.session), $($_.userAgent)" }
   $browser = $requests.Where({ $_.path -eq '/login' })[0].userAgent
   foreach ($request in $requests.Where({ $_.path -like '/api/*' })) {
-    if (-not $request.hasSession) {
+    if (-not $request.session) {
       throw "The app asked for $($request.path) without the session cookie."
     }
     if ($request.userAgent -cne $browser) {

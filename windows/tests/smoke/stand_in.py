@@ -1,12 +1,13 @@
 """A stand-in for claude.ai, for the sign-in check in Windows CI (sign-in.ps1).
 
 It answers on the local machine only. The runner's hosts file sends the app and the browser in its
-sign-in window here, so a whole sign-in runs without one request to the real claude.ai.
+sign-in window here, so whole sign-ins run without one request to the real claude.ai.
 
 Its own addresses all start with /stand-in/:
-  GET  /stand-in/              a text that only this server sends
-  POST /stand-in/state/<name>  what to do from now on, see STATES
-  GET  /stand-in/requests      every other request so far, without a cookie value
+  GET  /stand-in/                  a text that only this server sends
+  POST /stand-in/sign-in/<person>  lets this person in on the login page, once, see EMAILS
+  POST /stand-in/answers/<name>    how the API answers from now on, see ANSWERS
+  GET  /stand-in/requests          every other request so far, with the session it carried
 """
 
 import argparse
@@ -17,13 +18,34 @@ import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATES = (
-    "waiting",  # the login page is up and nobody has signed in yet
-    "refusing",  # the page gives the browser a session, and the API refuses it
-    "accepting",  # the page gives the browser a session, and the API accepts it
+EMAILS = {
+    "ada": "ada@example.com",
+    "grace": "grace@example.com",
+}
+
+ANSWERS = (
+    "refused",  # every session has ended
+    "numbers",  # each person gets their own numbers
+    "weekly-only",  # the same, without a 5-hour limit
+    "no-limits",  # usage without any limit in it
+    "region",  # claude.ai does not serve the region the request comes from
+    "cloudflare",  # Cloudflare stops the request before claude.ai sees it
+    "not-visible",  # the session cannot see the organization it asks about
+    "api-only",  # the first organization has only the API now, and ada has her plan in a second one
+    "none-yet",  # a usage request waits until another of these is chosen
+    "failing",  # a server error
 )
 
-SESSION = "sessionKey=stand-in-session"
+FIRST = "11111111-2222-3333-4444-555555555555"
+SECOND = "66666666-7777-8888-9999-000000000000"
+
+# What each person has used of the 5-hour limit and of the week, in percent. The panel shows what is
+# left. All of these differ, so its numbers say whose they are.
+USED = {
+    ("ada", FIRST): (18, 63),
+    ("grace", FIRST): (45, 29),
+    ("ada", SECOND): (36, 10),
+}
 
 # The page fills the window with a colour the app has nowhere, so that a screenshot shows whether the
 # browser is visible. It asks for the session itself, as claude.ai's page does once the user is let in.
@@ -38,48 +60,81 @@ LOGIN_PAGE = """<!doctype html>
     const answer = await fetch("/stand-in/session", { method: "POST" });
     if (answer.status !== 200) setTimeout(askForSession, 500);
   }
-  addEventListener("load", askForSession);
+  // Nobody is let in the moment the page is there. The app reads the browser's name when it has loaded.
+  addEventListener("load", () => setTimeout(askForSession, 1000));
 </script>
 </html>
 """
 
-ORGANIZATION = "11111111-2222-3333-4444-555555555555"
+
+def organization(uuid, name, *capabilities):
+    return {
+        "uuid": uuid,
+        "name": name,
+        "billing_type": "stripe_subscription",
+        "rate_limit_tier": "default_claude_max_5x",
+        "capabilities": capabilities,
+    }
 
 
-def in_hours(hours):
-    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="seconds")
+def usage(session, week, answers):
+    def in_hours(hours):
+        return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+    limits = [
+        {"kind": "session", "percent": session, "resets_at": in_hours(3)},
+        {"kind": "weekly_all", "percent": week, "resets_at": in_hours(100)},
+    ]
+    if answers == "weekly-only":
+        del limits[0]
+    if answers == "no-limits":
+        limits.clear()
+    return {"five_hour": None, "limits": limits}
 
 
-def api_answer(path):
-    """The body for an accepted session, or None for an address this server does not know."""
-    if path == "/api/organizations":
-        return [{
-            "uuid": ORGANIZATION,
-            "name": "Stand-in Organization",
-            "billing_type": "stripe_subscription",
-            "rate_limit_tier": "default_claude_max_5x",
-            "capabilities": ["chat", "claude_max"],
-        }]
+def refusal(kind, code=None):
+    return {"type": "error", "error": {"type": kind, "details": {"error_code": code}}}
+
+
+def api_answer(path, person, answers):
+    """The status and the body for one request, from this person or from nobody."""
+    if answers == "region":
+        return 403, refusal("permission_error", "region_unavailable")
+    if answers == "failing":
+        return 500, refusal("api_error")
+    if answers == "refused" or person is None:
+        return 401, refusal("authentication_error")
     if path == "/api/account":
-        return {"email_address": "ada@example.com"}
-    if path == f"/api/organizations/{ORGANIZATION}/usage":
-        # The panel shows what is left: 82% of the session and 37% of the week.
-        return {
-            "limits": [
-                {"kind": "session", "percent": 18, "resets_at": in_hours(3)},
-                {"kind": "weekly_all", "percent": 63, "resets_at": in_hours(100)},
-            ],
-        }
-    if path == f"/api/organizations/{ORGANIZATION}/prepaid/credits":
-        return {"amount": 4217, "currency": "USD"}
-    return None
+        return 200, {"email_address": EMAILS[person]}
+    if path == "/api/organizations":
+        if answers == "api-only":
+            return 200, [
+                organization(FIRST, "Stand-in Organization", "api"),
+                organization(SECOND, "Stand-in Team", "chat", "claude_max"),
+            ]
+        return 200, [organization(FIRST, "Stand-in Organization", "chat", "claude_max")]
+
+    asked, _, what = path.removeprefix("/api/organizations/").partition("/")
+    if answers == "not-visible" or (person, asked) not in USED:
+        return 404, refusal("not_found_error")
+    if what == "prepaid/credits":
+        return 200, {"amount": 4217, "currency": "USD"}
+    if what != "usage":
+        return 404, refusal("not_found_error")
+    if answers == "api-only" and asked == FIRST:
+        # The same answer as for a session that has ended.
+        return 403, refusal("permission_error", "account_session_invalid")
+    return 200, usage(*USED[person, asked], answers)
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    # Shared by every connection, on both addresses.
-    state = STATES[0]
+    # Shared by every connection, on both addresses. Whoever changes one of these holds the lock.
+    changed = threading.Condition()
+    answers = ANSWERS[0]
+    signing_in = None  # whom the login page lets in next
+    sessions = {}  # the person of each session handed out so far
     requests = []
 
     def do_GET(self):
@@ -91,54 +146,81 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/login":
             self.record(200)
             self.answer(200, LOGIN_PAGE, "text/html; charset=utf-8")
-        elif not path.startswith("/api/"):
+        elif path.startswith("/api/"):
+            self.answer_api(path)
+        else:
             self.record(404)
             self.answer(404, "", "text/plain")
-        elif Handler.state != "accepting" or not self.has_session():
-            self.answer_api(401, {"type": "error", "error": {"type": "authentication_error"}})
-        elif (body := api_answer(path)) is None:
-            self.answer_api(404, {"type": "error", "error": {"type": "not_found_error"}})
-        else:
-            self.answer_api(200, body)
 
     def do_POST(self):
-        state = self.path.removeprefix("/stand-in/state/")
-        if state in STATES:
-            Handler.state = state
-            self.answer(200, state, "text/plain")
-        elif self.path == "/stand-in/session" and Handler.state == "waiting":
-            self.answer(202, "", "text/plain")
+        what, _, value = self.path.removeprefix("/stand-in/").partition("/")
+        if what == "answers" and value in ANSWERS:
+            with Handler.changed:
+                Handler.answers = value
+                Handler.changed.notify_all()
+            self.answer(200, value, "text/plain")
+        elif what == "sign-in" and value in EMAILS:
+            with Handler.changed:
+                Handler.signing_in = value
+            self.answer(200, value, "text/plain")
         elif self.path == "/stand-in/session":
-            # The flags of the real cookie. The app takes no session without Secure and the path "/".
-            cookie = f"{SESSION}; Domain=claude.ai; Path=/; Secure; HttpOnly; SameSite=Lax"
-            self.answer(200, "", "text/plain", cookie)
+            self.let_in()
         else:
             self.record(404)
             self.answer(404, "", "text/plain")
 
-    def has_session(self):
-        return SESSION in self.headers.get("Cookie", "").split("; ")
+    def let_in(self):
+        """Gives the login page a session, a new one each time, when somebody is signing in."""
+        with Handler.changed:
+            person, Handler.signing_in = Handler.signing_in, None
+            if person:
+                number = 1 + list(Handler.sessions.values()).count(person)
+                session = f"stand-in-{person}-{number}"
+                Handler.sessions[session] = person
+        if person:
+            # The flags of the real cookie. The app takes no session without Secure and the path "/".
+            cookie = f"sessionKey={session}; Domain=claude.ai; Path=/; Secure; HttpOnly; SameSite=Lax"
+            self.answer(200, "", "text/plain", {"Set-Cookie": cookie})
+        else:
+            self.answer(202, "", "text/plain")
+
+    def answer_api(self, path):
+        with Handler.changed:
+            if path.endswith("/usage"):
+                Handler.changed.wait_for(lambda: Handler.answers != "none-yet")
+            answers = Handler.answers
+        if answers == "cloudflare":
+            self.record(403)
+            self.answer(403, "<html></html>", "text/html; charset=utf-8", {"cf-mitigated": "challenge"})
+            return
+        status, body = api_answer(path, Handler.sessions.get(self.session()), answers)
+        self.record(status)
+        self.answer(status, json.dumps(body), "application/json")
+
+    def session(self):
+        """The session this request carries, or None when it is not one from here."""
+        for cookie in self.headers.get("Cookie", "").split("; "):
+            name, _, value = cookie.partition("=")
+            if name == "sessionKey" and value in Handler.sessions:
+                return value
+        return None
 
     def record(self, status):
         Handler.requests.append({
             "path": self.path,
             "status": status,
-            "hasSession": self.has_session(),
+            "session": self.session(),
             "userAgent": self.headers.get("User-Agent", ""),
         })
 
-    def answer_api(self, status, body):
-        self.record(status)
-        self.answer(status, json.dumps(body), "application/json")
-
-    def answer(self, status, text, content_type, cookie=None):
+    def answer(self, status, text, content_type, headers=None):
         body = text.encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        if cookie:
-            self.send_header("Set-Cookie", cookie)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 

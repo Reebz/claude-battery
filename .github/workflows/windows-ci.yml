@@ -156,17 +156,20 @@ jobs:
           if ($alive) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
           if ($failed) { exit 1 }
 
-      # A whole sign-in in the app's own window with its own browser. claude.ai is a small server on this
+      # Whole sign-ins in the app's own window with its own browser. claude.ai is a small server on this
       # runner, reached through the hosts file with a certificate that only the runner trusts, so no
-      # request goes to the real one. It shows that
+      # request goes to the real one. They show that
       #   - the browser starts, and its page is on the screen,
       #   - a refused session leaves a card the user can see. The browser is a child window that Windows
       #     paints over whatever the app draws, so UI Automation can find a card nobody sees. The check
       #     therefore looks for the page's colour on the screen,
       #   - Try again then signs in, and the panel shows the numbers the server sent,
+      #   - a second person in the same organization gets an entry of their own (issue #64),
+      #   - the panel is right in every state after a sign-in: each refusal, with and without the last
+      #     numbers, no 5-hour limit, no limits at all, loading and out of reach. Each has a picture,
       #   - each of the app's own requests carries the session and names the browser it was given to.
-      # It cannot show whether the real claude.ai, or Cloudflare in front of it, accepts those requests.
-      - name: Sign in against a stand-in for claude.ai, refused first and then accepted
+      # They cannot show whether the real claude.ai, or Cloudflare in front of it, accepts those requests.
+      - name: Sign in against a stand-in for claude.ai and play every state that follows
         shell: pwsh
         run: ./tests/smoke/sign-in.ps1 publish/ClaudeBatteryWin.exe
 
