@@ -637,14 +637,15 @@ internal sealed class FakeLoginWebView : ILoginWebView
     /// The browser is told to delete cookies and still has them afterwards.
     public bool KeepsItsCookies { get; set; }
 
-    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(IReadOnlyCollection<string> names)
+    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(
+        IReadOnlyCollection<string> names, CancellationToken cancellationToken)
     {
-        await Deleting;
+        await Task.WhenAny(Deleting, Task.Delay(Timeout.Infinite, cancellationToken));
         if (BrowserHasEnded)
         {
             return null;
         }
-        if (!KeepsItsCookies)
+        if (!KeepsItsCookies && !cancellationToken.IsCancellationRequested)
         {
             Profile.RemoveAll(c => names.Contains(c.Name));
         }
@@ -658,7 +659,14 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public void StartCookiePolling() => PollingStarted = true;
 
-    public void Dispose() => Disposed = true;
+    /// The browser and its profile end with the window. A test has only this one object, so the next window
+    /// starts here with new ones.
+    public void Dispose()
+    {
+        Disposed = true;
+        Profile.Clear();
+        BrowserHasEnded = false;
+    }
 
     public bool RaiseNavigationStarting(string url) => NavigationStarting!.Invoke(url);
 

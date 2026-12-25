@@ -503,12 +503,13 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.Equal(LoginState.Idle, rig.Manager.LoginState); // the card is gone already
         Assert.Equal(1, rig.Window.NavigationCount);
         rig.Window.CheckCookies(); // the browser still has the session
+        rig.Window.RaiseNavigationCompleted(rig.Window.Profile.ToArray()); // and the old page has only now loaded
         Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
 
         deleted.SetResult();
         ui.RunWaiting();
 
-        Assert.Equal(2, rig.Window.NavigationCount);
+        Assert.Equal((1, 2), (rig.WindowsOpened, rig.Window.NavigationCount));
         Assert.Equal(new[] { "cf_clearance" }, rig.Window.CookiesSentWithNavigation);
     }
 
@@ -517,7 +518,6 @@ public sealed class OrgDiscoveryTests : IDisposable
     [InlineData("the window is closed and opened again")]
     [InlineData("the user signs in manually")]
     [InlineData("the browser ends")]
-    [InlineData("the browser ends and the app hears of it later")]
     public async Task WhatHappensWhileTheRefusedSessionIsDeleted_IsNotUndoneByTryAgain(string meanwhile)
     {
         var rig = await AfterARefusedSessionAsync();
@@ -525,6 +525,7 @@ public sealed class OrgDiscoveryTests : IDisposable
         var deleted = new TaskCompletionSource();
         rig.Window.Deleting = deleted.Task;
         ui.Run(rig.Manager.RetryLogin);
+        ui.Run(rig.Manager.RetryLogin); // the card was still there for a second click
 
         switch (meanwhile)
         {
@@ -534,9 +535,6 @@ public sealed class OrgDiscoveryTests : IDisposable
             case "the browser ends":
                 rig.Window.BrowserHasEnded = true;
                 rig.Window.RaiseInitFailed("The sign-in browser stopped working. Please try again.");
-                break;
-            case "the browser ends and the app hears of it later":
-                rig.Window.BrowserHasEnded = true;
                 break;
             default:
                 rig.Window.RaiseClosed();
@@ -560,36 +558,148 @@ public sealed class OrgDiscoveryTests : IDisposable
         // The card says so, and Try again opens a window with a new browser.
         Assert.Equal(
             LoginState.ErrorWith("The sign-in browser stopped working. Please try again."), rig.Manager.LoginState);
-        rig.Window.BrowserHasEnded = false;
         rig.Manager.RetryLogin();
-        Assert.Equal(pages + 1, rig.Window.NavigationCount);
+        Assert.Equal((2, pages + 1), (rig.WindowsOpened, rig.Window.NavigationCount));
+    }
+
+    // A browser that ends tells the app a moment later. Opening a page in between throws, and that would end the
+    // app. Try again opens one on two ways.
+
+    [Fact]
+    public async Task ABrowserThatHasJustEnded_LeavesACardOnTryAgain()
+    {
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer("500");
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        rig.Window.BrowserHasEnded = true;
+
+        rig.Manager.RetryLogin();
+
+        TheCardSaysThatTheBrowserStopped_AndTryAgainOpensANewWindow(rig);
+    }
+
+    [Fact]
+    public async Task ABrowserThatEndsRightAfterItDeletedTheRefusedSession_LeavesACard()
+    {
+        var rig = await AfterARefusedSessionAsync();
+        var ui = new DispatcherTurns();
+        var deleted = new TaskCompletionSource();
+        rig.Window.Deleting = deleted.Task;
+        ui.Run(rig.Manager.RetryLogin);
+        deleted.SetResult();
+        ui.RunNext(); // the deletion. The page opens in the turn after it.
+        Assert.Equal(1, rig.Window.NavigationCount);
+        rig.Window.BrowserHasEnded = true;
+
+        ui.RunWaiting();
+
+        TheCardSaysThatTheBrowserStopped_AndTryAgainOpensANewWindow(rig);
+    }
+
+    private static void TheCardSaysThatTheBrowserStopped_AndTryAgainOpensANewWindow(SignInRig rig)
+    {
+        Assert.Equal(
+            LoginState.ErrorWith("The sign-in browser stopped working. Please try again."), rig.Manager.LoginState);
+        rig.Manager.RetryLogin();
+        Assert.Equal((2, 2), (rig.WindowsOpened, rig.Window.NavigationCount));
+        Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
     }
 
     [Theory]
-    [InlineData("a read that was under way brings it back")]
-    [InlineData("the browser does not delete it")]
-    public async Task ARefusedSessionThatShowsUpAgain_IsNotTakenAgain(string cause)
+    [InlineData("the browser does not delete it", "names: sessionKey")]
+    [InlineData("the browser has ended and the app does not know yet", "names: null")]
+    [InlineData("an answer to the old page sets it again", null)]
+    public async Task WhenTheBrowserStillHasTheRefusedSession_TryAgainGoesOnInANewWindow(string cause, string? record)
     {
+        // claude.ai may not ask a browser to sign in that has a session, also when that one reaches no Claude
+        // plan. The user would then be looking at claude.ai, with no card and nothing to try.
         using var log = new RecordingLog();
         var rig = await AfterARefusedSessionAsync();
+        var refused = AuthManagerTests.Cookie("sessionKey", "sk-DEAD");
         rig.Window.KeepsItsCookies = cause == "the browser does not delete it";
+        rig.Window.BrowserHasEnded = cause.StartsWith("the browser has ended", StringComparison.Ordinal);
+
+        rig.Manager.RetryLogin();
+        if (record is null)
+        {
+            Assert.Equal((1, 2), (rig.WindowsOpened, rig.Window.NavigationCount));
+            rig.Window.Profile.Add(refused);
+            rig.Window.RaiseNavigationCompleted(rig.Window.Profile.ToArray());
+        }
+
+        Assert.Equal(2, rig.WindowsOpened);
+        Assert.Equal("https://claude.ai/login", rig.Window.LastNavigatedUrl);
+        Assert.Empty(rig.Window.CookiesSentWithNavigation);
+        Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
+        Assert.Equal(record is null ? Array.Empty<string>() : new[] { record }, log.Records("session-cookie-left"));
+
+        // No window opens the next one by itself. If the session came back even here, it would be tried once
+        // and end at the card again.
+        for (var i = 0; i < 20; i++)
+        {
+            rig.Window.RaiseNavigationCompleted(new[] { refused });
+            await rig.Manager.LastDiscoveryTask!;
+        }
+        Assert.Equal(LoginState.ErrorWith("Sign-in failed. Please try again."), rig.Manager.LoginState);
+        Assert.Equal(2, rig.WindowsOpened);
+    }
+
+    [Theory]
+    [InlineData("sessionKey", true)]
+    [InlineData("sessionKey", false)]
+    [InlineData("sessionKeyV2", true)]
+    [InlineData("sessionKeyV2", false)]
+    public async Task ARefusedSessionThatShowsUpAgain_IsNotTakenAgain_NorSentWithTheNextOne(
+        string name, bool isReadFirst)
+    {
+        var rig = await AfterARefusedSessionAsync();
         var underWay = rig.Window.Profile.ToArray();
         var asked = rig.Server.Requests.Count;
 
         rig.Manager.RetryLogin();
-        rig.Window.RaiseCookiesObserved(underWay);
+        rig.Window.RaiseCookiesObserved(underWay); // a read that was under way at the click brings it back
 
         Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
         Assert.Equal(asked, rig.Server.Requests.Count);
-        Assert.Equal(2, rig.Window.NavigationCount); // the user gets a page to sign in on either way
-        Assert.Equal(
-            rig.Window.KeepsItsCookies ? new[] { "names: sessionKey" } : Array.Empty<string>(),
-            log.Records("session-cookie-left"));
+        Assert.Equal((1, 2), (rig.WindowsOpened, rig.Window.NavigationCount));
 
-        // The session of the sign-in that follows is taken, also when the refused one is read before it.
-        rig.Window.RaiseCookiesObserved(underWay.Append(AuthManagerTests.Cookie("sessionKey", "sk-BOB")).ToArray());
+        // Nor is it sent beside the session of the sign-in that follows, whichever of the two is read first.
+        var cookies = new[] { AuthManagerTests.Cookie(name, "sk-DEAD"), AuthManagerTests.Cookie("sessionKey", "sk-BOB") };
+        rig.Window.RaiseCookiesObserved(isReadFirst ? cookies : Enumerable.Reverse(cookies).ToArray());
         await rig.Manager.LastDiscoveryTask!;
         Assert.Equal(new[] { "org-b: bob@example.com with sk-BOB" }, rig.StoredEntries());
+        Assert.Equal("sessionKey=sk-BOB", rig.Store.Accounts[0].AllCookieHeader);
+    }
+
+    [Theory]
+    [InlineData("the check does not reach claude.ai")]
+    [InlineData("the user is asked which organization to use")]
+    public async Task ASessionTakenWhileTheRefusedOneIsDeleted_EndsThatTryAgain(string then)
+    {
+        // The old page is still open and can finish a sign-in. Its session must stay in the browser, for the
+        // next Try again, and no login page may open behind the check.
+        var rig = await AfterARefusedSessionAsync();
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b", "org-c");
+        rig.Picker.Gate = new TaskCompletionSource<Organization?>();
+        var ui = new DispatcherTurns();
+        var deleted = new TaskCompletionSource();
+        rig.Window.Deleting = deleted.Task;
+        ui.Run(rig.Manager.RetryLogin);
+
+        var isUnreachable = then == "the check does not reach claude.ai";
+        if (isUnreachable)
+        {
+            rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer("500");
+        }
+        rig.Window.Profile.Clear();
+        rig.Window.Profile.Add(AuthManagerTests.Cookie("sessionKey", "sk-BOB"));
+        ui.Run(rig.Window.CheckCookies);
+        ui.RunUntil(isUnreachable ? rig.Manager.LastDiscoveryTask! : rig.Picker.Asked);
+        deleted.SetResult();
+        ui.RunWaiting();
+
+        Assert.Equal((1, 1), (rig.WindowsOpened, rig.Window.NavigationCount));
+        Assert.Equal("sk-BOB", Assert.Single(rig.Window.Profile).Value);
     }
 
     [Fact]
@@ -1034,15 +1144,17 @@ public sealed class OrgDiscoveryTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task ASecondTryAgainWhileTheSessionIsChecked_StillStoresItWithItsOwnCookies()
+    [Theory]
+    [InlineData("/api/organizations")]
+    [InlineData("/api/account")]
+    public async Task ASecondTryAgainWhileTheSessionIsChecked_StillStoresItWithItsOwnCookies(string during)
     {
         // A second click on the card can reach the app after the window has already found the session again.
         var rig = new SignInRig(NewStore(), _jar);
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
         rig.Server.WhileAnswering = path =>
         {
-            if (path == "/api/account")
+            if (path == during)
             {
                 rig.Manager.RetryLogin();
             }

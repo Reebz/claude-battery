@@ -307,7 +307,8 @@ public partial class LoginWindow : Window, ILoginWebView
         _pendingNavigation.Set(url);
     }
 
-    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(IReadOnlyCollection<string> names)
+    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(
+        IReadOnlyCollection<string> names, CancellationToken cancellationToken)
     {
         // The same list the session is taken from, so what is gone from it cannot be taken again. Asked for
         // anew each time, because the control throws once its browser has ended.
@@ -320,8 +321,8 @@ public partial class LoginWindow : Window, ILoginWebView
         // Each cookie goes back as it was read, because only its exact domain finds it. The session belongs
         // to ".claude.ai", and DeleteCookies(name, uri) can pass it over: the address says "claude.ai".
         var left = await CookieRemoval.RunAsync(
-            ReadAsync, cookie => WebView.CoreWebView2.CookieManager.DeleteCookie(cookie), CookieRemovalLimit)
-            .ConfigureAwait(true);
+            ReadAsync, cookie => WebView.CoreWebView2.CookieManager.DeleteCookie(cookie), CookieRemovalLimit,
+            cancellationToken).ConfigureAwait(true);
         return left?.Select(c => c.Name).ToList();
     }
 

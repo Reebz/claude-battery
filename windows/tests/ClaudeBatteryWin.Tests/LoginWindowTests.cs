@@ -170,7 +170,7 @@ public sealed class LoginWindowTests
             }
             Assert.Equal(4, (await InTheBrowserAsync()).Length);
 
-            var left = await window.DeleteClaudeCookiesAsync(new[] { "sessionKey", "sessionKeyV2" });
+            var left = await window.DeleteClaudeCookiesAsync(new[] { "sessionKey", "sessionKeyV2" }, default);
 
             Assert.Empty(left!);
             Assert.Equal(new[] { "cf_clearance of .claude.ai", "sessionKey of .example.com" }, await InTheBrowserAsync());

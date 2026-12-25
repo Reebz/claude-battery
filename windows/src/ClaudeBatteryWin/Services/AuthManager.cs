@@ -64,7 +64,7 @@ public sealed class AuthManager
     private CancellationTokenSource? _orgDiscoveryCts;
     private CancellationTokenSource? _timeoutCts;
 
-    /// The Try again that is still waiting for the browser to delete the refused session.
+    /// The Try again that is still waiting for the browser to delete the refused session. Null when none is.
     private CancellationTokenSource? _retryCts;
 
     /// Exactly-once capture latch (Mac <c>hasCapturedSession</c>, critical pattern #3). Every failure
@@ -91,7 +91,8 @@ public sealed class AuthManager
 
     /// The last session taken from this window when it was refused or reaches no Claude plan, or null. Try
     /// again has to start without it. It is not taken again either: a read of the cookies that was under way
-    /// at that click still brings it, and the browser may not have deleted it. A new sign-in gets another one.
+    /// at that click still brings it, and an answer to the old page can set it once more. A new sign-in gets
+    /// another one.
     private string? _refusedSessionKey;
 
     private const string LoginPage = ClaudeApi.BaseUrl + "/login";
@@ -633,9 +634,7 @@ public sealed class AuthManager
         _orgDiscoveryCts?.Dispose();
         _orgDiscoveryCts = null;
 
-        _retryCts?.Cancel();
-        _retryCts?.Dispose();
-        _retryCts = null;
+        EndWaitingRetry();
 
         var webView = _loginWebView;
         _loginWebView = null;
@@ -704,54 +703,82 @@ public sealed class AuthManager
         //    silent no-op, leaving "Try again" doing nothing.
         if (_loginInitFailed || _loginWebView is null)
         {
-            StopLoginWindow();
-            PresentLogin();
+            OpenNewLoginWindow();
             return;
         }
 
         ArmLoginTimeout();
         if (_refusedSessionKey is null)
         {
-            _loginWebView.Navigate(LoginPage);
+            OpenLoginPage(_loginWebView);
             return;
         }
 
-        _retryCts?.Cancel(); // a second click on the same card. Only the last one opens the page.
-        _retryCts?.Dispose();
+        EndWaitingRetry(); // a second click on the same card. Only the last one opens the page.
         _retryCts = new CancellationTokenSource();
         _ = OpenLoginPageWithoutTheRefusedSessionAsync(_loginWebView, _retryCts.Token);
     }
 
-    /// <summary>
-    /// Opens the login page as soon as the browser no longer has the refused session. The page would be sent
-    /// that session otherwise, and claude.ai may then not ask the user to sign in at all.
-    /// </summary>
-    private async Task OpenLoginPageWithoutTheRefusedSessionAsync(ILoginWebView webView, CancellationToken token)
+    /// Ends a Try again that is still waiting, and its deletion with it.
+    private void EndWaitingRetry()
     {
-        var left = await webView.DeleteClaudeCookiesAsync(SessionCookieNames).ConfigureAwait(true);
-        if (token.IsCancellationRequested)
-        {
-            return; // the window is gone, or a later click opens the page
-        }
+        _retryCts?.Cancel();
+        _retryCts?.Dispose();
+        _retryCts = null;
+    }
 
+    /// <summary>
+    /// Goes on in a new window, which has a browser and an empty profile of its own. It starts without a
+    /// refused session, and until it has one, only a click on Try again leads here. So one new window cannot
+    /// open the next by itself.
+    /// </summary>
+    private void OpenNewLoginWindow()
+    {
+        StopLoginWindow();
+        PresentLogin();
+    }
+
+    /// <summary>
+    /// Opens the login page in the window that is up. Its browser can have ended before the window reports it.
+    /// Opening a page then throws, and that would end the app.
+    /// </summary>
+    private void OpenLoginPage(ILoginWebView webView)
+    {
         try
         {
             webView.Navigate(LoginPage);
         }
         catch (Exception)
         {
-            // The browser has ended meanwhile. The window may not have reported it yet.
             OnLoginInitFailed(BrowserStoppedMessage);
+        }
+    }
+
+    /// <summary>
+    /// Opens the login page as soon as the browser no longer has the refused session. The page would be sent
+    /// that session otherwise, and claude.ai may then not ask the user to sign in at all. A browser that does
+    /// not get rid of it in time is left for a new one.
+    /// </summary>
+    private async Task OpenLoginPageWithoutTheRefusedSessionAsync(ILoginWebView webView, CancellationToken token)
+    {
+        var left = await webView.DeleteClaudeCookiesAsync(SessionCookieNames, token).ConfigureAwait(true);
+        if (token.IsCancellationRequested)
+        {
+            return; // the window is gone, a new session was taken, or a later click opens the page
+        }
+
+        EndWaitingRetry(); // from here on, a page that loads is the login page
+        if (left is { Count: 0 })
+        {
+            OpenLoginPage(webView);
             return;
         }
 
-        if (left is not { Count: 0 })
+        _diagnostics.EmitMilestone("session-cookie-left", () => new Dictionary<string, object?>
         {
-            _diagnostics.EmitMilestone("session-cookie-left", () => new Dictionary<string, object?>
-            {
-                ["names"] = left is null ? null : string.Join(", ", left), // null when the browser never said
-            });
-        }
+            ["names"] = left is null ? null : string.Join(", ", left), // null when the browser never said
+        });
+        OpenNewLoginWindow();
     }
 
     /// <summary>
@@ -1095,6 +1122,15 @@ public sealed class AuthManager
         // still actively signing in). Mirrors the Mac didFinish.
         TryCaptureFromCookies(info.Cookies);
         ArmLoginTimeout();
+
+        // An answer to the old page can bring the refused session back after its deletion. The login page then
+        // came with it, and claude.ai may not have asked the user to sign in. While Try again still waits, the
+        // page that loaded is the old one, and while the card is up, the user has not asked for another try.
+        if (_retryCts is null && LoginState.Kind == LoginStateKind.Idle
+            && info.Cookies.Any(c => c.Value == _refusedSessionKey))
+        {
+            OpenNewLoginWindow();
+        }
     }
 
     /// <summary>
@@ -1174,6 +1210,7 @@ public sealed class AuthManager
         // open showing the error + retry (the HandleOrgDiscoveryFailure contract), but a retry must
         // re-present a fresh window rather than navigate this one (see RetryLogin).
         _loginInitFailed = true;
+        EndWaitingRetry(); // the card below takes over from it
 
         // A session that was already taken is checked without the browser, so that goes on to its own
         // end. A card that is up already says more about the sign-in than this message does.
@@ -1204,7 +1241,10 @@ public sealed class AuthManager
             return;
         }
 
-        var session = cookies.FirstOrDefault(c => IsCapturableSessionCookie(c) && c.Value != _refusedSessionKey);
+        // The refused session can still be there, also under one of its other names. Sent beside a new one, it
+        // could get that refused too.
+        cookies = cookies.Where(c => c.Value != _refusedSessionKey).ToList();
+        var session = cookies.FirstOrDefault(IsCapturableSessionCookie);
         if (session is null)
         {
             return;
@@ -1240,6 +1280,7 @@ public sealed class AuthManager
         _hasCapturedSession = true;
         _sessionTried = true;
         _refusedSessionKey = null;
+        EndWaitingRetry(); // it would delete this session too, and open the login page behind its check
         _pendingSessionKey = sessionCookie.Value;
 
         // Build the full .claude.ai Cookie header so the org-discovery request carries the whole set
@@ -1673,11 +1714,12 @@ public interface ILoginWebView : IDisposable
 
     /// <summary>
     /// Delete claude.ai's cookies with these names from the window's own browser profile. Ends once the
-    /// browser no longer has them, or after a short time in which it did not get that far. Never throws,
-    /// also when the browser or the window ends meanwhile.
+    /// browser no longer has them, or after a short time in which it did not get that far. Deletes nothing
+    /// more once it is cancelled. Never throws, also when the browser or the window ends meanwhile.
     /// </summary>
     /// <returns>The names of those that are still there. Null when the browser never said.</returns>
-    Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(IReadOnlyCollection<string> names);
+    Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(
+        IReadOnlyCollection<string> names, CancellationToken cancellationToken);
 
     /// Begin polling cookies on the 0.2s timer while the window is open.
     void StartCookiePolling();

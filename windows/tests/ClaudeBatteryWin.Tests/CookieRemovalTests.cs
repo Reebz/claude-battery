@@ -39,7 +39,7 @@ public sealed class CookieRemovalTests
     {
         var browser = new SlowBrowser(readsUntilDeleted, "sessionKey", "sessionKeyV2");
 
-        var left = await CookieRemoval.RunAsync(browser.ReadAsync, browser.Delete, LongEnough);
+        var left = await CookieRemoval.RunAsync(browser.ReadAsync, browser.Delete, LongEnough, default);
 
         Assert.Empty(left!);
         Assert.Empty(browser.Has);
@@ -51,7 +51,7 @@ public sealed class CookieRemovalTests
     {
         var browser = new SlowBrowser(1);
 
-        var left = await CookieRemoval.RunAsync(browser.ReadAsync, _ => Assert.Fail("Nothing to delete."), LongEnough);
+        var left = await CookieRemoval.RunAsync(browser.ReadAsync, _ => Assert.Fail("Nothing to delete."), LongEnough, default);
 
         Assert.Empty(left!);
         Assert.Equal(1, browser.Reads);
@@ -83,9 +83,32 @@ public sealed class CookieRemovalTests
         }
 
         var took = Stopwatch.StartNew();
-        var left = await CookieRemoval.RunAsync(ReadAsync, Delete, TimeSpan.FromMilliseconds(100)).WaitAsync(LongEnough);
+        var left = await CookieRemoval.RunAsync(ReadAsync, Delete, TimeSpan.FromMilliseconds(100), default).WaitAsync(LongEnough);
 
         Assert.Equal(stillThere, left?.Single());
         Assert.True(took.Elapsed < TimeSpan.FromSeconds(10), $"It took {took.Elapsed}.");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task OnceItIsCancelled_NothingMoreIsDeleted(int duringRead)
+    {
+        // The app has taken a new session while a read was on its way, and that read finds the new one too.
+        using var cancel = new CancellationTokenSource();
+        var reads = 0;
+        var deletions = 0;
+        Task<IReadOnlyCollection<string>> ReadAsync()
+        {
+            if (++reads == duringRead)
+            {
+                cancel.Cancel();
+            }
+            return Task.FromResult<IReadOnlyCollection<string>>(new[] { "sessionKey" });
+        }
+
+        await CookieRemoval.RunAsync(ReadAsync, _ => deletions++, LongEnough, cancel.Token).WaitAsync(LongEnough);
+
+        Assert.Equal((duringRead, duringRead - 1), (reads, deletions));
     }
 }

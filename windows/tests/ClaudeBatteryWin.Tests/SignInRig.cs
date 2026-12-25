@@ -205,6 +205,7 @@ internal sealed class SignInRig
     private readonly FakeClock _clock = new();
     private readonly LaunchOwnerCheck _launchCheck;
     private readonly FlyoutViewModel _panel;
+    private readonly FakeLoginWebViewFactory _windows;
     private string _transportUserAgent;
 
     /// What the changes in the poll's state led to.
@@ -216,6 +217,10 @@ internal sealed class SignInRig
     public AccountStore Store { get; }
     public FakeLoginWebView Window { get; } = new();
     public FakeOrgPicker Picker { get; } = new();
+
+    /// How many sign-in windows were opened, one after another. <see cref="Window"/> stands for all of them.
+    public int WindowsOpened => _windows.CreateCount;
+
     public AuthManager Manager { get; }
     public ManualSignIn Paste { get; }
 
@@ -278,7 +283,8 @@ internal sealed class SignInRig
                 Usage.ClearAccount();
             }
         };
-        Manager = new AuthManager(api, store, new FakeLoginWebViewFactory(Window), Picker, loginTimeout)
+        _windows = new FakeLoginWebViewFactory(Window);
+        Manager = new AuthManager(api, store, _windows, Picker, loginTimeout)
         {
             OnSuspendPolling = Usage.SuspendPollingAsync,
             OnResumePolling = Resumed,
