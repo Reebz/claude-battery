@@ -15,6 +15,7 @@ namespace ClaudeBatteryWin.Tests;
 /// capture again, and the login window closes ONLY on success. Driven through the same injectable
 /// fakes as <see cref="AuthManagerTests"/> (defined there), so no real WebView2/HTTP is needed.
 /// </summary>
+[Collection(DiagnosticsSharedLogger.Name)]
 public sealed class OrgDiscoveryTests : IDisposable
 {
     private readonly string _root;
@@ -476,6 +477,38 @@ public sealed class OrgDiscoveryTests : IDisposable
         rig.Manager.RetryLogin();
 
         Assert.Equal(new[] { "sessionKey", "cf_clearance" }, rig.Window.CookiesSentWithNavigation);
+    }
+
+    // ---- what a sign-in leaves for an export ----------------------------------------------------
+
+    [Theory]
+    // how claude.ai answers the organizations request, what the record says
+    [InlineData("the list", "status: 200, reason: null, error: null")]
+    [InlineData("401", "status: 401, reason: Session, error: null")]
+    [InlineData("403", "status: 403, reason: Session, error: null")]
+    [InlineData("region block", "status: 403, reason: RegionUnavailable, error: null")]
+    [InlineData("Cloudflare check", "status: 403, reason: CloudflareBlock, error: null")]
+    [InlineData("500", "status: 500, reason: null, error: HttpRequestException")]
+    [InlineData("200 web page", "status: 200, reason: null, error: JsonException")]
+    [InlineData("no such host", "status: null, reason: null, error: NameResolutionError")]
+    [InlineData("timeout", "status: null, reason: null, error: TaskCanceledException")]
+    public async Task TheOrganizationLookup_WritesOneRecordThatSaysHowItWasAnswered(string answer, string record)
+    {
+        foreach (var (route, path) in new[] { ("window", "webview"), ("paste", "manual") })
+        {
+            using var log = new RecordingLog();
+            var rig = new SignInRig(NewStore(), _jar);
+            rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+            if (answer != "the list")
+            {
+                rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer(answer);
+            }
+
+            await rig.SignInAsync(route, "sk-BOB");
+
+            // The whole record: whatever else it said could be about a person or a company.
+            Assert.Equal(new[] { $"path: {path}, {record}" }, log.Records("org-discovery-status"));
+        }
     }
 
     // ---- organizations that have the API and no Claude plan -------------------------------------

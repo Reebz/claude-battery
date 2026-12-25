@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.Http;
+using System.Text.Json;
 using ClaudeBatteryWin.Models;
 
 namespace ClaudeBatteryWin.Services;
@@ -620,6 +622,7 @@ public sealed class AuthManager
         // Wire every capture trigger and the navigation/popup gates through this manager's funnel.
         webView.NavigationStarting += OnNavigationStarting;
         webView.NavigationCompleted += OnNavigationCompleted;
+        webView.PageLoadFailed += OnPageLoadFailed;
         webView.HistoryChanged += OnHistoryChanged;
         webView.CookiesObserved += OnCookiesObserved;
         webView.NewWindowRequested += OnNewWindowRequested;
@@ -643,8 +646,9 @@ public sealed class AuthManager
     /// </summary>
     public void StopLoginWindow()
     {
-        // A new window is a new attempt: the same blocked hop is worth recording again.
+        // A new window is a new attempt: the same blocked hop or failed page is worth recording again.
         _lastBlockedNavigation = null;
+        _lastFailedLoad = null;
 
         // Resume any suspended org-picker await so a teardown never leaks the awaiting task.
         _orgPicker.CancelPending();
@@ -663,6 +667,7 @@ public sealed class AuthManager
         {
             webView.NavigationStarting -= OnNavigationStarting;
             webView.NavigationCompleted -= OnNavigationCompleted;
+            webView.PageLoadFailed -= OnPageLoadFailed;
             webView.HistoryChanged -= OnHistoryChanged;
             webView.CookiesObserved -= OnCookiesObserved;
             webView.NewWindowRequested -= OnNewWindowRequested;
@@ -706,6 +711,7 @@ public sealed class AuthManager
     public void RetryLogin()
     {
         _lastBlockedNavigation = null;
+        _lastFailedLoad = null;
         _hasCapturedSession = false;
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
@@ -771,6 +777,9 @@ public sealed class AuthManager
     /// <summary>The last blocked navigation recorded, so a page retrying the same hop writes once.</summary>
     private (string Host, NavigationBlockKind Kind)? _lastBlockedNavigation;
 
+    /// <summary>The last failed page load recorded, so a page that keeps failing writes once.</summary>
+    private (string Error, int Status)? _lastFailedLoad;
+
     /// <summary>
     /// Validates a host before it is ever written to a diagnostics record (R50).
     ///
@@ -804,16 +813,23 @@ public sealed class AuthManager
         return host;
     }
 
-    /// <summary>The host of a URL, or an empty string when it has none.</summary>
     /// <summary>
-    /// Records how organization discovery answered: the status code and which route asked. Never the
-    /// body, which carries the address and the organization names.
+    /// Records how organization discovery was answered: which route asked, the status, and why it failed
+    /// when it did. Never the body, which carries the address and the organization names.
     /// </summary>
-    internal static void EmitOrgDiscoveryStatus(int status, string path) =>
+    /// <param name="failure">What the lookup threw, or null when it brought the organizations.</param>
+    internal static void EmitOrgDiscoveryStatus(string path, Exception? failure = null) =>
         DiagnosticsLogger.Shared.EmitMilestone("org-discovery-status", () => new Dictionary<string, object?>
         {
-            ["status"] = status,
             ["path"] = path,
+            ["status"] = failure switch
+            {
+                null or JsonException => 200, // only the body of a good answer is read as JSON
+                ClaudeAuthException refusal => refusal.StatusCode,
+                _ => (int?)(failure as HttpRequestException)?.StatusCode, // null when no answer came
+            },
+            ["reason"] = (failure as ClaudeAuthException)?.Kind.ToString(),
+            ["error"] = failure is null or ClaudeAuthException ? null : DiagnosticsLogger.NameOf(failure),
         });
 
     /// <summary>The host of a URL, or an empty string when it has none.</summary>
@@ -1075,6 +1091,26 @@ public sealed class AuthManager
     }
 
     /// <summary>
+    /// Records that a page did not load. The browser shows its own error page, so this changes nothing on
+    /// screen. A page the app blocked ends here as well, as "OperationCanceled" after its own record.
+    /// </summary>
+    private void OnPageLoadFailed(string error, int status)
+    {
+        if (_lastFailedLoad == (error, status))
+        {
+            return;
+        }
+
+        _lastFailedLoad = (error, status);
+        _diagnostics.EmitMilestone("nav-failed", () => new Dictionary<string, object?>
+        {
+            ["code"] = error,
+            ["domain"] = "WebView2",
+            ["status"] = status == 0 ? null : status,
+        });
+    }
+
+    /// <summary>
     /// SPA route changes that do not fire a full navigation (Mac KVO on <c>url</c>): re-read cookies
     /// so a session cookie that appears only after a client-side route change is still captured.
     /// </summary>
@@ -1306,7 +1342,7 @@ public sealed class AuthManager
         {
             orgs = await _api.GetOrganizationsAsync(
                 sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
-            EmitOrgDiscoveryStatus(200, "webview");
+            EmitOrgDiscoveryStatus("webview");
         }
         catch (Exception) when (token.IsCancellationRequested)
         {
@@ -1322,7 +1358,7 @@ public sealed class AuthManager
         }
         catch (ClaudeAuthException authEx)
         {
-            EmitOrgDiscoveryStatus(authEx.StatusCode, "webview");
+            EmitOrgDiscoveryStatus("webview", authEx);
             switch (authEx.Kind)
             {
                 case AuthFailureKind.RegionUnavailable:
@@ -1340,8 +1376,9 @@ public sealed class AuthManager
             }
             return;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            EmitOrgDiscoveryStatus("webview", ex);
             HandleOrgDiscoveryFailure("Connection error. Please try again.");
             return;
         }
@@ -1706,6 +1743,13 @@ public interface ILoginWebView : IDisposable
 
     /// A navigation completed: cookie snapshot.
     event Action<NavigationCompletedInfo> NavigationCompleted;
+
+    /// <summary>
+    /// A page did not load, in the window or in its popup. Carries the browser's own name for the error and
+    /// the HTTP status, which is 0 when no answer came. The browser also counts a page that came with a 4xx
+    /// as failed, a Cloudflare check among them, and only the status tells what that was.
+    /// </summary>
+    event Action<string, int> PageLoadFailed;
 
     /// An SPA route change (no full navigation): cookie snapshot.
     event Action<IReadOnlyList<CapturedCookie>> HistoryChanged;

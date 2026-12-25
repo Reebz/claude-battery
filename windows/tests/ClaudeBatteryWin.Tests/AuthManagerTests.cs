@@ -546,6 +546,7 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public event Func<string, bool>? NavigationStarting;
     public event Action<NavigationCompletedInfo>? NavigationCompleted;
+    public event Action<string, int>? PageLoadFailed;
     public event Action<IReadOnlyList<CapturedCookie>>? HistoryChanged;
     public event Action<IReadOnlyList<CapturedCookie>>? CookiesObserved;
     public event Func<string, NewWindowDecision>? NewWindowRequested;
@@ -562,6 +563,12 @@ internal sealed class FakeLoginWebView : ILoginWebView
     {
         add => NavigationCompleted += value;
         remove => NavigationCompleted -= value;
+    }
+
+    event Action<string, int> ILoginWebView.PageLoadFailed
+    {
+        add => PageLoadFailed += value;
+        remove => PageLoadFailed -= value;
     }
 
     event Action<IReadOnlyList<CapturedCookie>> ILoginWebView.HistoryChanged
@@ -628,6 +635,8 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, bool pageLoaded = true) =>
         NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, PageLoaded = pageLoaded });
+
+    public void RaisePageLoadFailed(string error, int status = 0) => PageLoadFailed?.Invoke(error, status);
 
     public void RaiseHistoryChanged(IReadOnlyList<CapturedCookie> cookies) => HistoryChanged?.Invoke(cookies);
 

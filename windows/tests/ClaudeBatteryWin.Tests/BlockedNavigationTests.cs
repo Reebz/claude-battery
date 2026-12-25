@@ -350,6 +350,70 @@ public sealed class BlockedNavigationTests : IDisposable
         }
     }
 
+    // --- A page that does not load ---------------------------------------------------------------
+
+    [Fact]
+    public void AFailedPageLoad_IsRecordedOnceForEachError_AndChangesNothingElse()
+    {
+        using var log = new RecordingLog();
+        var (manager, web) = NewManager();
+        manager.PresentLogin();
+        var before = manager.LoginState;
+
+        for (var i = 0; i < 50; i++)
+        {
+            web.RaisePageLoadFailed("HostNameNotResolved");
+        }
+        web.RaisePageLoadFailed("Unknown", status: 403); // a Cloudflare check, say
+        web.RaisePageLoadFailed("Unknown", status: 500);
+
+        // The whole record: the address of a sign-in page can carry a code that signs somebody in.
+        Assert.Equal(
+            new[]
+            {
+                "code: HostNameNotResolved, domain: WebView2, status: null",
+                "code: Unknown, domain: WebView2, status: 403",
+                "code: Unknown, domain: WebView2, status: 500",
+            },
+            log.Records("nav-failed"));
+        Assert.Equal(before, manager.LoginState);
+    }
+
+    [Theory]
+    [InlineData("try again")]
+    [InlineData("a new window")]
+    [InlineData("a new window after signing in manually")]
+    public void TheNextTry_RecordsTheSameErrorsAgain(string next)
+    {
+        using var log = new RecordingLog();
+        var (manager, web) = NewManager();
+        manager.PresentLogin();
+        web.RaisePageLoadFailed("Timeout");
+        web.RaiseNavigationStarting("https://acme.okta.com/app/sso");
+
+        if (next == "try again")
+        {
+            manager.RetryLogin();
+        }
+        else
+        {
+            if (next == "a new window")
+            {
+                web.RaiseClosed();
+            }
+            else
+            {
+                manager.RequestManualSignIn();
+            }
+            manager.PresentLogin();
+        }
+        web.RaisePageLoadFailed("Timeout");
+        web.RaiseNavigationStarting("https://acme.okta.com/app/sso");
+
+        Assert.Equal(2, log.Records("nav-failed").Length);
+        Assert.Equal(2, log.Records("nav-decision").Length);
+    }
+
     [Fact]
     public void WithLoggingOff_NothingIsRecordedAtAllButTheMessageStillShows()
     {

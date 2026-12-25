@@ -210,11 +210,11 @@ public sealed class ManualSignIn
             // No User-Agent to give: the browser the header was copied from is not known here.
             orgs = await _api.GetOrganizationsAsync(
                 parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken).ConfigureAwait(true);
-            AuthManager.EmitOrgDiscoveryStatus(200, "manual");
+            AuthManager.EmitOrgDiscoveryStatus("manual");
         }
         catch (ClaudeAuthException authEx)
         {
-            AuthManager.EmitOrgDiscoveryStatus(authEx.StatusCode, "manual");
+            AuthManager.EmitOrgDiscoveryStatus("manual", authEx);
             _accountStore.RestoreActiveCookies();
             return authEx.Kind switch
             {
@@ -235,11 +235,12 @@ public sealed class ManualSignIn
             _accountStore.RestoreActiveCookies();
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             // A transport failure, a timeout, or a non-2xx non-auth answer (GetOrganizationsAsync
             // throws HttpRequestException for those rather than returning an empty list, so a server
             // error is never mistaken for "no organizations").
+            AuthManager.EmitOrgDiscoveryStatus("manual", ex);
             _accountStore.RestoreActiveCookies();
             return ManualSignInResult.ConnectionError;
         }

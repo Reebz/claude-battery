@@ -72,6 +72,7 @@ public partial class LoginWindow : Window, ILoginWebView
 
     public event Func<string, bool>? NavigationStarting;
     public event Action<NavigationCompletedInfo>? NavigationCompleted;
+    public event Action<string, int>? PageLoadFailed;
     public event Action<IReadOnlyList<CapturedCookie>>? HistoryChanged;
     public event Action<IReadOnlyList<CapturedCookie>>? CookiesObserved;
     public event Func<string, NewWindowDecision>? NewWindowRequested;
@@ -94,6 +95,12 @@ public partial class LoginWindow : Window, ILoginWebView
     {
         add => NavigationCompleted += value;
         remove => NavigationCompleted -= value;
+    }
+
+    event Action<string, int> ILoginWebView.PageLoadFailed
+    {
+        add => PageLoadFailed += value;
+        remove => PageLoadFailed -= value;
     }
 
     event Action<IReadOnlyList<CapturedCookie>> ILoginWebView.HistoryChanged
@@ -397,6 +404,7 @@ public partial class LoginWindow : Window, ILoginWebView
         // async void: a COM throw escaping here would crash the process mid-login, so guard fully (U7).
         try
         {
+            ReportFailedLoad(e);
             var pageLoaded = e.IsSuccess
                 && WebView.CoreWebView2?.Source.StartsWith("about:", StringComparison.Ordinal) == false;
             var cookies = await ReadCookiesAsync().ConfigureAwait(true);
@@ -405,6 +413,14 @@ public partial class LoginWindow : Window, ILoginWebView
         catch (Exception ex)
         {
             DebugLog($"NavigationCompleted handler threw: {ex.GetType().Name}");
+        }
+    }
+
+    private void ReportFailedLoad(CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess)
+        {
+            PageLoadFailed?.Invoke(e.WebErrorStatus.ToString(), e.HttpStatusCode);
         }
     }
 
@@ -555,6 +571,8 @@ public partial class LoginWindow : Window, ILoginWebView
                 var allowed = popupGate?.Invoke(args.Uri) ?? false;
                 args.Cancel = !allowed;
             };
+
+            popupCore.NavigationCompleted += (_, args) => ReportFailedLoad(args);
 
             // A window opened from inside the popup would be a browser window this app can neither limit
             // nor close, so it is refused. The popup stays; its help and privacy links do nothing.

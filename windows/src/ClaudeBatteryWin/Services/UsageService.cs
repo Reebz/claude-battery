@@ -142,7 +142,7 @@ public sealed class UsageService : IDisposable
     /// leaves the measurement in memory for that poll only. Invoked from a thread-pool thread.
     private readonly Action<Guid, RatioMeasurement>? _persistMeasurement;
 
-    /// The diagnostics sink for the per-poll plan sample. Null means the app-wide logger, resolved
+    /// The diagnostics sink for the record each poll leaves. Null means the app-wide logger, resolved
     /// at emit time rather than at construction: the composition root builds the poller before the
     /// logger exists, so capturing it here would pin the inert placeholder.
     private readonly IDiagnosticsLogger? _diagnostics;
@@ -612,7 +612,7 @@ public sealed class UsageService : IDisposable
             // penalty-free attempt once the network is back.
             if (!_network.IsAvailable)
             {
-                RecordSkippedPoll(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                RecordSkippedPoll(account, dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
                 return;
             }
 
@@ -649,11 +649,11 @@ public sealed class UsageService : IDisposable
                 var reason = await ReasonForAsync(ex, account, cancellationToken).ConfigureAwait(false);
                 if (reason == AuthFailureKind.Session)
                 {
-                    MarkAuthFailed(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                    MarkAuthFailed(account, ex.StatusCode, dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
                 }
                 else
                 {
-                    RecordFailure(reason, answered: true, counted: !tolerateNoNetwork,
+                    RecordFailure(account, reason, ex.StatusCode, error: null, counted: !tolerateNoNetwork,
                         dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
                 }
                 return;
@@ -670,7 +670,7 @@ public sealed class UsageService : IDisposable
                 // Never sets authFailed (only the refusal arm does). An offline poll never reaches here:
                 // it is gated out above before any request is issued.
                 if (cancellationToken.IsCancellationRequested) return;
-                RecordFailure(reason: null, answered: ex is HttpRequestException { StatusCode: not null },
+                RecordFailure(account, reason: null, (int?)(ex as HttpRequestException)?.StatusCode, ex,
                     counted: !tolerateNoNetwork, dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
                 return;
             }
@@ -683,12 +683,12 @@ public sealed class UsageService : IDisposable
                 // The last balance stands in until there is a new one below.
                 snapshot = UsageSnapshotResolver.Resolve(response, balance);
             }
-            catch
+            catch (Exception ex)
             {
                 // A decode/resolution failure on a real 2xx body is a HARD failure (the server
                 // answered but the shape was unusable): advance backoff like the Mac catch arm.
                 if (cancellationToken.IsCancellationRequested) return;
-                RecordFailure(reason: null, answered: true, counted: true,
+                RecordFailure(account, reason: null, status: 200, ex, counted: true,
                     dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
                 return;
             }
@@ -809,6 +809,27 @@ public sealed class UsageService : IDisposable
         }
     }
 
+    /// <summary>The diagnostics milestone kind for a poll that failed.</summary>
+    public const string PollFailedKind = "poll-failed";
+
+    /// <summary>
+    /// Write down why a poll failed, so that somebody whose usage never shows has something to export.
+    /// Like the plan sample it names nobody, and it holds no URL and no exception message.
+    /// </summary>
+    /// <param name="reason">Why claude.ai refused, or null when it did not.</param>
+    /// <param name="status">The HTTP status, or null when no answer came.</param>
+    /// <param name="error">What went wrong besides that, or null after a refusal.</param>
+    /// <param name="failures">The count the next wait goes by.</param>
+    private void LogFailedPoll(Account? account, AuthFailureKind? reason, int? status, string? error, int failures) =>
+        (_diagnostics ?? DiagnosticsLogger.Shared).EmitMilestone(PollFailedKind, () => new Dictionary<string, object?>
+        {
+            ["account"] = account is null ? null : SecretRedactor.Sha256Prefix(account.Id.ToString()),
+            ["reason"] = reason?.ToString(),
+            ["status"] = status,
+            ["error"] = error,
+            ["consecutive_failures"] = failures,
+        });
+
     /// <summary>The diagnostics milestone kind for one poll's plan reading.</summary>
     public const string PlanSampleKind = "plan-sample";
 
@@ -908,8 +929,10 @@ public sealed class UsageService : IDisposable
         }
     }
 
-    private void MarkAuthFailed(int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    private void MarkAuthFailed(Account? account, int status,
+        int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
     {
+        int failures;
         lock (_gate)
         {
             // Discard a 401/403 from a superseded poll: it must never flag the now-active account,
@@ -920,7 +943,7 @@ public sealed class UsageService : IDisposable
             {
                 return;
             }
-            ConsecutiveFailures++;
+            failures = ++ConsecutiveFailures;
             Refusal = AuthFailureKind.Session;
             IsFailing = true;
             IsRequestRunning = false;
@@ -929,6 +952,7 @@ public sealed class UsageService : IDisposable
             // In the same lock: an account opened right after it would otherwise have its polling stopped.
             StopPolling();
         }
+        LogFailedPoll(account, AuthFailureKind.Session, status, error: null, failures);
         RaiseStateChanged();
         AuthFailureDetected?.Invoke(this, EventArgs.Empty);
     }
@@ -938,12 +962,14 @@ public sealed class UsageService : IDisposable
     /// and the icon show a failure that is not counted too.
     /// </summary>
     /// <param name="reason">Why claude.ai refused, or null when it did not refuse.</param>
-    /// <param name="answered">Whether an HTTP answer arrived at all. Without one nothing is known about the
-    /// last refusal, so it stays.</param>
+    /// <param name="status">The HTTP status, or null when no answer arrived at all. Without one nothing is
+    /// known about the last refusal, so it stays.</param>
+    /// <param name="error">What was thrown when claude.ai did not refuse.</param>
     /// <param name="counted">Whether this makes the next wait longer.</param>
-    private void RecordFailure(AuthFailureKind? reason, bool answered, bool counted,
+    private void RecordFailure(Account? account, AuthFailureKind? reason, int? status, Exception? error, bool counted,
         int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
     {
+        int failures;
         lock (_gate)
         {
             if (cancellationToken.IsCancellationRequested
@@ -953,17 +979,19 @@ public sealed class UsageService : IDisposable
                 return;
             }
             if (counted) ConsecutiveFailures++;
+            failures = ConsecutiveFailures;
             IsFailing = true;
-            NoAnswerCame = !answered;
+            NoAnswerCame = status is null;
             IsRequestRunning = false;
 
             // A region or Cloudflare block comes before anybody looks at the session, and a server error
             // says nothing about it either, so an ended session stays ended.
-            if (answered && !AuthFailed) Refusal = reason;
+            if (status is not null && !AuthFailed) Refusal = reason;
 
             // The person may have left that organization, so its last numbers are not theirs to see.
             if (Refusal == AuthFailureKind.OrganizationNotVisible) LatestReading = null;
         }
+        LogFailedPoll(account, reason, status, error is null ? null : DiagnosticsLogger.NameOf(error), failures);
         RaiseStateChanged();
     }
 
@@ -972,22 +1000,27 @@ public sealed class UsageService : IDisposable
     /// first is not, because right after Windows starts the adapter is often a few seconds late. Neither
     /// makes the next wait longer.
     /// </summary>
-    private void RecordSkippedPoll(int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    private void RecordSkippedPoll(Account? account,
+        int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
     {
+        int failures;
+        bool wasShown;
         lock (_gate)
         {
             if (cancellationToken.IsCancellationRequested
                 || IsSupersededGeneration(dispatchGeneration)
                 || IsSupersededBySignIn(dispatchSuspendEpoch)
-                || ++_skippedPolls < 2
-                || (IsFailing && NoAnswerCame))
+                || ++_skippedPolls < 2)
             {
                 return;
             }
+            failures = ConsecutiveFailures;
+            wasShown = IsFailing && NoAnswerCame;
             IsFailing = true;
             NoAnswerCame = true;
         }
-        RaiseStateChanged();
+        LogFailedPoll(account, reason: null, status: null, error: "NoNetwork", failures);
+        if (!wasShown) RaiseStateChanged();
     }
 
     /// <summary>

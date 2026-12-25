@@ -743,6 +743,7 @@ public sealed class UsageServiceTests : IDisposable
     [InlineData("a sign-in")]
     public async Task WhatTheUserDoesWhileThatIsAsked_LeavesNothingOfTheOldAnswerBehind(string change)
     {
+        using var log = new RecordingLog();
         var rig = Launch(Alice(capabilities: null), Bob());
         rig.Server.Capabilities["org-a"] = ApiOnly;
         AnswerUsageWith(rig, "403");
@@ -773,6 +774,7 @@ public sealed class UsageServiceTests : IDisposable
         Assert.Equal(1, Lookups(rig));
         Assert.Equal((null, false, 0), (rig.Usage.Refusal, rig.Usage.IsFailing, rig.Usage.ConsecutiveFailures));
         Assert.Equal(0, published);
+        Assert.Empty(log.Records("poll-failed"));
     }
 
     [Theory]
@@ -967,6 +969,7 @@ public sealed class UsageServiceTests : IDisposable
     public async Task WithNoNetwork_TheSecondSkippedPollIsAFailure_AndTheFirstIsNot()
     {
         // Right after Windows starts the adapter is often a few seconds late.
+        using var log = new RecordingLog();
         var rig = Launch(Alice(Plan));
         var published = 0;
         rig.Usage.StateChanged += (_, _) => published++;
@@ -974,10 +977,13 @@ public sealed class UsageServiceTests : IDisposable
 
         await rig.RunScheduledPollAsync();
         Assert.Equal((FlyoutContentState.Loading, "...", 0), (rig.Panel().State, rig.Icon(), published));
+        Assert.Empty(FailedPolls(log));
 
         await rig.RunScheduledPollAsync();
         await rig.RunScheduledPollAsync();
         Assert.Equal((NoAnswer, "!", 1), (CardOn(rig.Panel()), rig.Icon(), published));
+        Assert.Equal(
+            Enumerable.Repeat("reason: null, status: null, error: NoNetwork, consecutive_failures: 0", 2), FailedPolls(log));
         Assert.Equal(0, rig.Usage.ConsecutiveFailures); // the wait does not grow for this
         Assert.Empty(rig.Server.Requests);
 
@@ -1899,6 +1905,106 @@ public sealed class UsageServiceTests : IDisposable
         // Coming back online re-arms an immediate poll rather than waiting out a long backoff window.
         net.IsAvailable = true;
         Assert.True(clock.IsArmed);
+    }
+
+    // MARK: - What a failed poll leaves for an export
+
+    /// The records of failed polls, without the tag that says which account it was.
+    private static string[] FailedPolls(RecordingLog log) => log.Records("poll-failed")
+        .Select(record => record[(record.IndexOf(", ", StringComparison.Ordinal) + 2)..]).ToArray();
+
+    [Theory]
+    // answer, what the organization is, what the record says
+    [InlineData("region block", "plan", "reason: RegionUnavailable, status: 403, error: null")]
+    [InlineData("Cloudflare check", "plan", "reason: CloudflareBlock, status: 403, error: null")]
+    [InlineData("403", "API", "reason: NoPlanUsage, status: 403, error: null")]
+    [InlineData("403", "plan", "reason: Session, status: 403, error: null")]
+    [InlineData("401", "plan", "reason: Session, status: 401, error: null")]
+    [InlineData("404 not_found_error", "plan", "reason: OrganizationNotVisible, status: 404, error: null")]
+    [InlineData("429", "plan", "reason: null, status: 429, error: HttpRequestException")]
+    [InlineData("500", "plan", "reason: null, status: 500, error: HttpRequestException")]
+    [InlineData("200 web page", "plan", "reason: null, status: 200, error: HttpRequestException")]
+    [InlineData("no such host", "plan", "reason: null, status: null, error: NameResolutionError")]
+    [InlineData("no connection", "plan", "reason: null, status: null, error: HttpRequestException")]
+    [InlineData("timeout", "plan", "reason: null, status: null, error: TaskCanceledException")]
+    public async Task EachFailedPoll_WritesOneRecordThatSaysWhy(string answer, string organization, string why)
+    {
+        using var log = new RecordingLog();
+        var rig = Launch(Alice(organization == "API" ? ApiOnly : Plan));
+        await rig.RunScheduledPollAsync();
+        Assert.Empty(log.Records("poll-failed"));
+
+        AnswerUsageWith(rig, answer);
+        await rig.RunScheduledPollAsync();
+
+        // The whole record: whatever else it said could be about a person or a company.
+        var account = SecretRedactor.Sha256Prefix(rig.Store.ActiveAccountId!.Value.ToString());
+        Assert.Equal(new[] { $"account: {account}, {why}, consecutive_failures: 1" }, log.Records("poll-failed"));
+    }
+
+    [Fact]
+    public async Task TheRecordCountsTheFailuresTheWaitGoesBy()
+    {
+        // The first after a start or a wake is not one of them.
+        using var log = new RecordingLog();
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, "500");
+
+        await rig.RunScheduledPollAsync();
+        await rig.RunScheduledPollAsync();
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal(
+            Enumerable.Range(0, 3).Select(n => $"reason: null, status: 500, error: HttpRequestException, consecutive_failures: {n}"),
+            FailedPolls(log));
+    }
+
+    [Fact]
+    public async Task AnAnswerNoReadingCanBeMadeFrom_WritesARecordToo()
+    {
+        using var log = new RecordingLog();
+        var api = new FakeApi { UsageBehavior = _ => new UsageApiResponse { Limits = new UsageLimit[] { null! } } };
+        using var service = new UsageService(api, new FakeNetwork { IsAvailable = true }, new FakeClock());
+        service.StartPolling(Org);
+
+        await service.PollUsageAsync(CancellationToken.None);
+
+        Assert.True(service.IsFailing);
+        Assert.Equal(
+            new[] { "account: null, reason: null, status: 200, error: NullReferenceException, consecutive_failures: 1" },
+            log.Records("poll-failed"));
+    }
+
+    [Theory]
+    [InlineData("polling stops")]
+    [InlineData("a switch")]
+    [InlineData("a sign-in")]
+    public async Task APollThatWasCancelled_WritesNoRecord(string by)
+    {
+        using var log = new RecordingLog();
+        var rig = Launch(Alice(Plan), Bob());
+        AnswerUsageWith(rig, "401");
+        rig.Server.WhileAnswering = path =>
+        {
+            rig.Server.WhileAnswering = null;
+            if (by == "polling stops")
+            {
+                rig.Usage.StopPolling();
+            }
+            else if (by == "a switch")
+            {
+                rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+            }
+            else
+            {
+                _ = rig.Usage.SuspendPollingAsync();
+            }
+        };
+
+        await rig.RunScheduledPollAsync();
+
+        Assert.Single(rig.Server.Requests); // it did go out
+        Assert.Empty(log.Records("poll-failed"));
     }
 
     // MARK: - No active account

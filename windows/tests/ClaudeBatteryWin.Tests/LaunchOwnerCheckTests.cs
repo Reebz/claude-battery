@@ -449,7 +449,7 @@ public sealed class LaunchOwnerCheckTests : IDisposable
     [Fact]
     public async Task NothingAboutTheAnswersReachesTheDiagnosticsLog()
     {
-        var log = new RecordingLog();
+        using var log = new RecordingLog();
         var rig = Launch(
             SignInRig.Stored("bob@example.com", "sk-BOB-2", "org-1"), // joins the next one
             SignInRig.Stored("alice@example.com", "sk-BOB", "org-1"),
@@ -459,42 +459,9 @@ public sealed class LaunchOwnerCheckTests : IDisposable
         rig.Server.Knows("sk-BOB-2", "bob@example.com", "org-1");
         rig.Server.Knows("sk-CAT", "cat@example.com", "org-2");
 
-        DiagnosticsLogger.SetShared(log);
-        try
-        {
-            await rig.PollAsync();
-        }
-        finally
-        {
-            DiagnosticsLogger.SetShared(null);
-        }
+        await rig.PollAsync();
 
         Assert.Equal(new[] { "sk-BOB-2", "sk-BOB", "sk-CAT", "sk-ENDED" }, rig.SessionsAskedAbout());
         Assert.Equal(new[] { UsageService.PlanSampleKind }, log.Kinds); // the poll's own record, and no more
-    }
-
-    /// <summary>
-    /// Notes what this test's own calls write. Other tests run at the same time and write to the same
-    /// app-wide log.
-    /// </summary>
-    private sealed class RecordingLog : IDiagnosticsLogger
-    {
-        private readonly AsyncLocal<bool> _isThisTest = new() { Value = true };
-
-        public List<string> Kinds { get; } = new();
-
-        public void EmitMilestone(string kind, Func<IDictionary<string, object?>> payload)
-        {
-            if (_isThisTest.Value)
-            {
-                Kinds.Add(kind);
-            }
-        }
-
-        public void Flush()
-        {
-        }
-
-        public string? CurrentSessionFilePath => null;
     }
 }

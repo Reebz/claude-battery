@@ -1,5 +1,7 @@
 using System.IO;
 using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
 using ClaudeBatteryWin.Models;
@@ -21,6 +23,7 @@ namespace ClaudeBatteryWin.Tests;
 /// The planted values are the Mac's own fixtures, chosen to be distinctive enough that a false
 /// negative is not credible.
 /// </summary>
+[Collection(DiagnosticsSharedLogger.Name)]
 public class NoSecretsExportGateTests : IDisposable
 {
     /// <summary>Every literal that must never appear in a decoded archive.</summary>
@@ -55,6 +58,7 @@ public class NoSecretsExportGateTests : IDisposable
 
     public void Dispose()
     {
+        DiagnosticsLogger.SetShared(null);
         try
         {
             if (Directory.Exists(_dir))
@@ -228,6 +232,57 @@ public class NoSecretsExportGateTests : IDisposable
 
         Assert.DoesNotContain("someone", combined, StringComparison.Ordinal);
         Assert.Contains("[USER]", combined, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EndToEnd_AFailedPollAndAFailedSignIn_SayWhyAndNothingAboutTheUser()
+    {
+        // The app's own classes write these records, so a value that somebody adds to one is seen here.
+        // The redactor does not know the organization, the session key or the proxy for what they are.
+        const string organization = "org-acme";
+        const string session = "VICTIMSSESSIONKEY";
+        var jar = new CookieContainer();
+        var store = new AccountStore(
+            jar, new SecretStore(Path.Combine(_dir, "store", "secrets")), Path.Combine(_dir, "store", "accounts.json"));
+        store.UpsertAccount(SignInRig.Stored("victim@example.com", session, organization) with
+        {
+            OrganizationName = "Acme Holdings",
+            AllCookieHeader = $"sessionKey={session}; cf_clearance=CLEARANCESECRETXYZ",
+        });
+        using var logger = Logger();
+        DiagnosticsLogger.SetShared(logger);
+        var rig = new SignInRig(store, jar);
+        rig.Server.AnswersInstead = (path, _) => throw new HttpRequestException(
+            HttpRequestError.ProxyTunnelError, $"proxy.acme.example refused https://claude.ai{path} to victim@example.com");
+
+        await rig.PollAsync();
+        rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer("region block");
+        await rig.PollAsync();
+        rig.Manager.PresentLogin();
+        rig.Window.RaisePageLoadFailed("Unknown", status: 403);
+        await rig.SignInThroughTheWindowAsync("ANOTHERSESSIONKEY");
+
+        var (combined, _) = ExportAndDecode();
+
+        foreach (var record in new[]
+                 {
+                     "\"consecutive_failures\":0,\"error\":\"ProxyTunnelError\",\"reason\":null,\"status\":null}",
+                     "\"consecutive_failures\":1,\"error\":null,\"reason\":\"RegionUnavailable\",\"status\":403}",
+                     "\"payload\":{\"code\":\"Unknown\",\"domain\":\"WebView2\",\"status\":403}",
+                     "\"payload\":{\"error\":null,\"path\":\"webview\",\"reason\":\"RegionUnavailable\",\"status\":403}",
+                 })
+        {
+            Assert.Contains(record, combined, StringComparison.Ordinal);
+        }
+        foreach (var secret in new[]
+                 {
+                     organization, "Acme", "acme", session, "ANOTHERSESSIONKEY", "victim", "CLEARANCESECRETXYZ", "https:",
+                     // Nor did the redactor have to take anything out.
+                     "REDACTED", "[EMAIL]", "[ORG-UUID]",
+                 })
+        {
+            Assert.DoesNotContain(secret, combined, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

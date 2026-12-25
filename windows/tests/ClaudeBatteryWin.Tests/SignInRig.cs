@@ -79,6 +79,8 @@ internal sealed class FakeClaudeServer
         "a balance of $0" => Json(HttpStatusCode.OK, "{\"amount\":0,\"currency\":\"USD\"}"),
         "timeout" => throw new TaskCanceledException(),
         "no connection" => throw new HttpRequestException(),
+        "no such host" => throw new HttpRequestException(
+            HttpRequestError.NameResolutionError, "No such host is known. (proxy.acme-corp.example:8080)"),
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
     };
 

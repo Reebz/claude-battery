@@ -1,5 +1,9 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Interop;
 using ClaudeBatteryWin.Views;
@@ -102,7 +106,7 @@ public sealed class LoginWindowTests
     [WpfFact]
     public async Task TheBrowserHasItsNameOnceItIsUp_AndWhenItsProcessEnds_TheWindowCanStillShowTheCardAndClose()
     {
-        // The only test here with a real browser. It opens no page, so it asks claude.ai nothing.
+        // A real browser. It opens no page, so it asks claude.ai nothing.
         var window = new LoginWindow();
         var reported = new TaskCompletionSource<string>();
         window.InitFailed += message => reported.TrySetResult(message);
@@ -130,6 +134,69 @@ public sealed class LoginWindowTests
         {
             window.Dispose();
             window.Close(); // Dispose closes only a window that has finished loading
+        }
+    }
+
+    [WpfFact]
+    public async Task APageThatDoesNotLoad_IsReportedWithTheNameOfTheError_AndTheStatusWhenAnAnswerCame()
+    {
+        // A real browser. The page is on this PC, so it asks claude.ai nothing.
+        var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        var page = $"http://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/";
+        _ = AnswerWith403Async(server);
+
+        var window = new LoginWindow();
+        var failures = Channel.CreateUnbounded<(string Error, int Status)>();
+        window.PageLoadFailed += (error, status) => failures.Writer.TryWrite((error, status));
+        async Task<(string Error, int Status)> NextFailureAsync() =>
+            await failures.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+        try
+        {
+            window.Show();
+            window.Navigate(page); // waits for the browser to be up
+            Assert.Equal(403, (await NextFailureAsync()).Status);
+
+            server.Stop();
+            window.Navigate(page);
+            var (error, status) = await NextFailureAsync();
+            Assert.Equal(0, status);
+            Assert.NotEqual("Unknown", error);
+        }
+        finally
+        {
+            server.Stop();
+            window.Dispose();
+            window.Close(); // Dispose closes only a window that has finished loading
+        }
+    }
+
+    /// Refuses every request until the listener stops. The browser opens spare connections too.
+    private static async Task AnswerWith403Async(TcpListener server)
+    {
+        async Task AnswerAsync(TcpClient client)
+        {
+            using (client)
+            {
+                var stream = client.GetStream();
+                if (await stream.ReadAsync(new byte[8192]) > 0)
+                {
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>"));
+                }
+            }
+        }
+
+        try
+        {
+            while (true)
+            {
+                _ = AnswerAsync(await server.AcceptTcpClientAsync());
+            }
+        }
+        catch (Exception) when (!server.Server.IsBound)
+        {
+            // Stopped by the test.
         }
     }
 
