@@ -21,7 +21,7 @@ namespace ClaudeBatteryWin.Tests;
 /// dotnet/wpf pull 11467 is unmerged and targets .NET 12). The only known mitigation is the
 /// AppContext switch set in <see cref="EnableHeadlessRendering"/>.
 ///
-/// Two renders live here. The first is the spike itself: the real gauge dial, built from the real
+/// Two kinds of render live here. The first is the spike itself: the real gauge dial, built from the real
 /// <see cref="GaugeCard"/> record through the real <see cref="GaugeArcConverter"/> and
 /// <see cref="GaugeTicksConverter"/>, asserted not to be one flat colour. The second renders the
 /// whole panel out of <see cref="FlyoutWindow"/> itself, which is the image the layout requirements
@@ -201,10 +201,103 @@ public class FlyoutSnapshotSpikeTests
     [InlineData(2.0)]
     public void FlyoutPanel_RendersTheWholeCard(double scale)
     {
+        var vm = BusyPanelViewModel();
+        var (root, target) = RenderPanel(vm, scale);
+
+        SavePng(target, $"flyout-panel-{(int)(scale * 100)}");
+
+        Assert.True(
+            root.ActualHeight > 200, $"the panel laid out only {root.ActualHeight:0} DIP tall; it is not showing its content");
+
+        // The image is the evidence, so assert it shows what the evidence is supposed to show.
+        Assert.NotNull(vm.SessionCard);
+        Assert.NotNull(vm.WeeklyCard);
+        Assert.True(vm.SessionCard!.HasRunOutLine, "the session dial has no run-out line to show");
+        Assert.True(vm.WeeklyCard!.HasRunOutLine, "the weekly dial has no run-out line to show");
+        Assert.True(vm.HasUpdate, "the update notice is not showing");
+        Assert.True(
+            HasNonUniformPixels(target),
+            $"the panel rendered as one flat colour at {scale:0.#}x scale; apply the KD12 fallback.");
+    }
+
+    /// <summary>
+    /// The panel of an account without a 5-hour limit: one wide Weekly card, with its lines beside the
+    /// dial. Healthy, running out before the reset, and empty.
+    /// </summary>
+    [WpfTheory]
+    [InlineData("healthy", 64, "")]
+    [InlineData("low", 25, "Out in ~1d 08h")]
+    [InlineData("empty", 0, "")]
+    public void FlyoutPanel_WithoutAFiveHourLimit_ShowsOneWideWeeklyCard(string name, double weekly, string runOut)
+    {
+        var vm = BusyPanelViewModel();
+        vm.LatestReading = new UsageReading(
+            vm.LatestUsage! with { WeeklyRemaining = weekly, SessionResetDate = null, HasSessionLimit = false }, PlanRatio: null);
+
+        var (root, target) = RenderPanel(vm, scale: 2);
+        SavePng(target, $"flyout-panel-weekly-only-{name}-200");
+
+        var texts = VisibleTexts(root);
+        string found = "Visible: " + string.Join(" | ", texts.Select(t => t.Text));
+        Assert.DoesNotContain("Session", texts.Select(t => t.Text));
+        Assert.True(texts.Count(t => t.Text == "Weekly") == 1, "expected one Weekly card. " + found);
+        Assert.Equal(runOut, texts.SingleOrDefault(t => t.Text.StartsWith("Out in", StringComparison.Ordinal))?.Text ?? "");
+
+        Rect Place(TextBlock text) => text.TransformToAncestor(root).TransformBounds(new Rect(text.RenderSize));
+        var percent = Place(texts.First(t => t.Text == vm.WeeklyCard!.PercentLabel));
+        var countdown = Place(texts.Single(t => t.Text == vm.WeeklyCard!.Countdown));
+        Assert.True(
+            countdown.Left > percent.Right && countdown.Top < percent.Bottom + 40,
+            $"the countdown should be beside the dial. Percentage at {percent}, countdown at {countdown}. {found}");
+    }
+
+    /// <summary>The panel of an account without any limits: the card, Credits, the accounts and the footer.</summary>
+    [WpfFact]
+    public void FlyoutPanel_WithoutAnyLimit_ShowsTheCardInPlaceOfTheDials()
+    {
+        var vm = BusyPanelViewModel();
+        vm.LatestReading = new UsageReading(UsageAnswers.Read(UsageAnswers.Enterprise), PlanRatio: null);
+
+        var (root, target) = RenderPanel(vm, scale: 2);
+        SavePng(target, "flyout-panel-no-limits-200");
+
+        var texts = VisibleTexts(root).Select(t => t.Text).ToList();
+        Assert.Contains("Claude is not reporting usage limits for this account.", texts);
+        Assert.Contains("Credits", texts);
+        Assert.Contains("work@example.com", texts);
+        Assert.Contains(vm.FooterText, texts);
+        // Neither a dial nor a model bar: both would carry a percentage of their own.
+        Assert.DoesNotContain("Weekly", texts);
+        Assert.DoesNotContain(texts, t => t.EndsWith('%'));
+    }
+
+    /// <summary>The text blocks a user would see. A collapsed part of the panel still has its texts in the tree.</summary>
+    private static List<TextBlock> VisibleTexts(DependencyObject parent)
+    {
+        var texts = new List<TextBlock>();
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is UIElement { Visibility: not Visibility.Visible })
+            {
+                continue;
+            }
+            if (child is TextBlock { Text.Length: > 0 } text)
+            {
+                texts.Add(text);
+            }
+            texts.AddRange(VisibleTexts(child));
+        }
+        return texts;
+    }
+
+    /// <summary>The content of a real <see cref="FlyoutWindow"/>, laid out and drawn at the given scale.</summary>
+    private static (FrameworkElement Root, RenderTargetBitmap Picture) RenderPanel(FlyoutViewModel vm, double scale)
+    {
         EnableHeadlessRendering();
         EnsureApplication();
 
-        var window = new FlyoutWindow { DataContext = BusyPanelViewModel() };
+        var window = new FlyoutWindow { DataContext = vm };
         var root = (FrameworkElement)window.Content;
 
         // The window is 300 DIP wide with SizeToContent=Height; measure against that, unbounded down.
@@ -227,21 +320,7 @@ public class FlyoutSnapshotSpikeTests
             dpi,
             PixelFormats.Pbgra32);
         target.Render(root);
-
-        SavePng(target, $"flyout-panel-{(int)(scale * 100)}");
-
-        Assert.True(size.Height > 200, $"the panel laid out only {size.Height:0} DIP tall; it is not showing its content");
-
-        // The image is the evidence, so assert it shows what the evidence is supposed to show.
-        var vm = (FlyoutViewModel)window.DataContext;
-        Assert.NotNull(vm.SessionCard);
-        Assert.NotNull(vm.WeeklyCard);
-        Assert.True(vm.SessionCard!.HasRunOutLine, "the session dial has no run-out line to show");
-        Assert.True(vm.WeeklyCard!.HasRunOutLine, "the weekly dial has no run-out line to show");
-        Assert.True(vm.HasUpdate, "the update notice is not showing");
-        Assert.True(
-            HasNonUniformPixels(target),
-            $"the panel rendered as one flat colour at {scale:0.#}x scale; apply the KD12 fallback.");
+        return (root, target);
     }
 
     /// <summary>

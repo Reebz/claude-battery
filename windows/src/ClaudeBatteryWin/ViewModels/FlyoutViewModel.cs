@@ -178,6 +178,9 @@ public sealed record GaugeCard
     /// </summary>
     public bool IsWeeklyLimited { get; init; }
 
+    /// <summary>True when the card has the whole row, which puts its lines beside the dial.</summary>
+    public bool IsWide { get; init; }
+
     /// <summary>
     /// The whole dial as one spoken sentence (R37). A screen reader announces each dial once instead
     /// of reading four disconnected fragments, which is why the lines themselves are hidden from it.
@@ -728,8 +731,19 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
 
     // MARK: - Authenticated-section models (null/empty outside the authenticated state)
 
+    /// A card is null when Claude did not report its limit.
     public GaugeCard? SessionCard { get; private set; }
     public GaugeCard? WeeklyCard { get; private set; }
+
+    // Which of the three layouts of the dials shows. The window hides the others through these, because
+    // WPF draws a card for a null one too.
+    public bool ShowBothDials => SessionCard is not null;
+    public bool ShowWeeklyOnly => SessionCard is null && WeeklyCard is not null;
+    public bool ShowNoPlanLimits => State == FlyoutContentState.Authenticated && WeeklyCard is null;
+
+    /// <summary>What the panel says in place of the dials when Claude reported no limits at all.</summary>
+    public const string NoPlanLimitsText = "Claude is not reporting usage limits for this account.";
+
     public CreditsRow Credits { get; private set; } = CreditsRow.None;
 
     /// True when there are per-model bars, which is what decides whether the Models card appears at
@@ -847,7 +861,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         // window itself has left, the week is what is actually stopping the user (R10, R11). Pace and
         // the run-out still read the raw session value, which is the true five-hour window (KTD9).
         var sessionPace = DialForecast.SessionPace(reading, now);
-        SessionCard = MakeGaugeCard(
+        SessionCard = !usage.HasPlanLimits || !usage.HasSessionLimit ? null : MakeGaugeCard(
             title: "Session",
             remaining: reading.SessionDisplayRemaining,
             rawRemaining: usage.SessionRemaining,
@@ -858,7 +872,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
             isWeeklyLimited: reading.IsSessionWeeklyLimited,
             now: now);
 
-        WeeklyCard = MakeGaugeCard(
+        WeeklyCard = !usage.HasPlanLimits ? null : MakeGaugeCard(
             title: "Weekly",
             remaining: usage.WeeklyRemaining,
             rawRemaining: usage.WeeklyRemaining,
@@ -867,15 +881,16 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
             tickCount: WeeklyTickCount,
             pace: DialForecast.Pace(usage.WeeklyRemaining, usage.WeeklyResetDate, WeeklyWindowSeconds, now),
             isWeeklyLimited: false,
-            now: now);
+            now: now) with { IsWide = SessionCard is null };
 
         Credits = MakeCreditsRow(usage.Credits, now);
 
         // Model bars: the synthetic "All Models" row (real weekly aggregate, never fabricated)
         // followed by the per-model bars in order. The Models card is omitted entirely and Resets
         // spans full width when there are no per-model limits (KTD3) -- so HasModelBars gates on the
-        // raw per-model list, NOT on the always-present "All Models" row.
-        HasModelBars = usage.ModelUsages.Count > 0;
+        // raw per-model list, NOT on the always-present "All Models" row. Without any limit there is no
+        // weekly aggregate for that row.
+        HasModelBars = usage.HasPlanLimits && usage.ModelUsages.Count > 0;
         ModelBars.Clear();
         if (HasModelBars)
         {

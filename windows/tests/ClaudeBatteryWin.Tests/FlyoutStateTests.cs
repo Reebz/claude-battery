@@ -183,6 +183,75 @@ public class FlyoutStateTests
         Assert.Equal(FlyoutContentState.SigningIn, vm.State);
     }
 
+    // MARK: - Only the limits Claude reports
+
+    /// The panel of a signed-in account after this answer. Max 20x is what an account without the 5-hour
+    /// limit still calls itself, and it is what turns 5% of a week into 38% of a session.
+    private static FlyoutViewModel PanelAfter(string answer) => new(() => Now)
+    {
+        IsAuthenticated = true,
+        LatestReading = new UsageReading(UsageAnswers.Read(answer), PlanRatio.Max20x),
+    };
+
+    [Theory]
+    [InlineData(UsageAnswers.IdleFiveHourWindow)]
+    [InlineData(UsageAnswers.NoFiveHourLimit)]
+    [InlineData(UsageAnswers.Enterprise)]
+    public void TheDials_AreTheLimitsClaudeReported(string answer)
+    {
+        var vm = PanelAfter(answer);
+
+        var layouts = new List<string>();
+        if (vm.ShowBothDials) layouts.Add(UsageAnswers.Both);
+        if (vm.ShowWeeklyOnly) layouts.Add(UsageAnswers.WeeklyOnly);
+        if (vm.ShowNoPlanLimits) layouts.Add(UsageAnswers.None);
+
+        Assert.Equal(new[] { UsageAnswers.Expected(answer) }, layouts);
+    }
+
+    [Fact]
+    public void WithoutAFiveHourLimit_OneWideWeeklyCardShows_UntilAnAccountThatHasOne()
+    {
+        var vm = PanelAfter(UsageAnswers.NoFiveHourLimit);
+
+        Assert.Null(vm.SessionCard);
+        Assert.Equal("5%", vm.WeeklyCard!.PercentLabel);
+        Assert.True(vm.WeeklyCard.IsWide);
+        Assert.Equal(new[] { "All Models 5%", "Fable 79%" }, vm.ModelBars.Select(b => $"{b.Name} {b.PercentLabel}"));
+
+        vm.LatestReading = PanelAfter(UsageAnswers.IdleFiveHourWindow).LatestReading;
+
+        Assert.True(vm.ShowBothDials);
+        Assert.False(vm.WeeklyCard!.IsWide);
+    }
+
+    [Fact]
+    public void WithoutAnyLimit_TheCardSaysSo_AndCreditsAndAccountsStay()
+    {
+        var vm = PanelAfter(UsageAnswers.Enterprise);
+        vm.Accounts = new[] { SignInRig.Stored("a@example.com", "sk-a", "org-a"), SignInRig.Stored("b@example.com", "sk-b", "org-b") };
+
+        Assert.True(vm.ShowNoPlanLimits);
+        Assert.Equal("Claude is not reporting usage limits for this account.", FlyoutViewModel.NoPlanLimitsText);
+        Assert.Null(vm.SessionCard);
+        Assert.Null(vm.WeeklyCard);
+        Assert.Equal("$0.09 spent · 0% used", vm.Credits.StatusText);
+        Assert.Equal(2, vm.AccountRows.Count);
+
+        vm.LatestReading = null; // the next account has not been asked about yet
+        Assert.False(vm.ShowNoPlanLimits);
+    }
+
+    [Fact]
+    public void WithoutAnyLimit_TheModelsCardInventsNoWeek()
+    {
+        // Its first bar is the week, which this answer does not have.
+        var vm = PanelAfter(UsageAnswers.OnlyAModel);
+
+        Assert.False(vm.HasModelBars);
+        Assert.Empty(vm.ModelBars);
+    }
+
     // MARK: - Models card omitted + Resets full width when no per-model limits
 
     [Fact]

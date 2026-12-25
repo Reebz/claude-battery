@@ -70,16 +70,20 @@
                  pace and both lines, so a screen reader gets the dial as a whole rather than four
                  disconnected fragments. WPF has no way to take the individual text lines back out of
                  the accessibility tree short of a custom automation peer, so they stay readable
-                 individually as well; recorded as a difference from the Mac, not a gap. -->
+                 individually as well; recorded as a difference from the Mac, not a gap.
+                 A card with the whole row to itself has its lines beside the dial, as on the Mac: the
+                 dial in the middle of 100, then a gap of 14, then the lines. The triggers at the end
+                 of the template move them. -->
             <DataTemplate x:Key="GaugeCardTemplate" DataType="{x:Type vm:GaugeCard}">
                 <Border Style="{StaticResource CardBorderStyle}"
                         AutomationProperties.Name="{Binding AccessibilityLabel}">
-                    <StackPanel>
-                        <TextBlock Text="{Binding Title}"
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top"
+                                   Text="{Binding Title}"
                                    FontSize="13"
                                    FontWeight="SemiBold"
                                    Foreground="{DynamicResource ForegroundBrush}" />
-                        <Grid Width="80" Height="80" Margin="0,10,0,0" HorizontalAlignment="Center">
+                        <Grid x:Name="Dial" DockPanel.Dock="Top" Width="80" Height="80" Margin="0,10,0,0" HorizontalAlignment="Center">
                             <!-- Outer track (full sweep, muted). -->
                             <Path Stroke="{DynamicResource BarTrackBrush}"
                                   StrokeThickness="5"
@@ -129,29 +133,47 @@
                                            Visibility="{Binding HasTimeRing, Converter={StaticResource BoolToVisibility}}" />
                             </StackPanel>
                         </Grid>
-                        <!-- The pace word. Hidden when there is no reset time to compare against. -->
-                        <TextBlock Text="{Binding PaceCaption}"
-                                   Margin="0,10,0,0"
-                                   HorizontalAlignment="Center"
-                                   FontSize="11"
-                                   FontWeight="SemiBold"
-                                   Foreground="{Binding PaceCaptionColor, Converter={StaticResource UsageColorToBrush}}"
-                                   Visibility="{Binding HasPaceCaption, Converter={StaticResource BoolToVisibility}}" />
-                        <!-- When usage is running ahead of the clock, when it is due to run out. -->
-                        <TextBlock Text="{Binding RunOutLine}"
-                                   Margin="0,2,0,0"
-                                   HorizontalAlignment="Center"
-                                   FontSize="10"
-                                   Foreground="{DynamicResource LabelMutedBrush}"
-                                   Visibility="{Binding HasRunOutLine, Converter={StaticResource BoolToVisibility}}" />
-                        <!-- The reset countdown, always present, refreshed on the minute clock. -->
-                        <TextBlock Text="{Binding Countdown}"
-                                   Margin="0,2,0,0"
-                                   HorizontalAlignment="Center"
-                                   FontSize="10"
-                                   Foreground="{DynamicResource LabelMutedBrush}" />
-                    </StackPanel>
+                        <StackPanel x:Name="Lines">
+                            <!-- The pace word. Hidden when there is no reset time to compare against. -->
+                            <TextBlock x:Name="PaceLine"
+                                       Text="{Binding PaceCaption}"
+                                       Margin="0,10,0,0"
+                                       HorizontalAlignment="Center"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{Binding PaceCaptionColor, Converter={StaticResource UsageColorToBrush}}"
+                                       Visibility="{Binding HasPaceCaption, Converter={StaticResource BoolToVisibility}}" />
+                            <!-- When usage is running ahead of the clock, when it is due to run out. -->
+                            <TextBlock x:Name="RunOutLine"
+                                       Text="{Binding RunOutLine}"
+                                       Margin="0,2,0,0"
+                                       HorizontalAlignment="Center"
+                                       FontSize="10"
+                                       Foreground="{DynamicResource LabelMutedBrush}"
+                                       Visibility="{Binding HasRunOutLine, Converter={StaticResource BoolToVisibility}}" />
+                            <!-- The reset countdown, always present, refreshed on the minute clock. -->
+                            <TextBlock x:Name="CountdownLine"
+                                       Text="{Binding Countdown}"
+                                       Margin="0,2,0,0"
+                                       HorizontalAlignment="Center"
+                                       FontSize="10"
+                                       Foreground="{DynamicResource LabelMutedBrush}" />
+                        </StackPanel>
+                    </DockPanel>
                 </Border>
+                <DataTemplate.Triggers>
+                    <DataTrigger Binding="{Binding IsWide}" Value="True">
+                        <Setter TargetName="Dial" Property="DockPanel.Dock" Value="Left" />
+                        <Setter TargetName="Dial" Property="Margin" Value="10,6,24,0" />
+                        <!-- The dial's top margin again, so that the lines are centred on the dial. -->
+                        <Setter TargetName="Lines" Property="Margin" Value="0,6,0,0" />
+                        <Setter TargetName="Lines" Property="VerticalAlignment" Value="Center" />
+                        <Setter TargetName="PaceLine" Property="Margin" Value="0" />
+                        <Setter TargetName="PaceLine" Property="HorizontalAlignment" Value="Left" />
+                        <Setter TargetName="RunOutLine" Property="HorizontalAlignment" Value="Left" />
+                        <Setter TargetName="CountdownLine" Property="HorizontalAlignment" Value="Left" />
+                    </DataTrigger>
+                </DataTemplate.Triggers>
             </DataTemplate>
 
             <!-- Why there is no fresh usage, and the buttons that can help. The orange is laid over the
@@ -433,8 +455,17 @@
                                 ContentTemplate="{StaticResource FailureCardTemplate}"
                                 Visibility="{Binding HasFailureCard, Converter={StaticResource BoolToVisibility}}" />
 
+                <!-- In place of the dials when Claude reports no limits. -->
+                <Border Style="{StaticResource CardBorderStyle}"
+                        Visibility="{Binding ShowNoPlanLimits, Converter={StaticResource BoolToVisibility}}">
+                    <TextBlock Text="{x:Static vm:FlyoutViewModel.NoPlanLimitsText}"
+                               FontSize="11"
+                               TextWrapping="Wrap"
+                               Foreground="{DynamicResource ForegroundBrush}" />
+                </Border>
+
                 <!-- Session + Weekly gauge cards side by side -->
-                <Grid>
+                <Grid Visibility="{Binding ShowBothDials, Converter={StaticResource BoolToVisibility}}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="8" />
@@ -443,6 +474,10 @@
                     <ContentControl Grid.Column="0" Content="{Binding SessionCard}" ContentTemplate="{StaticResource GaugeCardTemplate}" />
                     <ContentControl Grid.Column="2" Content="{Binding WeeklyCard}" ContentTemplate="{StaticResource GaugeCardTemplate}" />
                 </Grid>
+
+                <!-- The Weekly card alone, on an account without a 5-hour limit -->
+                <ContentControl Content="{Binding WeeklyCard}" ContentTemplate="{StaticResource GaugeCardTemplate}"
+                                Visibility="{Binding ShowWeeklyOnly, Converter={StaticResource BoolToVisibility}}" />
 
                 <!-- Credits row -->
                 <Border Style="{StaticResource CardBorderStyle}"
