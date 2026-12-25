@@ -6,6 +6,27 @@ using ClaudeBatteryWin.Models;
 
 namespace ClaudeBatteryWin.Services;
 
+/// <summary>What <see cref="AccountStore.UpsertAccount"/> did with a sign-in.</summary>
+/// <param name="EntryId">The entry that holds the session now. Empty when nothing was written.</param>
+public readonly record struct UpsertResult(UpsertOutcome Outcome, Guid EntryId = default);
+
+/// <summary>See <see cref="UpsertResult"/>.</summary>
+public enum UpsertOutcome
+{
+    /// This person had no entry for the organization and has one now.
+    Added,
+
+    /// The entry this person already had holds the new session.
+    Updated,
+
+    /// A new entry would exceed <see cref="AccountStore.MaxAccounts"/>. Nothing was written.
+    LimitReached,
+
+    /// Nobody was named and several people are stored in the organization. Nothing was written,
+    /// because picking one of them could end somebody else's session here.
+    CannotChoose,
+}
+
 /// <summary>
 /// Multi-account state, the Windows port of the Mac <c>AccountStore</c>
 /// (Services/AccountStore.swift) plus the cookie-jar priming the Mac kept in
@@ -13,7 +34,8 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// Responsibilities:
 /// <list type="bullet">
-/// <item>Hold up to <see cref="MaxAccounts"/> accounts with organization-id uniqueness on add.</item>
+/// <item>Hold up to <see cref="MaxAccounts"/> accounts, one for each person in each organization
+/// (<see cref="AccountOwner"/>).</item>
 /// <item>Encrypt each account's secrets through <see cref="SecretStore"/> (DPAPI); persist the
 /// non-secret metadata as plaintext JSON.</item>
 /// <item>Own the account-activation boundary: clear the prior account's <c>.claude.ai</c> cookies
@@ -25,10 +47,11 @@ namespace ClaudeBatteryWin.Services;
 /// </list>
 ///
 /// <para>
-/// <b>Re-auth updates in place.</b> Adding an account whose org id already exists is NOT a
-/// rejection: it updates that account's session (sessionKey + cookie header) in place. The Mac's
+/// <b>Re-auth updates in place.</b> Adding an account a person already has in an organization is NOT
+/// a rejection: it updates that account's session (sessionKey + cookie header) in place. The Mac's
 /// <c>addAccount</c> rejected a duplicate org id outright, which permanently locked a user out of
-/// re-login for an org they already had. <see cref="UpsertAccount"/> is the corrected path.
+/// re-login for an org they already had. <see cref="UpsertAccount"/> is the corrected path. A
+/// different person in the same organization gets an account of their own (issue #64).
 /// </para>
 ///
 /// <para>
@@ -173,35 +196,43 @@ public sealed class AccountStore
     // MARK: - Mutations
 
     /// <summary>
-    /// Add a new account or, when its organization id already exists, update that existing account's
-    /// session in place. Returns false only when a genuinely new account would exceed
-    /// <see cref="MaxAccounts"/>; an in-place update of an existing org always succeeds (it does not
-    /// consume a slot). This is the corrected Mac <c>addAccount</c> + re-auth path: the Mac rejected
-    /// a duplicate org, locking out re-login.
+    /// Add a new account or, when this person already has one in the organization, update that
+    /// account's session in place (<see cref="AccountOwner.FindEntry"/>). Only a genuinely new account
+    /// can exceed <see cref="MaxAccounts"/>; an in-place update does not consume a slot. This is the
+    /// corrected Mac <c>addAccount</c> + re-auth path: the Mac rejected a duplicate org, locking out
+    /// re-login.
     /// </summary>
-    /// <returns>
-    /// <c>true</c> when the account was added or an existing org was updated; <c>false</c> when a
-    /// new account was rejected for hitting the account limit.
-    /// </returns>
+    /// <param name="account">
+    /// The account as it was just signed in to. Its <see cref="Account.Email"/> says who signed in: the
+    /// address <c>GET /api/account</c> gave, or an "Account N" label when nobody was named. Never the
+    /// organization's own address, which would read as one more person.
+    /// </param>
     /// <exception cref="AccountPersistenceException">
     /// The secret blob could not be written. The secret is saved BEFORE the in-memory list is
     /// touched, so on this exception nothing changed: no phantom account, no activation, no jar
     /// re-prime, no generation bump. Callers surface a "could not save sign-in data" message; the
-    /// <c>false</c> return stays reserved for the account limit so the two cannot be confused.
+    /// outcomes that write nothing are separate, so they cannot be confused with it.
     /// </exception>
-    public bool UpsertAccount(Account account)
+    public UpsertResult UpsertAccount(Account account)
     {
-        var existingIndex = _accounts.FindIndex(a => a.OrganizationId == account.OrganizationId);
-        if (existingIndex >= 0)
+        var existing = AccountOwner.FindEntry(
+            _accounts, account.OrganizationId, AccountOwner.PersonOn(account), out var cannotChoose);
+        if (cannotChoose)
         {
-            // Re-auth to an org we already track: update the session in place, preserving the
+            DebugLog("Cannot save the sign-in - nobody was named and the organization has several accounts");
+            return new UpsertResult(UpsertOutcome.CannotChoose);
+        }
+
+        if (existing is not null)
+        {
+            // Re-auth to an account we already track: update the session in place, preserving the
             // existing id, nickname, threshold, and added date. Only the credentials are refreshed.
-            var existing = _accounts[existingIndex];
+            var existingIndex = _accounts.IndexOf(existing);
             var updated = existing with
             {
-                // A later sign-in never renames a row that already has a real address (R21). Two
-                // logins can share an organization, and the row belongs to whoever added it first;
-                // only the app's own "Account N" placeholders get replaced.
+                // A later sign-in never renames a row that already has a real address (R21): it is
+                // either the same address, or nobody was named this time. Only the app's own
+                // "Account N" placeholders get replaced.
                 Email = AuthManager.IsPlaceholderEmail(existing.Email) && !AuthManager.IsPlaceholderEmail(account.Email)
                     ? account.Email
                     : existing.Email,
@@ -231,6 +262,7 @@ public sealed class AccountStore
             // account (and its still-valid jar) exactly as it was.
             SaveSecret(updated);
             _accounts[existingIndex] = updated;
+            SupersedeLockedEntries(existingIndex);
             PersistMetadata();
 
             // If the re-authed account is the active one, re-prime the jar with the fresh cookies
@@ -241,24 +273,14 @@ public sealed class AccountStore
                 BumpGenerationAndNotify();
             }
 
-            DebugLog($"Updated existing org account in place: {updated.Id:N}");
-            return true;
+            DebugLog($"Updated existing account in place: {updated.Id:N}");
+            return new UpsertResult(UpsertOutcome.Updated, updated.Id);
         }
 
         if (_accounts.Count >= MaxAccounts)
         {
             DebugLog($"Cannot add account - limit of {MaxAccounts} reached");
-            return false;
-        }
-
-        // A deferred (unreadable-at-launch) entry for the same org is superseded by this fresh
-        // sign-in. Its plan and its measurement are carried onto the survivor first: a locked
-        // accounts.json at launch followed by a re-sign-in would otherwise throw away weeks of
-        // accumulated measurement for no reason the user could see.
-        var superseded = _deferredMetadata.Where(a => a.OrganizationId == account.OrganizationId).ToList();
-        foreach (var stale in superseded)
-        {
-            account = CarryPlanFields(from: stale, onto: account);
+            return new UpsertResult(UpsertOutcome.LimitReached);
         }
 
         // Write-then-commit: persist the secret first so a save failure never leaves a phantom
@@ -266,13 +288,7 @@ public sealed class AccountStore
         // re-auth branch and failing the same way).
         SaveSecret(account);
         _accounts.Add(account);
-
-        foreach (var stale in superseded)
-        {
-            _deferredMetadata.Remove(stale);
-            _secretStore.Delete(stale.Id);
-        }
-
+        SupersedeLockedEntries(_accounts.Count - 1);
         PersistMetadata();
 
         // First account becomes active (mirrors the Mac: accounts.count == 1 → switchTo).
@@ -282,7 +298,7 @@ public sealed class AccountStore
         }
 
         DebugLog($"Added account: {account.Id:N}");
-        return true;
+        return new UpsertResult(UpsertOutcome.Added, account.Id);
     }
 
     /// <summary>
@@ -583,12 +599,45 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Moves the plan fields and the ratio measurement off an entry that is about to be dropped, onto
+    /// Drops the entries that could not be read at launch and that a sign-in this session has replaced:
+    /// the same person in the same organization, both named. What they held moves onto the new entry
+    /// first, or a file that was locked for a moment would cost the user a nickname, an alert level and
+    /// weeks of measurement for no reason they could see.
+    ///
+    /// Without a name on both sides the locked entry stays, with its secret file, as an account of its
+    /// own. It may be somebody else's, and nothing here can ask claude.ai whose it is.
+    /// </summary>
+    private void SupersedeLockedEntries(int index)
+    {
+        var superseded = _deferredMetadata.Where(locked =>
+            locked.OrganizationId == _accounts[index].OrganizationId
+            && AccountOwner.Compare(_accounts[index], AccountOwner.PersonOn(locked)) == OwnerMatch.Same).ToList();
+
+        foreach (var locked in superseded)
+        {
+            _accounts[index] = CarryOver(from: locked, onto: _accounts[index]);
+            _deferredMetadata.Remove(locked);
+            _secretStore.Delete(locked.Id);
+            DebugLog($"Dropped superseded entry {locked.Id:N} - its account was signed into again this session");
+        }
+    }
+
+    /// <summary>
+    /// Moves what the user set and what the app learned off an entry that is about to be dropped, onto
     /// the record that survives it. Only fills what the survivor is missing, so a value the current
     /// session just learned is never overwritten by an older one.
     /// </summary>
-    private static Account CarryPlanFields(Account from, Account onto) => onto with
+    private static Account CarryOver(Account from, Account onto) => onto with
     {
+        Nickname = onto.Nickname ?? from.Nickname,
+        // Every new entry starts at the default, so any other value was chosen this session.
+        NotificationThreshold = onto.NotificationThreshold == Account.DefaultNotificationThreshold
+            ? from.NotificationThreshold
+            : onto.NotificationThreshold,
+        // An alert that already went out must not go out again.
+        DidNotifyBelowThreshold = onto.DidNotifyBelowThreshold || from.DidNotifyBelowThreshold,
+        // A paste knows no User-Agent, and the next launch polls with the stored one.
+        UserAgent = onto.UserAgent ?? from.UserAgent,
         OrganizationName = onto.OrganizationName ?? from.OrganizationName,
         RateLimitTier = onto.RateLimitTier ?? from.RateLimitTier,
         Capabilities = onto.Capabilities ?? from.Capabilities,
@@ -983,9 +1032,8 @@ public sealed class AccountStore
     /// session does not know about into <see cref="_deferredMetadata"/>, so the write carries it and
     /// the next launch restores it. An on-disk entry is only ever deferred, never promoted to
     /// <see cref="_accounts"/>: no secret was loaded for it, the same rule <see cref="Load"/> applies
-    /// to an Unreadable blob. An entry whose org was signed into again this session is superseded
-    /// (the fresh sign-in already holds that org) and its orphaned blob is deleted, exactly as
-    /// <see cref="UpsertAccount"/> does for a stale deferred entry.
+    /// to an Unreadable blob. An entry the same person signed into again this session is superseded
+    /// (<see cref="SupersedeLockedEntries"/>), exactly as <see cref="UpsertAccount"/> does.
     /// </summary>
     /// <returns>
     /// <c>true</c> when the caller may write: the on-disk entries were merged, the file is gone, or
@@ -1022,21 +1070,14 @@ public sealed class AccountStore
                 continue;
             }
 
-            var survivorIndex = _accounts.FindIndex(a => a.OrganizationId == entry.OrganizationId);
-            if (survivorIndex >= 0)
-            {
-                // Signed into this org again under a fresh id this session: the on-disk entry is
-                // superseded, and carrying it would load two accounts for one org next launch. Its
-                // plan and measurement move onto the survivor first, so the relaunch does not cost
-                // the account everything it had learned about its own conversion.
-                _accounts[survivorIndex] = CarryPlanFields(from: entry, onto: _accounts[survivorIndex]);
-                _secretStore.Delete(entry.Id);
-                DebugLog($"Dropped superseded on-disk entry {entry.Id:N} - its org was signed into again this session");
-                continue;
-            }
-
             _deferredMetadata.Add(entry);
             DebugLog($"Adopted on-disk account {entry.Id:N} as deferred - metadata was unreadable at launch");
+        }
+
+        // Everything in the list was signed into this session, because the launch read nothing.
+        for (var index = 0; index < _accounts.Count; index++)
+        {
+            SupersedeLockedEntries(index);
         }
 
         return true;

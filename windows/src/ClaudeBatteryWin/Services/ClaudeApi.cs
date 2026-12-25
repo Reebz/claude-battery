@@ -243,30 +243,94 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
             string.IsNullOrEmpty(userAgent) ? _userAgent : userAgent);
 
     /// <inheritdoc />
-    public async Task<string?> GetAccountEmailAsync(
+    public async Task<SessionOwner> GetSessionOwnerAsync(
         string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
-        // Every failure reads as "no address". A sign-in that worked must never be turned into a
-        // failure by a lookup whose only job is to put a nicer label on the account row - including
-        // a Cloudflare block, which is why this never touches the poll path's block counter.
+        int status;
+        byte[]? body;
         try
         {
             using var session = ForSession(sessionKey, cookieHeader, userAgent);
-            var bytes = await session.SendRawAsync("/api/account", throwOnAuth: false, cancellationToken).ConfigureAwait(false);
-            if (bytes is not { Length: > 0 })
-            {
-                return null;
-            }
-
-            var profile = JsonSerializer.Deserialize<AccountProfile>(bytes, JsonOptions);
-            var email = profile?.EmailAddress?.Trim();
-            return string.IsNullOrEmpty(email) ? null : email;
+            (status, body) = await session.SendAsync("/api/account", throwOnAuth: true, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
+        catch (ClaudeAuthException refusal) when (refusal.Kind == AuthFailureKind.Session)
+        {
+            return new SessionOwner(SessionOwnerKind.Refused);
+        }
         catch (Exception)
+        {
+            // A region block, a Cloudflare check, a timeout or no connection. This never touches the
+            // poll path's block counter.
+            return new SessionOwner(SessionOwnerKind.CannotTell);
+        }
+
+        if (status is 429 or >= 500)
+        {
+            return new SessionOwner(SessionOwnerKind.CannotTell);
+        }
+
+        return AddressIn(body) is { } email
+            ? new SessionOwner(SessionOwnerKind.Named, email)
+            : new SessionOwner(SessionOwnerKind.Unnamed);
+    }
+
+    /// <inheritdoc />
+    public async Task<SessionOwner> GetStoredSessionOwnerAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+        CancellationToken cancellationToken)
+    {
+        var owner = await GetSessionOwnerAsync(sessionKey, cookieHeader, userAgent, cancellationToken).ConfigureAwait(false);
+        if (owner.Kind == SessionOwnerKind.Refused && accountEndpointRefusesEveryone)
+        {
+            owner = new SessionOwner(SessionOwnerKind.CannotTell);
+        }
+
+        if (owner.Kind is SessionOwnerKind.Named or SessionOwnerKind.Refused)
+        {
+            return owner;
+        }
+
+        try
+        {
+            // A new transport, because an answer to the first request may have cleared the session
+            // cookie from its jar. A request without one is refused however well the session works.
+            using var session = ForSession(sessionKey, cookieHeader, userAgent);
+            await session.GetOrganizationsAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (ClaudeAuthException refusal) when (refusal.Kind == AuthFailureKind.Session)
+        {
+            return new SessionOwner(SessionOwnerKind.Refused);
+        }
+        catch (Exception)
+        {
+            // Not a refusal, so the session is not known to have ended.
+        }
+
+        return owner;
+    }
+
+    /// The address in an <c>/api/account</c> body, or null when the body has another shape.
+    private static string? AddressIn(byte[]? body)
+    {
+        if (body is not { Length: > 0 })
+        {
+            return null;
+        }
+
+        try
+        {
+            var email = JsonSerializer.Deserialize<AccountProfile>(body, JsonOptions)?.EmailAddress?.Trim();
+            return string.IsNullOrEmpty(email) ? null : email;
+        }
+        catch (JsonException)
         {
             return null;
         }
@@ -297,14 +361,19 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
         return JsonSerializer.Deserialize<T>(bytes, JsonOptions);
     }
 
+    /// <summary><see cref="SendAsync"/> for callers that do not need the status.</summary>
+    private async Task<byte[]?> SendRawAsync(string path, bool throwOnAuth, CancellationToken cancellationToken) =>
+        (await SendAsync(path, throwOnAuth, cancellationToken).ConfigureAwait(false)).Body;
+
     /// <summary>
-    /// Build, send, and return the raw response body bytes for a GET to <paramref name="path"/>.
+    /// Build, send, and return the status and raw response body bytes for a GET to <paramref name="path"/>.
     /// Maps 401/403 to <see cref="ClaudeAuthException"/> when <paramref name="throwOnAuth"/> is set;
-    /// any other non-2xx (or an auth status when <paramref name="throwOnAuth"/> is false) returns
-    /// null so the caller treats it as a soft failure. The body is read in full so the caller can
+    /// any other non-2xx (or an auth status when <paramref name="throwOnAuth"/> is false) returns a
+    /// null body so the caller treats it as a soft failure. The body is read in full so the caller can
     /// choose its own decoder (strict STJ for stable shapes, the tolerant parser for <c>/usage</c>).
     /// </summary>
-    private async Task<byte[]?> SendRawAsync(string path, bool throwOnAuth, CancellationToken cancellationToken)
+    private async Task<(int Status, byte[]? Body)> SendAsync(
+        string path, bool throwOnAuth, CancellationToken cancellationToken)
     {
         using var request = BuildRequest(path);
 
@@ -343,16 +412,16 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
                 throw new ClaudeAuthException(status, kind);
             }
 
-            return null;
+            return (status, null);
         }
 
         if (!response.IsSuccessStatusCode)
         {
             DebugLogUnexpectedStatus(status);
-            return null;
+            return (status, null);
         }
 
-        return await response.Content.ReadAsByteArrayAsync(timeoutToken).ConfigureAwait(false);
+        return (status, await response.Content.ReadAsByteArrayAsync(timeoutToken).ConfigureAwait(false));
     }
 
     /// <summary>

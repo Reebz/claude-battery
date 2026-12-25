@@ -784,7 +784,7 @@ public partial class SettingsWindow : Window
                 _orgChoices = result.Orgs;
                 OrgPicker.ItemsSource = OrgPickerView.BuildDisambiguatedLabels(
                     result.Orgs ?? Array.Empty<Organization>(),
-                    _accountStore.Accounts.Select(a => a.OrganizationId).ToList());
+                    result.StoredOrgIds);
                 if (result.Orgs is { Count: > 0 })
                 {
                     OrgPicker.SelectedIndex = 0;

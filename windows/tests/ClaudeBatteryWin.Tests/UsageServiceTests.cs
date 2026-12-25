@@ -1293,15 +1293,14 @@ internal sealed class FakeApi : IClaudeApi
         return Task.FromResult<Credits?>(null);
     }
 
-    /// The poll never calls this; a test asserts the count stays zero.
-    public int AccountEmailCalls { get; private set; }
-
-    public Task<string?> GetAccountEmailAsync(
+    public Task<SessionOwner> GetSessionOwnerAsync(
         string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
-    {
-        AccountEmailCalls++;
-        return Task.FromResult<string?>(null);
-    }
+        => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+
+    public Task<SessionOwner> GetStoredSessionOwnerAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
     public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
         => Task.FromResult<IReadOnlyList<Organization>>(Array.Empty<Organization>());

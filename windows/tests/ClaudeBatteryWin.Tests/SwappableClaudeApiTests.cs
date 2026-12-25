@@ -100,14 +100,14 @@ public class SwappableClaudeApiTests
         public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
             => Task.FromResult<Credits?>(null);
 
-        public Task<string?> GetAccountEmailAsync(
+        public Task<SessionOwner> GetSessionOwnerAsync(
             string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
-        {
-            AccountEmailCalls++;
-            return Task.FromResult<string?>(null);
-        }
+            => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
-        public int AccountEmailCalls { get; private set; }
+        public Task<SessionOwner> GetStoredSessionOwnerAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+            CancellationToken cancellationToken)
+            => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
         public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<Organization>>(Array.Empty<Organization>());

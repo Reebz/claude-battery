@@ -675,12 +675,17 @@ internal sealed class FakeOrgPicker : IOrgPicker
     public bool WasAsked { get; private set; }
     public IReadOnlyList<Organization>? PresentedOrgs { get; private set; }
 
+    /// The organizations the picker was told to mark as already added.
+    public IReadOnlyCollection<string>? MarkedOrgIds { get; private set; }
+
     private TaskCompletionSource<Organization?>? _pending;
 
-    public Task<Organization?> PickAsync(IReadOnlyList<Organization> orgs, CancellationToken cancellationToken)
+    public Task<Organization?> PickAsync(
+        IReadOnlyList<Organization> orgs, IReadOnlyCollection<string> storedOrgIds, CancellationToken cancellationToken)
     {
         WasAsked = true;
         PresentedOrgs = orgs;
+        MarkedOrgIds = storedOrgIds;
 
         if (Gate is not null)
         {
@@ -733,22 +738,20 @@ internal sealed class FakeClaudeApi : IClaudeApi
     public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken) =>
         Task.FromResult<Credits?>(null);
 
-    /// The address GET /api/account returns, or null when the endpoint gives nothing usable.
-    public string? AccountEmail { get; set; }
+    /// Who GET /api/account says is signing in. Refused unless a test says otherwise.
+    public SessionOwner Person { get; set; } = new(SessionOwnerKind.Refused);
 
-    /// When set, the account-email lookup throws it, the way a blocked or timed-out request would.
-    public Exception? AccountEmailThrows { get; set; }
+    public int PersonLookups { get; private set; }
 
-    public int AccountEmailCalls { get; private set; }
-
-    public Task<string?> GetAccountEmailAsync(
+    public Task<SessionOwner> GetSessionOwnerAsync(
         string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
-        AccountEmailCalls++;
-        if (AccountEmailThrows is not null)
-        {
-            throw AccountEmailThrows;
-        }
-        return Task.FromResult(AccountEmail);
+        PersonLookups++;
+        return Task.FromResult(Person);
     }
+
+    /// Every stored session has ended, which is what lets a sign-in repair its entry.
+    public Task<SessionOwner> GetStoredSessionOwnerAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+        CancellationToken cancellationToken) => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 }

@@ -411,37 +411,6 @@ public sealed class AuthManager
     }
 
     /// <summary>
-    /// The address to label an account with (R19). The account endpoint first, because it is the
-    /// signed-in user's own address; the organizations response second, because an organization's
-    /// address is whoever set it up. Null when neither has one, and the caller falls back to
-    /// "Account N". The session asked about is the one passed in, never whatever the shared jar holds.
-    /// </summary>
-    public static async Task<string?> ResolveEmailAsync(
-        IClaudeApi api, IReadOnlyList<Organization> orgs, string sessionKey, string? cookieHeader,
-        string? userAgent, CancellationToken token)
-    {
-        try
-        {
-            var fromAccount = await api.GetAccountEmailAsync(sessionKey, cookieHeader, userAgent, token)
-                .ConfigureAwait(true);
-            if (!string.IsNullOrEmpty(fromAccount))
-            {
-                return fromAccount;
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            // Nothing about this lookup is allowed to fail a sign-in that otherwise worked.
-        }
-
-        return ExtractEmail(orgs);
-    }
-
-    /// <summary>
     /// Whether a label is one the app made up rather than a real address (R21). Only the app's own
     /// "Account N" shape counts: "Accountant 2" and "Account 1 (work)" are things a user typed.
     /// </summary>
@@ -1326,12 +1295,14 @@ public sealed class AuthManager
 
             // Asked once, for every outcome below, and before the picker: that can stay open for minutes
             // while the session just accepted grows old.
-            var resolvedEmail = await ResolveEmailAsync(
-                _api, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+            var person = (await _api.GetSessionOwnerAsync(
+                sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true)).Email;
             if (token.IsCancellationRequested)
             {
                 return;
             }
+            // The organization's address can label a row, but it never says who signed in.
+            var resolvedEmail = person ?? ExtractEmail(orgs);
 
             Organization chosenOrg;
             switch (SelectOrg(orgs, _accountStore.Accounts))
@@ -1360,7 +1331,10 @@ public sealed class AuthManager
                     Organization? picked;
                     try
                     {
-                        picked = await _orgPicker.PickAsync(choice.Orgs!, token).ConfigureAwait(true);
+                        picked = await _orgPicker.PickAsync(
+                            choice.Orgs!,
+                            AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, person),
+                            token).ConfigureAwait(true);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
@@ -1396,11 +1370,10 @@ public sealed class AuthManager
                 return;
             }
 
-            var email = resolvedEmail ?? $"Account {_accountStore.Accounts.Count + 1}";
-
             var account = new Account
             {
-                Email = email,
+                // Only the person's own address: the store tells people apart by it.
+                Email = person ?? $"Account {_accountStore.Accounts.Count + 1}",
                 SessionKey = sessionKey,
                 OrganizationId = chosenOrg.Uuid,
                 // Kept so two organizations of one login can be told apart in every list (R20).
@@ -1418,28 +1391,30 @@ public sealed class AuthManager
                 PlanUpdatedAt = DateTimeOffset.UtcNow,
             };
 
-            // Whether this organization already had an account decides whether it counts as repaired
-            // in the confirmation below: a brand-new add is not a repair.
-            var existedBefore = _accountStore.Accounts.Any(a => a.OrganizationId == chosenOrg.Uuid);
-
-            // UpsertAccount returns false ONLY when a genuinely new account would exceed the account
-            // limit; a duplicate org id updates the existing account in place (re-auth, no lockout),
-            // so repairing an account at the limit always succeeds (R58).
+            // The limit only ever refuses a genuinely new account; an entry this person already has is
+            // updated in place (re-auth, no lockout), so repairing an account at the limit always
+            // succeeds (R58).
             // A secret-blob write failure throws AccountPersistenceException (caught below) with
             // nothing changed in the store.
-            if (!_accountStore.UpsertAccount(account))
+            var saved = _accountStore.UpsertAccount(account);
+            if (saved.Outcome == UpsertOutcome.LimitReached)
             {
                 HandleOrgDiscoveryFailure("Account limit reached.");
                 return;
             }
+            if (saved.Outcome == UpsertOutcome.CannotChoose)
+            {
+                HandleOrgDiscoveryFailure("Connection error. Please try again.");
+                return;
+            }
 
-            // Activate whichever account now owns this org (new id, or the pre-existing one on re-auth),
+            // Activate the entry that took the session (new id, or the pre-existing one on re-auth),
             // but ONLY when it is not already active. UpsertAccount already activates+bumps the active
             // account on an in-place re-auth, and auto-activates the very first account; calling SwitchTo
             // again would double-bump the request generation and superfluously re-activate (issue #18).
             // Mac parity: fetchOrganizationId switches to the logged-in account (incl. a re-auth of a
             // non-active one); the only change here is dropping the redundant second bump.
-            var owning = _accountStore.Accounts.FirstOrDefault(a => a.OrganizationId == chosenOrg.Uuid);
+            var owning = _accountStore.Accounts.FirstOrDefault(a => a.Id == saved.EntryId);
             if (owning is not null)
             {
                 // Refresh the stored plan from this response. On a re-authentication this is the only
@@ -1464,7 +1439,8 @@ public sealed class AuthManager
                 _accountStore.SwitchTo(owning.Id);
             }
 
-            ReportRepair(siblings, signedInOrgRepaired: existedBefore);
+            // A brand-new add is not a repair, so it does not count as one in the confirmation.
+            ReportRepair(siblings, signedInOrgRepaired: saved.Outcome == UpsertOutcome.Updated);
 
             // Success: clear pending state, close the window, notify.
             _pendingSessionKey = null;
@@ -1718,7 +1694,12 @@ public interface ILoginWebViewFactory
 /// </summary>
 public interface IOrgPicker
 {
-    Task<Organization?> PickAsync(IReadOnlyList<Organization> orgs, CancellationToken cancellationToken);
+    /// <param name="storedOrgIds">
+    /// Organizations the person signing in already has an entry for, so those rows can be marked (R25).
+    /// One that only somebody else is stored in is not among them: picking it adds a second entry.
+    /// </param>
+    Task<Organization?> PickAsync(
+        IReadOnlyList<Organization> orgs, IReadOnlyCollection<string> storedOrgIds, CancellationToken cancellationToken);
 
     /// Resume any in-flight pick with null (cancel). Idempotent; a no-op when none is pending.
     void CancelPending();

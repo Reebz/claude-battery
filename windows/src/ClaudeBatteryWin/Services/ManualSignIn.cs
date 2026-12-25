@@ -228,23 +228,27 @@ public sealed class ManualSignIn
             return ManualSignInResult.NoOrganizations;
         }
 
-        // The signed-in address, for the account label. Never fails the paste (R19). It can still
-        // throw on the caller's own cancel, and the jar holds the pasted credential at that point, so
-        // restore the active account's cookies first like every other early exit.
-        string? resolvedEmail;
+        // Who the pasted session belongs to, for the label and to tell two people in one organization
+        // apart. Never fails the paste (R19). It can still throw on the caller's own cancel, and the
+        // jar holds the pasted credential at that point, so restore the active account's cookies first
+        // like every other early exit.
+        string? person;
         try
         {
             // No User-Agent to give: the browser the header was copied from is not known here.
-            resolvedEmail = await AuthManager.ResolveEmailAsync(
-                _api, orgs, parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken)
-                .ConfigureAwait(true);
+            person = (await _api.GetSessionOwnerAsync(
+                parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken)
+                .ConfigureAwait(true)).Email;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             _accountStore.RestoreActiveCookies();
             throw;
         }
-        var email = resolvedEmail ?? $"Account {_accountStore.Accounts.Count + 1}";
+        // The organization's address can label a row, but it never says who signed in, and the store
+        // tells people apart by the address it is given.
+        var resolvedEmail = person ?? AuthManager.ExtractEmail(orgs);
+        var email = person ?? $"Account {_accountStore.Accounts.Count + 1}";
 
         // ONE org-selection rule, shared with the WebView path (AuthManager.SelectOrg); never blindly
         // orgs[0]. The manual path ignores the carried account id and resolves the account by org id.
@@ -263,7 +267,8 @@ public sealed class ManualSignIn
             // re-primes via UpsertAccount + SwitchTo once a choice is made.
             _pending = (parsed.SessionKey, parsed.CookieHeader, email, orgs, resolvedEmail);
             _accountStore.RestoreActiveCookies();
-            return ManualSignInResult.NeedsOrgChoice(selection.Orgs!);
+            return ManualSignInResult.NeedsOrgChoice(
+                selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, person));
         }
 
         // Single organization: AddOrReactivate re-primes the jar to the chosen account on success,
@@ -345,10 +350,10 @@ public sealed class ManualSignIn
         Organization org, string sessionKey, string? cookieHeader, string email,
         IReadOnlyList<Organization> orgs, string? resolvedEmail)
     {
-        // UpsertAccount adds a new account OR updates an existing org in place (the corrected Mac
+        // UpsertAccount adds a new account OR updates this person's entry in place (the corrected Mac
         // re-auth path); it primes the jar + bumps the generation when the account becomes/stays
-        // active. A false return means a genuinely new account would exceed the account cap; an
-        // AccountPersistenceException means the secret blob could not be written (nothing changed).
+        // active. An AccountPersistenceException means the secret blob could not be written (nothing
+        // changed).
         var account = new Account
         {
             Email = email,
@@ -368,7 +373,8 @@ public sealed class ManualSignIn
         var repaired = 0;
         try
         {
-            if (!_accountStore.UpsertAccount(account))
+            var saved = _accountStore.UpsertAccount(account);
+            if (saved.Outcome is UpsertOutcome.LimitReached or UpsertOutcome.CannotChoose)
             {
                 // Nothing was stored, but the jar may still hold the pasted credential from discovery
                 // (the single-org route primes it and comes straight here). Put the active account's
@@ -376,7 +382,9 @@ public sealed class ManualSignIn
                 // someone else's cookies, gets a 401/403 and is marked expired. Mac parity: a
                 // limit-reached result restores (restoreActiveJar after addOrReactivateManualAccount).
                 _accountStore.RestoreActiveCookies();
-                return ManualSignInResult.AccountLimitReached;
+                return saved.Outcome == UpsertOutcome.LimitReached
+                    ? ManualSignInResult.AccountLimitReached
+                    : ManualSignInResult.ConnectionError;
             }
 
             // Make the just-upserted account active so its session is the one polled, but only when it is
@@ -384,7 +392,7 @@ public sealed class ManualSignIn
             // in-place re-auth of the active one; an unconditional SwitchTo would double-bump the request
             // generation (the issue #18 pattern, applied here for parity). SwitchTo still covers the
             // add-a-non-first-account and pick-a-different-org cases.
-            resolved = _accountStore.Accounts.First(a => a.OrganizationId == org.Uuid);
+            resolved = _accountStore.Accounts.First(a => a.Id == saved.EntryId);
 
             // Refresh the stored plan from this paste's organizations response, the same way the
             // sign-in window does (R9, R56).
@@ -477,6 +485,9 @@ public sealed record ManualSignInResult
     /// Org choices for <see cref="ResultKind.NeedsOrgChoice"/>.
     public IReadOnlyList<Organization>? Orgs { get; private init; }
 
+    /// For <see cref="ResultKind.NeedsOrgChoice"/>: the organizations this person already has an entry for.
+    public IReadOnlyList<string>? StoredOrgIds { get; private init; }
+
     /// For <see cref="ResultKind.AuthFailed"/>: true when only a bare sessionKey was pasted, so the
     /// likely cause is a missing HttpOnly <c>__cf_bm</c> (Cloudflare block) and the user should paste
     /// the full Cookie header. Mirrors the Mac <c>authFailed(suggestFullHeader:)</c>.
@@ -503,8 +514,9 @@ public sealed record ManualSignInResult
             ActiveAccountRefreshed = activeAccountRefreshed,
         };
 
-    public static ManualSignInResult NeedsOrgChoice(IReadOnlyList<Organization> orgs) =>
-        new() { Kind = ResultKind.NeedsOrgChoice, Orgs = orgs };
+    public static ManualSignInResult NeedsOrgChoice(
+        IReadOnlyList<Organization> orgs, IReadOnlyList<string> storedOrgIds) =>
+        new() { Kind = ResultKind.NeedsOrgChoice, Orgs = orgs, StoredOrgIds = storedOrgIds };
 
     public static readonly ManualSignInResult InvalidInput = new() { Kind = ResultKind.InvalidInput };
 

@@ -79,9 +79,7 @@ public sealed class ManualSignInTests : IDisposable
         public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
             => Task.FromResult<Credits?>(null);
 
-        public string? AccountEmail;
-
-        public Task<string?> GetAccountEmailAsync(
+        public Task<SessionOwner> GetSessionOwnerAsync(
             string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
         {
             if (CancelOnEmailLookup is not null)
@@ -89,8 +87,13 @@ public sealed class ManualSignInTests : IDisposable
                 CancelOnEmailLookup.Cancel();
                 cancellationToken.ThrowIfCancellationRequested();
             }
-            return Task.FromResult(AccountEmail);
+            return Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
         }
+
+        public Task<SessionOwner> GetStoredSessionOwnerAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+            CancellationToken cancellationToken)
+            => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
         public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
         {

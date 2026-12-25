@@ -89,12 +89,12 @@ public sealed class AppShellFixesTests : IDisposable
         var uiThread = Environment.CurrentManagedThreadId;
         var store = new AccountStore(
             new CookieContainer(), new SecretStore(Path.Combine(_root, "secrets")), Path.Combine(_root, "accounts.json"));
-        Assert.True(store.UpsertAccount(new Account
+        store.UpsertAccount(new Account
         {
             Email = "user-org-1@example.com",
             SessionKey = "sk-org-1",
             OrganizationId = "org-1",
-        }));
+        });
         var id = store.Accounts[0].Id;
         var measurement = RatioMeasurement.Updated(null, 100, null, 63, null);
 

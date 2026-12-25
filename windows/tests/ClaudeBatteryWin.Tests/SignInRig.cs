@@ -23,6 +23,31 @@ internal sealed class FakeClaudeServer
     /// This is where a test puts what the user does in the meantime.
     public Action<string>? WhileAnswering { get; set; }
 
+    /// <summary>
+    /// Answers a request in place of the usual reply, given its path and the session it carried. Null
+    /// leaves the usual reply.
+    /// </summary>
+    public Func<string, string?, HttpResponseMessage?>? AnswersInstead { get; set; }
+
+    /// <summary>What claude.ai, or the way to it, can answer besides the usual reply.</summary>
+    public static HttpResponseMessage Answer(string name) => name switch
+    {
+        "200 without an address" => Json(HttpStatusCode.OK, "{}"),
+        "200 in another shape" => Json(HttpStatusCode.OK, "{\"email_address\":42}"),
+        "200 web page" => Page(HttpStatusCode.OK),
+        "401" => Json(HttpStatusCode.Unauthorized, "{}"),
+        "403" => Json(HttpStatusCode.Forbidden, "{}"),
+        "404" => Json(HttpStatusCode.NotFound, "{}"),
+        "429" => Json(HttpStatusCode.TooManyRequests, "{}"),
+        "500" => Json(HttpStatusCode.InternalServerError, "{}"),
+        "region block" => Json(
+            HttpStatusCode.Forbidden, "{\"error\":{\"details\":{\"error_code\":\"region_unavailable\"}}}"),
+        "Cloudflare check" => Page(HttpStatusCode.Forbidden),
+        "timeout" => throw new TaskCanceledException(),
+        "no connection" => throw new HttpRequestException(),
+        _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
+    };
+
     /// Sessions nobody was registered for are refused.
     public void Knows(string sessionKey, string email, params string[] organizations) =>
         _people[sessionKey] = (email, organizations);
@@ -30,7 +55,7 @@ internal sealed class FakeClaudeServer
     public ClaudeApi Connect(CookieContainer jar, string userAgent) =>
         new(jar, userAgent, ownJar => new Handler(this, ownJar));
 
-    private HttpResponseMessage Answer(string path, string? sessionKey)
+    private HttpResponseMessage UsualAnswer(string path, string? sessionKey)
     {
         if (sessionKey is null || !_people.TryGetValue(sessionKey, out var person))
         {
@@ -45,6 +70,9 @@ internal sealed class FakeClaudeServer
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
+    private static HttpResponseMessage Page(HttpStatusCode status) =>
+        new(status) { Content = new StringContent("<html></html>", Encoding.UTF8, "text/html") };
+
     private sealed class Handler(FakeClaudeServer server, CookieContainer jar) : HttpMessageHandler
     {
         private bool _disposed;
@@ -57,9 +85,21 @@ internal sealed class FakeClaudeServer
             server.Requests.Add((path, sessionKey, string.Join(" ", request.Headers.GetValues("User-Agent"))));
             server.WhileAnswering?.Invoke(path);
             // Replacing a transport cuts off whatever is still running on it.
-            return _disposed
-                ? throw new TaskCanceledException()
-                : Task.FromResult(server.Answer(path, sessionKey));
+            if (_disposed)
+            {
+                throw new TaskCanceledException();
+            }
+
+            var answer = server.AnswersInstead?.Invoke(path, sessionKey) ?? server.UsualAnswer(path, sessionKey);
+            // What an answer sets or clears is in the jar for the next request, as on a real connection.
+            if (answer.Headers.TryGetValues("Set-Cookie", out var cookies))
+            {
+                foreach (var cookie in cookies)
+                {
+                    jar.SetCookies(request.RequestUri, cookie);
+                }
+            }
+            return Task.FromResult(answer);
         }
 
         protected override void Dispose(bool disposing)

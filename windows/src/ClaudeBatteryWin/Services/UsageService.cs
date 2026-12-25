@@ -269,7 +269,9 @@ public sealed class UsageService : IDisposable
     /// Store the organization and the account it belongs to as one pair (A1). The account is read
     /// by the caller on its own thread (the UI thread in the app) and kept only when it really is
     /// that organization's account, so a poll never folds one account's readings into another's
-    /// measurement. MUST be called inside the <c>_gate</c> lock.
+    /// measurement. Two people can be stored in one organization, and the id cannot tell those
+    /// apart, so the app must publish the active account before every start or switch of polling.
+    /// MUST be called inside the <c>_gate</c> lock.
     /// </summary>
     private void SetAccount(string organizationId, Account? account)
     {

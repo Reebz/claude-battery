@@ -1,6 +1,5 @@
 using System.IO;
 using System.Net;
-using System.Net.Http;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using Xunit;
@@ -69,7 +68,7 @@ public sealed class AccountLabelTests : IDisposable
         var api = new FakeClaudeApi
         {
             Orgs = new[] { Org("org-1") },
-            AccountEmail = "real@example.com",
+            Person = new SessionOwner(SessionOwnerKind.Named, "real@example.com"),
         };
         var (manager, web, store) = NewManager(api);
 
@@ -78,7 +77,7 @@ public sealed class AccountLabelTests : IDisposable
         await manager.LastDiscoveryTask!;
 
         Assert.Equal("real@example.com", Assert.Single(store.Accounts).Email);
-        Assert.Equal(1, api.AccountEmailCalls); // once per sign-in, never on a poll
+        Assert.Equal(1, api.PersonLookups); // once per sign-in, never on a poll
     }
 
     [Fact]
@@ -87,7 +86,7 @@ public sealed class AccountLabelTests : IDisposable
         var api = new FakeClaudeApi
         {
             Orgs = new[] { Org("org-1", email: "from-org@example.com") },
-            AccountEmail = null,
+            Person = new SessionOwner(SessionOwnerKind.Unnamed),
         };
         var (manager, web, store) = NewManager(api);
 
@@ -101,7 +100,7 @@ public sealed class AccountLabelTests : IDisposable
     [Fact]
     public async Task NeitherSourceHasAnAddress_UsesAPlaceholderThatCanBeRepairedLater()
     {
-        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") }, AccountEmail = null };
+        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") } };
         var (manager, web, store) = NewManager(api);
 
         manager.PresentLogin();
@@ -114,34 +113,16 @@ public sealed class AccountLabelTests : IDisposable
     }
 
     [Theory]
-    [InlineData(403)]
-    [InlineData(429)]
-    public async Task AccountEndpointBlocked_CompletesTheSignInAnyway(int status)
+    [InlineData(nameof(SessionOwnerKind.Refused))]
+    [InlineData(nameof(SessionOwnerKind.CannotTell))]
+    public async Task AccountEndpointBlocked_CompletesTheSignInAnyway(string answer)
     {
         // A blocked cosmetic lookup must never turn a working sign-in into a failure, and must never
         // be counted as a Cloudflare block against the poll path.
         var api = new FakeClaudeApi
         {
             Orgs = new[] { Org("org-1", email: "from-org@example.com") },
-            AccountEmailThrows = new ClaudeAuthException(status),
-        };
-        var (manager, web, store) = NewManager(api);
-
-        manager.PresentLogin();
-        web.RaiseCookiesObserved(FreshCookies());
-        await manager.LastDiscoveryTask!;
-
-        Assert.Equal(LoginStateKind.Active, manager.LoginState.Kind);
-        Assert.Equal("from-org@example.com", Assert.Single(store.Accounts).Email);
-    }
-
-    [Fact]
-    public async Task AccountEndpointThrows_CompletesTheSignInAnyway()
-    {
-        var api = new FakeClaudeApi
-        {
-            Orgs = new[] { Org("org-1", email: "from-org@example.com") },
-            AccountEmailThrows = new HttpRequestException("simulated transport failure"),
+            Person = new SessionOwner(Enum.Parse<SessionOwnerKind>(answer)),
         };
         var (manager, web, store) = NewManager(api);
 
@@ -213,8 +194,10 @@ public sealed class AccountLabelTests : IDisposable
 
     // --- Never relabel a real address -----------------------------------------------------------
 
-    [Fact]
-    public async Task ReAuthWithNoAddressAnywhere_KeepsTheRealOneAlreadyStored()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("billing@example.com")]
+    public async Task ReAuthWhenNobodyIsNamed_RepairsTheOnlyEntryAndKeepsItsAddress(string? organizationsAddress)
     {
         var store = NewStore();
         store.UpsertAccount(new Account
@@ -224,15 +207,17 @@ public sealed class AccountLabelTests : IDisposable
             OrganizationId = "org-1",
         });
 
-        // Two logins can share one organization; the row belongs to whoever added it first.
-        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") }, AccountEmail = null };
+        // The organization's own address is not a second person, so it must not add a second entry.
+        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1", email: organizationsAddress) } };
         var (manager, web, _) = NewManager(api, store);
 
         manager.PresentLogin();
         web.RaiseCookiesObserved(FreshCookies());
         await manager.LastDiscoveryTask!;
 
-        Assert.Equal("first-owner@example.com", Assert.Single(store.Accounts).Email);
+        var account = Assert.Single(store.Accounts);
+        Assert.Equal("first-owner@example.com", account.Email);
+        Assert.Equal("sk-fresh", account.SessionKey);
     }
 
     [Fact]
@@ -246,7 +231,11 @@ public sealed class AccountLabelTests : IDisposable
             OrganizationId = "org-1",
         });
 
-        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") }, AccountEmail = "real@example.com" };
+        var api = new FakeClaudeApi
+        {
+            Orgs = new[] { Org("org-1") },
+            Person = new SessionOwner(SessionOwnerKind.Named, "real@example.com"),
+        };
         var (manager, web, _) = NewManager(api, store);
 
         manager.PresentLogin();

@@ -12,9 +12,10 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// All methods are cancelable. The active account's cookies must already be primed into the
 /// shared cookie jar (via the AccountStore activation boundary) before these are called; the
-/// transport does not take a session key per call. The one exception is
-/// <see cref="GetAccountEmailAsync"/>, which is told whose session to ask about. Mirrors the Mac
-/// <c>ClaudeAPI</c> request surface (Services/ClaudeAPI.swift): same endpoints, same header set.
+/// transport does not take a session key per call. The two exceptions are
+/// <see cref="GetSessionOwnerAsync"/> and <see cref="GetStoredSessionOwnerAsync"/>, which are told
+/// whose session to ask about. Mirrors the Mac <c>ClaudeAPI</c> request surface
+/// (Services/ClaudeAPI.swift): same endpoints, same header set.
 /// </summary>
 public interface IClaudeApi
 {
@@ -37,11 +38,12 @@ public interface IClaudeApi
     Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken);
 
     /// <summary>
-    /// The signed-in address, from <c>GET /api/account</c> (R19).
+    /// Who a session belongs to, from <c>GET /api/account</c>: the entry's label (R19) and what tells
+    /// two people in one organization apart (#64).
     ///
-    /// Returns null on anything at all that goes wrong - a non-200, a Cloudflare block, a decode
-    /// failure, a timeout - because this is a cosmetic label lookup and a sign-in must never fail
-    /// over it. Runs once per sign-in, never on the poll.
+    /// Never throws except on the caller's own cancellation. What went wrong is part of the answer,
+    /// because a sign-in may only write over a stored entry when it knows whose entry that is. Never
+    /// called by the poll.
     ///
     /// The request goes out on a transport of its own, with only the given session's cookies. The
     /// shared jar can change hands at any moment (an account switch, a removal, a second sign-in),
@@ -50,8 +52,24 @@ public interface IClaudeApi
     /// <param name="cookieHeader">The session's full cookie set, or null to send the session key alone.</param>
     /// <param name="userAgent">The browser the cookies were issued to, or null when that is not known,
     /// which keeps the User-Agent this transport already sends.</param>
-    Task<string?> GetAccountEmailAsync(
+    Task<SessionOwner> GetSessionOwnerAsync(
         string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The same question about a session that is already stored, whose session may have ended. When
+    /// <c>GET /api/account</c> neither names a person nor refuses the session,
+    /// <c>GET /api/organizations</c> is asked with the same cookies, and only its refusal means that
+    /// the session has ended. That is at most two requests.
+    /// </summary>
+    /// <param name="accountEndpointRefusesEveryone">
+    /// True when <c>GET /api/account</c> also refused the session that is signing in right now. That
+    /// session works, so a refusal there says nothing about the stored one and the organizations
+    /// request decides. Without this, a closed endpoint would make every stored session look ended,
+    /// and the next person to sign in would overwrite a working entry (#64).
+    /// </param>
+    Task<SessionOwner> GetStoredSessionOwnerAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+        CancellationToken cancellationToken);
 
     /// <summary>
     /// Fetch and decode <c>GET /api/organizations</c> for org discovery (U7). Never returns the
@@ -65,6 +83,32 @@ public interface IClaudeApi
     /// outage reads as a connection error rather than "no organizations". The message is a constant
     /// with no body or header material (redaction gate).</exception>
     Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>What claude.ai answered when asked whose session it was sent.</summary>
+/// <param name="Email">The person's address. Set only for <see cref="SessionOwnerKind.Named"/>.</param>
+public sealed record SessionOwner(SessionOwnerKind Kind, string? Email = null);
+
+/// <summary>See <see cref="SessionOwner"/>.</summary>
+public enum SessionOwnerKind
+{
+    /// <summary>Claude named the person.</summary>
+    Named,
+
+    /// <summary>
+    /// Claude answered but named nobody: a 200 without an address, a 404, or anything else that is
+    /// neither a refusal nor a failure. Happens if the endpoint moves or changes.
+    /// </summary>
+    Unnamed,
+
+    /// <summary>Claude refused the session: a 401, or a 403 that is not one of the blocks below.</summary>
+    Refused,
+
+    /// <summary>
+    /// No answer about this session: no connection, a timeout, a 429, a 5xx, a region block or a
+    /// Cloudflare check. Asking again later can succeed.
+    /// </summary>
+    CannotTell,
 }
 
 /// <summary>

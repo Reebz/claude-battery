@@ -3,8 +3,8 @@ namespace ClaudeBatteryWin.Models;
 /// <summary>
 /// A signed-in claude.ai account. Mirrors the Mac <c>Account</c> struct
 /// (Services/StorageService.swift) field-for-field. The AccountStore holds up to
-/// <see cref="Services.AccountStore.MaxAccounts"/> of them, with organization-id uniqueness
-/// enforced on add.
+/// <see cref="Services.AccountStore.MaxAccounts"/> of them, one for each person in each organization
+/// (<see cref="Services.AccountOwner"/>).
 ///
 /// Persistence differs from the Mac: <see cref="SessionKey"/> and <see cref="AllCookieHeader"/>
 /// are DPAPI-encrypted at rest (U5), not stored in plaintext. The model itself carries the
@@ -14,16 +14,21 @@ namespace ClaudeBatteryWin.Models;
 /// </summary>
 public sealed record Account
 {
+    /// The low-usage alert level a new account starts with.
+    public const double DefaultNotificationThreshold = 20.0;
+
     public Guid Id { get; init; } = Guid.NewGuid();
 
-    /// Account email, used as the default display name. May be a placeholder like "Account 1"
-    /// for migrated single-account installs.
+    /// The address of the person signed in, used as the default display name and, with
+    /// <see cref="OrganizationId"/>, to tell one account from another. A placeholder like "Account 1"
+    /// means claude.ai did not name anybody.
     public required string Email { get; init; }
 
     /// The HttpOnly <c>sessionKey</c> cookie value. DPAPI-encrypted at rest.
     public required string SessionKey { get; init; }
 
-    /// The claude.ai organization UUID this account monitors. Unique across accounts.
+    /// The claude.ai organization UUID this account monitors. Not unique across accounts: two people
+    /// can be stored in one organization.
     public required string OrganizationId { get; init; }
 
     /// Optional user-chosen nickname (trimmed, max 30 chars). Null falls back to <see cref="Email"/>.
@@ -43,7 +48,7 @@ public sealed record Account
     public DateTimeOffset AddedDate { get; init; } = DateTimeOffset.UtcNow;
 
     /// Weekly-remaining percentage below which a low-usage toast fires (R19). Default 20.
-    public double NotificationThreshold { get; init; } = 20.0;
+    public double NotificationThreshold { get; init; } = DefaultNotificationThreshold;
 
     /// Dedup latch for the low-usage notification. Set on confirmed delivery, cleared when
     /// remaining climbs back to/above the threshold (U11).

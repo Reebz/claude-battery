@@ -197,6 +197,84 @@ public sealed class RepairAllTests : IDisposable
         return (manager, web, picker, store, confirmations);
     }
 
+    // --- Two people in one organization (issue #64) ---------------------------------------------
+
+    /// Null from the window, which reports through its own state instead.
+    private static async Task<ManualSignInResult?> SignInBy(string route, SignInRig rig, string sessionKey)
+    {
+        if (route == "paste")
+        {
+            return await rig.Paste.SignInAsync($"sessionKey={sessionKey}; cf_clearance=cl-{sessionKey}");
+        }
+
+        await rig.SignInThroughTheWindowAsync(sessionKey);
+        return null;
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task ASecondPersonInAStoredOrganization_GetsTheirOwnEntryAndIsTheActiveOne(string route)
+    {
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-1") with { RateLimitTier = "tier-of-alice" });
+        var alice = store.Accounts[0];
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+
+        await SignInBy(route, rig, "sk-BOB");
+
+        Assert.Equal(2, store.Accounts.Count);
+        Assert.Equal(alice, store.Accounts.Single(a => a.Id == alice.Id)); // her session, plan and all
+        Assert.Equal("bob@example.com", store.ActiveAccount!.Email);
+        Assert.Equal("sk-BOB", store.ActiveAccount.SessionKey);
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task TwoPeopleStoredAndNobodyNamed_ChangesNothingAndAsksToTryAgain(string route)
+    {
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-1"));
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-BOB", "org-1"));
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB-2", "bob@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, _) => path == "/api/account" ? FakeClaudeServer.Answer("timeout") : null;
+
+        var result = await SignInBy(route, rig, "sk-BOB-2");
+
+        Assert.Equal(
+            new[] { "org-1: alice@example.com with sk-ALICE", "org-1: bob@example.com with sk-BOB" }, rig.StoredEntries());
+        Assert.Equal("sk-ALICE", SignInRig.SessionKeyIn(_jar)); // she is active, and polling goes on as her
+        if (route == "paste")
+        {
+            Assert.Equal(ManualSignInResult.ResultKind.ConnectionError, result!.Kind);
+        }
+        else
+        {
+            Assert.Equal(LoginState.ErrorWith("Connection error. Please try again."), rig.Manager.LoginState);
+        }
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task ThePickerMarksOnlyWhatThisPersonAlreadyHas(string route)
+    {
+        // "org-1" is stored, but for somebody else: choosing it adds an entry, so it is not marked.
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-1"));
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-BOB", "org-2"));
+        store.UpsertAccount(SignInRig.Stored("Account 3", "sk-WHO", "org-3")); // may be his
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB-2", "bob@example.com", "org-1", "org-2", "org-3", "org-4");
+
+        var result = await SignInBy(route, rig, "sk-BOB-2");
+
+        Assert.Equal(new[] { "org-2", "org-3" }, route == "paste" ? result!.StoredOrgIds! : rig.Picker.MarkedOrgIds!);
+    }
+
     // --- A second organization of the same login can be added -----------------------------------
 
     [Fact]
