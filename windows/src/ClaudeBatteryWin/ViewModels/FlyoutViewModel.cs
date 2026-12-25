@@ -848,10 +848,6 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         }
     }
 
-    /// The Windows analog of the Mac "Right-click the battery icon in your menu bar for Settings."
-    /// hint -- Windows has a tray icon, not a menu bar.
-    public const string SettingsHint = "Right-click the tray icon for Settings.";
-
     /// <summary>
     /// The distinct re-auth detail copy shown when a saved account's security data could not be read
     /// on this PC (a DPAPI drop: profile copy / SID change), so it is not mistaken for the

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -243,9 +244,8 @@ public class FlyoutSnapshotSpikeTests
         Assert.True(texts.Count(t => t.Text == "Weekly") == 1, "expected one Weekly card. " + found);
         Assert.Equal(runOut, texts.SingleOrDefault(t => t.Text.StartsWith("Out in", StringComparison.Ordinal))?.Text ?? "");
 
-        Rect Place(TextBlock text) => text.TransformToAncestor(root).TransformBounds(new Rect(text.RenderSize));
-        var percent = Place(texts.First(t => t.Text == vm.WeeklyCard!.PercentLabel));
-        var countdown = Place(texts.Single(t => t.Text == vm.WeeklyCard!.Countdown));
+        var percent = Place(texts.First(t => t.Text == vm.WeeklyCard!.PercentLabel), root);
+        var countdown = Place(texts.Single(t => t.Text == vm.WeeklyCard!.Countdown), root);
         Assert.True(
             countdown.Left > percent.Right && countdown.Top < percent.Bottom + 40,
             $"the countdown should be beside the dial. Percentage at {percent}, countdown at {countdown}. {found}");
@@ -270,6 +270,105 @@ public class FlyoutSnapshotSpikeTests
         Assert.DoesNotContain("Weekly", texts);
         Assert.DoesNotContain(texts, t => t.EndsWith('%'));
     }
+
+    /// <summary>
+    /// With no numbers to show, the account list and the footer are still there. The buttons are listed from
+    /// top to bottom by the names a screen reader says, which the smoke-launch job looks for too.
+    /// </summary>
+    [WpfTheory]
+    [InlineData("expired", 2, "Session expired",
+        "Sign in again, you@example.com, Rename this account, work@example.com, Rename this account, Add Account, Settings")]
+    [InlineData("loading", 2, "Fetching usage...",
+        "you@example.com, Rename this account, work@example.com, Rename this account, Add Account, Settings")]
+    [InlineData("loading-one-account", 1, "Fetching usage...", "Add another account, Settings")]
+    public void WithoutNumbers_TheAccountsAndTheFooterStay(string name, int accounts, string says, string buttons)
+    {
+        var vm = BusyPanelViewModel();
+        vm.Accounts = vm.Accounts.Take(accounts).ToArray();
+        vm.LatestReading = null;
+        vm.IsFailing = name == "expired";
+        vm.Refusal = vm.IsFailing ? AuthFailureKind.Session : null;
+
+        var (root, picture) = RenderPanel(vm, scale: 2);
+        SavePng(picture, $"flyout-accounts-{name}-200");
+
+        var shown = Visible<Button>(root).ToList();
+        Assert.Equal(buttons, string.Join(", ", shown.Select(AutomationProperties.GetName)));
+        Assert.Equal(shown.OrderBy(b => Place(b, root).Top), shown);
+        var texts = VisibleTexts(root).Select(t => t.Text).ToList();
+        Assert.Contains(says, texts);
+        Assert.Contains(vm.FooterText, texts);
+    }
+
+    /// <summary>
+    /// Ten accounts on a screen with 550 units above the taskbar. Everything but the footer scrolls, so the
+    /// footer is always there and the last account can be reached.
+    /// </summary>
+    [WpfFact]
+    public void TenAccountsOnALowScreen_ScrollAboveAFooterThatStays()
+    {
+        var vm = PanelWithManyAccounts(10);
+        var limit = FlyoutPlacement.MaxHeightDips(new PlacementRect(0, 0, 1000, 550), sy: 1);
+
+        var (root, picture) = RenderPanel(vm, scale: 2, limit);
+        SavePng(picture, "flyout-ten-accounts-top-200");
+
+        Assert.InRange(root.ActualHeight, limit - 1, limit);
+        var scroller = Visible<ScrollViewer>(root).First();
+        var rows = Visible<Button>(root)
+            .Where(b => AutomationProperties.GetName(b).EndsWith("@example.com", StringComparison.Ordinal)).ToList();
+        var footer = VisibleTexts(root).Single(t => t.Text == vm.FooterText);
+        var gear = Visible<Button>(root).Single(b => AutomationProperties.GetName(b) == "Settings");
+        Assert.True(Place(rows[^1], root).Top > Place(scroller, root).Bottom, "the panel is too short to need scrolling");
+
+        // A line between two rows and none above the first. With it a row is as high as on the Mac.
+        Assert.Equal(new double[] { 0, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, rows.Select(b => b.BorderThickness.Top));
+        Assert.All(rows.Skip(1), b => Assert.Equal(35, b.ActualHeight, 0));
+
+        var before = (Place(footer, root), Place(gear, root));
+        scroller.ScrollToEnd();
+        root.UpdateLayout();
+        SavePng(Draw(root, scale: 2), "flyout-ten-accounts-end-200");
+
+        Assert.Equal(before, (Place(footer, root), Place(gear, root)));
+        Assert.InRange(Place(gear, root).Bottom, Place(scroller, root).Bottom, root.ActualHeight);
+        Assert.InRange(Place(rows[^1], root).Bottom, Place(scroller, root).Top, Place(scroller, root).Bottom + 1);
+    }
+
+    /// <summary>The window keeps to the screen by itself. This many accounts are too high for any screen.</summary>
+    [WpfFact]
+    public void APanelTooTallForTheScreen_OpensInsideIt()
+    {
+        EnsureApplication();
+        var window = new FlyoutWindow { DataContext = PanelWithManyAccounts(100) };
+        try
+        {
+            window.ShowAtTray();
+
+            var screen = SystemParameters.WorkArea;
+            Assert.InRange(window.ActualHeight, screen.Height / 2, screen.Height);
+            Assert.InRange(window.Top, screen.Top, screen.Bottom - window.ActualHeight + 1);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static FlyoutViewModel PanelWithManyAccounts(int count)
+    {
+        var vm = BusyPanelViewModel();
+        vm.Accounts = Enumerable.Range(1, count)
+            .Select(i => SignInRig.Stored($"person{i}@example.com", $"sk-{i}", $"org-{i}"))
+            .ToArray();
+        vm.ActiveAccountId = vm.Accounts[0].Id;
+        vm.CanAddAccount = false;
+        return vm;
+    }
+
+    /// <summary>Where on the panel an element is.</summary>
+    private static Rect Place(FrameworkElement element, FrameworkElement root) =>
+        element.TransformToAncestor(root).TransformBounds(new Rect(element.RenderSize));
 
     /// <summary>The text blocks a user would see.</summary>
     private static List<TextBlock> VisibleTexts(DependencyObject parent) =>
@@ -296,8 +395,12 @@ public class FlyoutSnapshotSpikeTests
         }
     }
 
-    /// <summary>The content of a real <see cref="FlyoutWindow"/>, laid out and drawn at the given scale.</summary>
-    private static (FrameworkElement Root, RenderTargetBitmap Picture) RenderPanel(FlyoutViewModel vm, double scale)
+    /// <summary>
+    /// The content of a real <see cref="FlyoutWindow"/>, laid out no higher than <paramref name="maxHeight"/>
+    /// and drawn at the given scale.
+    /// </summary>
+    private static (FrameworkElement Root, RenderTargetBitmap Picture) RenderPanel(
+        FlyoutViewModel vm, double scale, double maxHeight = double.PositiveInfinity)
     {
         EnableHeadlessRendering();
         EnsureApplication();
@@ -305,27 +408,31 @@ public class FlyoutSnapshotSpikeTests
         var window = new FlyoutWindow { DataContext = vm };
         var root = (FrameworkElement)window.Content;
 
-        // The window is 300 DIP wide with SizeToContent=Height; measure against that, unbounded down.
+        // The window is 300 DIP wide with SizeToContent=Height; measure against that.
         // Twice: the account list realises its rows during the first layout pass, so the height the
         // first pass asks for is short by however many rows appeared, and the last one is cut off.
-        var size = new Size(300, 0);
         for (var pass = 0; pass < 2; pass++)
         {
-            root.Measure(new Size(300, double.PositiveInfinity));
-            size = new Size(300, root.DesiredSize.Height);
-            root.Arrange(new Rect(size));
+            root.Measure(new Size(300, maxHeight));
+            root.Arrange(new Rect(0, 0, 300, root.DesiredSize.Height));
             root.UpdateLayout();
         }
 
+        return (root, Draw(root, scale));
+    }
+
+    /// <summary>The panel as it is laid out now.</summary>
+    private static RenderTargetBitmap Draw(FrameworkElement root, double scale)
+    {
         var dpi = 96 * scale;
         var target = new RenderTargetBitmap(
-            (int)Math.Round(size.Width * scale),
-            (int)Math.Round(size.Height * scale),
+            (int)Math.Round(root.ActualWidth * scale),
+            (int)Math.Round(root.ActualHeight * scale),
             dpi,
             dpi,
             PixelFormats.Pbgra32);
         target.Render(root);
-        return (root, target);
+        return target;
     }
 
     /// <summary>

@@ -1009,17 +1009,22 @@ public partial class App : Application
     /// <summary>
     /// Wire the flyout's interactive affordances (the integration glue the view-model deliberately
     /// does not own). The U10 XAML declares named buttons but no <c>Click</c> handlers; the
-    /// composition root attaches them here, routing into the live services. Account switching and
-    /// account management are owned by the Settings window (the flyout account rows are display-only
-    /// in v1), so they are not wired from the flyout.
+    /// composition root attaches them here, routing into the live services. The account rows and the
+    /// failure card's buttons have commands of the view-model instead.
     /// </summary>
     private void WireFlyoutInteractions(FlyoutWindow flyout)
     {
         HookButton(flyout, "SignInButton", BeginLogin);
         HookButton(flyout, "ReauthSecurityButton", BeginLogin);
         HookButton(flyout, "AddAccountLinkButton", BeginLogin);
+        HookButton(flyout, "AddAccountRowButton", BeginLogin);
         HookButton(flyout, "LoginErrorTryAgainButton", () => _authManager?.RetryLogin());
         HookButton(flyout, "UpdateLinkButton", () => _ = ApplyUpdateAsync());
+        HookButton(flyout, "SettingsButton", () =>
+        {
+            flyout.Hide(); // it is above every other window, and would cover Settings
+            OpenSettings();
+        });
     }
 
     /// <summary>
@@ -1446,7 +1451,7 @@ public partial class App : Application
         _countdownTimer.Tick += (_, _) =>
         {
             RefreshIcon();
-            // The flyout's "Updated N minutes ago" + countdowns also drift with wall-clock time.
+            // The flyout's "Usage updated N minutes ago" + countdowns also drift with wall-clock time.
             if (_flyout is { IsVisible: true })
             {
                 _flyoutViewModel?.Refresh();

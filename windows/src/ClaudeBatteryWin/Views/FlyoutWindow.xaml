@@ -56,6 +56,23 @@
                 <Setter Property="Padding" Value="10" />
             </Style>
 
+            <!-- A button that looks like text or an icon. The default template paints its own pale blue under
+                 the pointer, and light text cannot be read on that. -->
+            <Style x:Key="FlatButtonStyle" TargetType="Button">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Cursor" Value="Hand" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- Gauge card (R26, R27, R51, R52): two concentric 270-degree arcs - quota remaining on
                  the outside, time left in the window on the inside - with the percentage in the
                  middle and three lines underneath. Geometry mirrors the Mac ArcGauge (start 135deg,
@@ -254,21 +271,27 @@
             <!-- One account row: a flat clickable button (active dot + display name) that switches to
                  that account on tap (U15). The command lives on the view-model; the parameter is the
                  row Id. The flat ControlTemplate keeps the row chrome-free (no default Button hover)
-                 while making the whole row hit-testable via the Transparent background. -->
+                 while making the whole row hit-testable via the Transparent background. Its border is the
+                 line between two rows, and with it a row is 35 high, as on the Mac. -->
             <DataTemplate x:Key="AccountRowTemplate" DataType="{x:Type vm:AccountRow}">
-                <Button Cursor="Hand"
+                <Button x:Name="Row"
+                        Cursor="Hand"
                         HorizontalContentAlignment="Stretch"
+                        BorderBrush="{DynamicResource DividerBrush}"
+                        BorderThickness="0,1,0,0"
                         AutomationProperties.Name="{Binding DisplayName}"
                         Command="{Binding DataContext.SwitchAccountCommand, RelativeSource={RelativeSource AncestorType={x:Type ItemsControl}}}"
                         CommandParameter="{Binding Id}">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
-                            <Border Background="Transparent">
+                            <Border Background="Transparent"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}">
                                 <ContentPresenter />
                             </Border>
                         </ControlTemplate>
                     </Button.Template>
-                    <Grid Margin="10,5">
+                    <Grid Margin="10,5" MinHeight="24">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
@@ -328,6 +351,12 @@
                                 AutomationProperties.Name="Rename this account" />
                     </Grid>
                 </Button>
+                <DataTemplate.Triggers>
+                    <!-- The first row has none above it, so it gets no line. -->
+                    <DataTrigger Binding="{Binding RelativeSource={RelativeSource PreviousData}}" Value="{x:Null}">
+                        <Setter TargetName="Row" Property="BorderThickness" Value="0" />
+                    </DataTrigger>
+                </DataTemplate.Triggers>
             </DataTemplate>
         </ResourceDictionary>
     </Window.Resources>
@@ -337,304 +366,346 @@
             Background="{DynamicResource PopoverSurfaceBrush}"
             SnapsToDevicePixels="True">
         <Grid>
-            <!-- 1. Signing in -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        HorizontalAlignment="Center"
-                        AutomationProperties.Name="Signing in"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=SigningIn}">
-                <ProgressBar IsIndeterminate="True" Width="120" Height="4" />
-                <TextBlock Text="Signing in..."
-                           Margin="0,12,0,0"
-                           FontSize="15"
-                           FontWeight="SemiBold"
-                           HorizontalAlignment="Center"
-                           Foreground="{DynamicResource ForegroundBrush}" />
-            </StackPanel>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
 
-            <!-- 2. Login error -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=LoginError}">
-                <TextBlock Text="⚠"
-                           FontSize="32"
-                           HorizontalAlignment="Center"
-                           Foreground="{DynamicResource UsageOrangeBrush}" />
-                <TextBlock Text="{Binding LoginErrorMessage}"
-                           Margin="0,8,0,0"
-                           TextWrapping="Wrap"
-                           TextAlignment="Center"
-                           Foreground="{DynamicResource ForegroundBrush}" />
-                <Button x:Name="LoginErrorTryAgainButton"
-                        Content="Try Again"
-                        Margin="0,12,0,0"
-                        HorizontalAlignment="Center"
-                        Padding="16,6"
-                        AutomationProperties.Name="Try signing in again" />
-            </StackPanel>
+            <!-- Everything but the footer scrolls as one block when the screen has no room for all of it
+                 (ShowAtTray sets the limit). The account list has no scroller of its own, because the mouse
+                 wheel would get stuck in it. The background lets the wheel work over the gaps, and the
+                 margin keeps the scroll bar out of the panel's round corner. -->
+            <ScrollViewer Margin="0,12,0,0"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False"
+                          Background="Transparent">
+                <StackPanel>
+                    <!-- 1. Signing in -->
+                    <StackPanel Margin="16,4,16,16"
+                                HorizontalAlignment="Center"
+                                AutomationProperties.Name="Signing in"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=SigningIn}">
+                        <ProgressBar IsIndeterminate="True" Width="120" Height="4" />
+                        <TextBlock Text="Signing in..."
+                                   Margin="0,12,0,0"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource ForegroundBrush}" />
+                    </StackPanel>
 
-            <!-- 3. Unauthenticated -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Unauthenticated}">
-                <TextBlock Text="🔋"
-                           FontSize="36"
-                           HorizontalAlignment="Center"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-                <TextBlock Text="Sign in to see your Claude usage"
-                           Margin="0,8,0,0"
-                           TextWrapping="Wrap"
-                           TextAlignment="Center"
-                           Foreground="{DynamicResource ForegroundBrush}" />
-                <Button x:Name="SignInButton"
-                        Content="Sign In"
-                        Margin="0,12,0,0"
-                        HorizontalAlignment="Center"
-                        Padding="16,6"
-                        AutomationProperties.Name="Sign in to Claude" />
-            </StackPanel>
+                    <!-- 2. Login error -->
+                    <StackPanel Margin="16,4,16,16"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=LoginError}">
+                        <TextBlock Text="⚠"
+                                   FontSize="32"
+                                   HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource UsageOrangeBrush}" />
+                        <TextBlock Text="{Binding LoginErrorMessage}"
+                                   Margin="0,8,0,0"
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   Foreground="{DynamicResource ForegroundBrush}" />
+                        <Button x:Name="LoginErrorTryAgainButton"
+                                Content="Try Again"
+                                Margin="0,12,0,0"
+                                HorizontalAlignment="Center"
+                                Padding="16,6"
+                                AutomationProperties.Name="Try signing in again" />
+                    </StackPanel>
 
-            <!-- 3b. Re-auth required (saved security data unreadable: a DPAPI drop, U6/R4) -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=ReauthRequired}">
-                <TextBlock Text="🔒"
-                           FontSize="32"
-                           HorizontalAlignment="Center"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-                <TextBlock Text="Re-sign-in required"
-                           Margin="0,8,0,0"
-                           HorizontalAlignment="Center"
-                           Foreground="{DynamicResource ForegroundBrush}" />
-                <TextBlock Text="{x:Static vm:FlyoutViewModel.ReauthRequiredHint}"
-                           Margin="0,2,0,0"
-                           FontSize="11"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-                <Button x:Name="ReauthSecurityButton"
-                        Content="Sign In Again"
-                        Margin="0,12,0,0"
-                        HorizontalAlignment="Center"
-                        Padding="16,6"
-                        AutomationProperties.Name="Sign in again" />
-            </StackPanel>
+                    <!-- 3. Unauthenticated -->
+                    <StackPanel Margin="16,4,16,16"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Unauthenticated}">
+                        <TextBlock Text="🔋"
+                                   FontSize="36"
+                                   HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource LabelMutedBrush}" />
+                        <TextBlock Text="Sign in to see your Claude usage"
+                                   Margin="0,8,0,0"
+                                   TextWrapping="Wrap"
+                                   TextAlignment="Center"
+                                   Foreground="{DynamicResource ForegroundBrush}" />
+                        <Button x:Name="SignInButton"
+                                Content="Sign In"
+                                Margin="0,12,0,0"
+                                HorizontalAlignment="Center"
+                                Padding="16,6"
+                                AutomationProperties.Name="Sign in to Claude" />
+                    </StackPanel>
 
-            <!-- 4. Authenticated -->
-            <StackPanel Margin="12"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Authenticated}">
+                    <!-- 3b. Re-auth required (saved security data unreadable: a DPAPI drop, U6/R4) -->
+                    <StackPanel Margin="16,4,16,16"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=ReauthRequired}">
+                        <TextBlock Text="🔒"
+                                   FontSize="32"
+                                   HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource LabelMutedBrush}" />
+                        <TextBlock Text="Re-sign-in required"
+                                   Margin="0,8,0,0"
+                                   HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource ForegroundBrush}" />
+                        <TextBlock Text="{x:Static vm:FlyoutViewModel.ReauthRequiredHint}"
+                                   Margin="0,2,0,0"
+                                   FontSize="11"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   Foreground="{DynamicResource LabelMutedBrush}" />
+                        <Button x:Name="ReauthSecurityButton"
+                                Content="Sign In Again"
+                                Margin="0,12,0,0"
+                                HorizontalAlignment="Center"
+                                Padding="16,6"
+                                AutomationProperties.Name="Sign in again" />
+                    </StackPanel>
 
-                <!-- Update notice, full width at the top of the panel where it is actually read
-                     (R32). It no longer displaces the freshness line in the footer. -->
-                <Button x:Name="UpdateLinkButton"
-                        Margin="0,0,0,8"
-                        Padding="8,5"
-                        HorizontalAlignment="Stretch"
-                        HorizontalContentAlignment="Center"
-                        Cursor="Hand"
-                        BorderThickness="0"
-                        Background="{DynamicResource CardBackgroundBrush}"
-                        Foreground="{DynamicResource SpendCyanBrush}"
-                        FontSize="11"
-                        Content="{Binding UpdateLinkText}"
-                        Visibility="{Binding HasUpdate, Converter={StaticResource BoolToVisibility}}"
-                        AutomationProperties.Name="{Binding UpdateLinkText}" />
+                    <!-- 4. Authenticated -->
+                    <StackPanel Margin="12,0"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Authenticated}">
 
-                <!-- What the last sign-in repaired, when it repaired more than the account it
-                     signed in to (R16). Hidden the rest of the time. -->
-                <TextBlock Text="{Binding SignInConfirmation}"
-                           Margin="0,0,0,8"
-                           FontSize="11"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource LabelMutedBrush}"
-                           Visibility="{Binding HasSignInConfirmation, Converter={StaticResource BoolToVisibility}}" />
+                        <!-- Update notice, full width at the top of the panel where it is actually read
+                             (R32). It no longer displaces the freshness line in the footer. -->
+                        <Button x:Name="UpdateLinkButton"
+                                Margin="0,0,0,8"
+                                Padding="8,5"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                Cursor="Hand"
+                                BorderThickness="0"
+                                Background="{DynamicResource CardBackgroundBrush}"
+                                Foreground="{DynamicResource SpendCyanBrush}"
+                                FontSize="11"
+                                Content="{Binding UpdateLinkText}"
+                                Visibility="{Binding HasUpdate, Converter={StaticResource BoolToVisibility}}"
+                                AutomationProperties.Name="{Binding UpdateLinkText}" />
 
-                <!-- Why the numbers below are old, or can no longer be updated. -->
-                <ContentControl Margin="0,0,0,8"
-                                Focusable="False"
-                                Content="{Binding FailureCard}"
-                                ContentTemplate="{StaticResource FailureCardTemplate}"
-                                Visibility="{Binding HasFailureCard, Converter={StaticResource BoolToVisibility}}" />
+                        <!-- What the last sign-in repaired, when it repaired more than the account it
+                             signed in to (R16). Hidden the rest of the time. -->
+                        <TextBlock Text="{Binding SignInConfirmation}"
+                                   Margin="0,0,0,8"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"
+                                   Foreground="{DynamicResource LabelMutedBrush}"
+                                   Visibility="{Binding HasSignInConfirmation, Converter={StaticResource BoolToVisibility}}" />
 
-                <!-- In place of the dials when Claude reports no limits. -->
-                <Border Style="{StaticResource CardBorderStyle}"
-                        Visibility="{Binding ShowNoPlanLimits, Converter={StaticResource BoolToVisibility}}">
-                    <TextBlock Text="{x:Static vm:FlyoutViewModel.NoPlanLimitsText}"
-                               FontSize="11"
-                               TextWrapping="Wrap"
-                               Foreground="{DynamicResource ForegroundBrush}" />
-                </Border>
+                        <!-- Why the numbers below are old, or can no longer be updated. -->
+                        <ContentControl Margin="0,0,0,8"
+                                        Focusable="False"
+                                        Content="{Binding FailureCard}"
+                                        ContentTemplate="{StaticResource FailureCardTemplate}"
+                                        Visibility="{Binding HasFailureCard, Converter={StaticResource BoolToVisibility}}" />
 
-                <!-- Session + Weekly gauge cards side by side -->
-                <Grid Visibility="{Binding ShowBothDials, Converter={StaticResource BoolToVisibility}}">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="8" />
-                        <ColumnDefinition Width="*" />
-                    </Grid.ColumnDefinitions>
-                    <ContentControl Grid.Column="0" Content="{Binding SessionCard}" ContentTemplate="{StaticResource GaugeCardTemplate}" />
-                    <ContentControl Grid.Column="2" Content="{Binding WeeklyCard}" ContentTemplate="{StaticResource GaugeCardTemplate}" />
-                </Grid>
-
-                <!-- The Weekly card alone, on an account without a 5-hour limit -->
-                <ContentControl Content="{Binding WeeklyCard}" ContentTemplate="{StaticResource GaugeCardTemplate}"
-                                Visibility="{Binding ShowWeeklyOnly, Converter={StaticResource BoolToVisibility}}" />
-
-                <!-- Credits row -->
-                <Border Style="{StaticResource CardBorderStyle}"
-                        Margin="0,8,0,0"
-                        Visibility="{Binding Credits.HasCredits, Converter={StaticResource BoolToVisibility}}"
-                        AutomationProperties.Name="Credits">
-                    <StackPanel>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <!-- Status segment flexes and truncates -->
-                            <DockPanel Grid.Column="0">
-                                <TextBlock Text="Credits"
-                                           DockPanel.Dock="Left"
-                                           FontSize="11"
-                                           FontWeight="SemiBold"
-                                           Margin="0,0,6,0"
-                                           Foreground="{DynamicResource LabelMutedBrush}" />
-                                <TextBlock Text="{Binding Credits.StatusText}"
-                                           FontSize="10"
-                                           TextTrimming="CharacterEllipsis"
-                                           Foreground="{Binding Credits.StatusColor, Converter={StaticResource SpendColorToBrush}}" />
-                            </DockPanel>
-                            <!-- Balance right-pinned, never truncates -->
-                            <TextBlock Grid.Column="1"
-                                       Text="{Binding Credits.BalanceText}"
+                        <!-- In place of the dials when Claude reports no limits. -->
+                        <Border Style="{StaticResource CardBorderStyle}"
+                                Visibility="{Binding ShowNoPlanLimits, Converter={StaticResource BoolToVisibility}}">
+                            <TextBlock Text="{x:Static vm:FlyoutViewModel.NoPlanLimitsText}"
                                        FontSize="11"
-                                       FontWeight="SemiBold"
-                                       Margin="6,0,0,0"
+                                       TextWrapping="Wrap"
                                        Foreground="{DynamicResource ForegroundBrush}" />
-                        </Grid>
-                        <!-- Spend bar (empty track when disabled) -->
-                        <Grid Height="6" Margin="0,6,0,0">
-                            <Border x:Name="SpendTrack" CornerRadius="3" Background="{DynamicResource BarTrackBrush}" />
-                            <Border CornerRadius="3"
-                                    HorizontalAlignment="Left"
-                                    Background="{Binding Credits.BarColor, Converter={StaticResource SpendColorToBrush}}">
-                                <Border.Width>
-                                    <MultiBinding Converter="{StaticResource PercentOfWidth}">
-                                        <Binding Path="Credits.BarPercent" />
-                                        <Binding ElementName="SpendTrack" Path="ActualWidth" />
-                                    </MultiBinding>
-                                </Border.Width>
-                            </Border>
-                        </Grid>
-                        <!-- Enabled detail lines -->
-                        <!-- The monthly cap only appears when there is one. -->
-                        <Grid Margin="0,2,0,0"
-                              Visibility="{Binding Credits.HasMonthlySpendLimit, Converter={StaticResource BoolToVisibility}}">
+                        </Border>
+
+                        <!-- Session + Weekly gauge cards side by side -->
+                        <Grid Visibility="{Binding ShowBothDials, Converter={StaticResource BoolToVisibility}}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Monthly spend limit" FontSize="10" Foreground="{DynamicResource LabelSubtleBrush}" />
-                            <TextBlock Grid.Column="1" Text="{Binding Credits.MonthlySpendLimitText}" FontSize="10" FontWeight="Medium" Foreground="{DynamicResource LabelDetailBrush}" />
-                        </Grid>
-                        <!-- The reset date does not depend on there being a cap: credits reset on the
-                             same day either way, and hiding it left the common case with no date at
-                             all (R33). -->
-                        <Grid Visibility="{Binding Credits.HasResetsText, Converter={StaticResource BoolToVisibility}}">
-                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="8" />
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" Text="Resets" FontSize="10" Foreground="{DynamicResource LabelSubtleBrush}" />
-                            <TextBlock Grid.Column="1" Text="{Binding Credits.ResetsText}" FontSize="10" FontWeight="Medium" Foreground="{DynamicResource LabelDetailBrush}" />
+                            <ContentControl Grid.Column="0" Content="{Binding SessionCard}" ContentTemplate="{StaticResource GaugeCardTemplate}" />
+                            <ContentControl Grid.Column="2" Content="{Binding WeeklyCard}" ContentTemplate="{StaticResource GaugeCardTemplate}" />
                         </Grid>
+
+                        <!-- The Weekly card alone, on an account without a 5-hour limit -->
+                        <ContentControl Content="{Binding WeeklyCard}" ContentTemplate="{StaticResource GaugeCardTemplate}"
+                                        Visibility="{Binding ShowWeeklyOnly, Converter={StaticResource BoolToVisibility}}" />
+
+                        <!-- Credits row -->
+                        <Border Style="{StaticResource CardBorderStyle}"
+                                Margin="0,8,0,0"
+                                Visibility="{Binding Credits.HasCredits, Converter={StaticResource BoolToVisibility}}"
+                                AutomationProperties.Name="Credits">
+                            <StackPanel>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <!-- Status segment flexes and truncates -->
+                                    <DockPanel Grid.Column="0">
+                                        <TextBlock Text="Credits"
+                                                   DockPanel.Dock="Left"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Margin="0,0,6,0"
+                                                   Foreground="{DynamicResource LabelMutedBrush}" />
+                                        <TextBlock Text="{Binding Credits.StatusText}"
+                                                   FontSize="10"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Foreground="{Binding Credits.StatusColor, Converter={StaticResource SpendColorToBrush}}" />
+                                    </DockPanel>
+                                    <!-- Balance right-pinned, never truncates -->
+                                    <TextBlock Grid.Column="1"
+                                               Text="{Binding Credits.BalanceText}"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               Margin="6,0,0,0"
+                                               Foreground="{DynamicResource ForegroundBrush}" />
+                                </Grid>
+                                <!-- Spend bar (empty track when disabled) -->
+                                <Grid Height="6" Margin="0,6,0,0">
+                                    <Border x:Name="SpendTrack" CornerRadius="3" Background="{DynamicResource BarTrackBrush}" />
+                                    <Border CornerRadius="3"
+                                            HorizontalAlignment="Left"
+                                            Background="{Binding Credits.BarColor, Converter={StaticResource SpendColorToBrush}}">
+                                        <Border.Width>
+                                            <MultiBinding Converter="{StaticResource PercentOfWidth}">
+                                                <Binding Path="Credits.BarPercent" />
+                                                <Binding ElementName="SpendTrack" Path="ActualWidth" />
+                                            </MultiBinding>
+                                        </Border.Width>
+                                    </Border>
+                                </Grid>
+                                <!-- Enabled detail lines -->
+                                <!-- The monthly cap only appears when there is one. -->
+                                <Grid Margin="0,2,0,0"
+                                      Visibility="{Binding Credits.HasMonthlySpendLimit, Converter={StaticResource BoolToVisibility}}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Monthly spend limit" FontSize="10" Foreground="{DynamicResource LabelSubtleBrush}" />
+                                    <TextBlock Grid.Column="1" Text="{Binding Credits.MonthlySpendLimitText}" FontSize="10" FontWeight="Medium" Foreground="{DynamicResource LabelDetailBrush}" />
+                                </Grid>
+                                <!-- The reset date does not depend on there being a cap: credits reset on the
+                                     same day either way, and hiding it left the common case with no date at
+                                     all (R33). -->
+                                <Grid Visibility="{Binding Credits.HasResetsText, Converter={StaticResource BoolToVisibility}}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Resets" FontSize="10" Foreground="{DynamicResource LabelSubtleBrush}" />
+                                    <TextBlock Grid.Column="1" Text="{Binding Credits.ResetsText}" FontSize="10" FontWeight="Medium" Foreground="{DynamicResource LabelDetailBrush}" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Models. The per-dial countdowns replaced the separate Resets card, so this is
+                             full width whenever there are per-model limits, and absent when there are not. -->
+                        <Border Margin="0,8,0,0"
+                                Style="{StaticResource CardBorderStyle}"
+                                AutomationProperties.Name="Models"
+                                Visibility="{Binding HasModelBars, Converter={StaticResource BoolToVisibility}}">
+                            <StackPanel>
+                                <TextBlock Text="Models" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource ForegroundBrush}" />
+                                <ItemsControl Margin="0,6,0,0" ItemsSource="{Binding ModelBars}" ItemTemplate="{StaticResource ModelBarTemplate}" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
-                </Border>
 
-                <!-- Models. The per-dial countdowns replaced the separate Resets card, so this is
-                     full width whenever there are per-model limits, and absent when there are not. -->
-                <Border Margin="0,8,0,0"
-                        Style="{StaticResource CardBorderStyle}"
-                        AutomationProperties.Name="Models"
-                        Visibility="{Binding HasModelBars, Converter={StaticResource BoolToVisibility}}">
-                    <StackPanel>
-                        <TextBlock Text="Models" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource ForegroundBrush}" />
-                        <ItemsControl Margin="0,6,0,0" ItemsSource="{Binding ModelBars}" ItemTemplate="{StaticResource ModelBarTemplate}" />
+                    <!-- 5. Failed, with no numbers to show -->
+                    <StackPanel Margin="12,0"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Failed}">
+                        <ContentControl Focusable="False"
+                                        Content="{Binding FailureCard}"
+                                        ContentTemplate="{StaticResource FailureCardTemplate}" />
                     </StackPanel>
-                </Border>
 
-                <!-- Account list (more than one account) -->
-                <Border Style="{StaticResource CardBorderStyle}"
-                        Margin="0,8,0,0"
-                        Padding="0"
-                        Visibility="{Binding ShowAccountList, Converter={StaticResource BoolToVisibility}}"
-                        AutomationProperties.Name="Accounts">
-                    <ItemsControl ItemsSource="{Binding AccountRows}" ItemTemplate="{StaticResource AccountRowTemplate}" />
-                </Border>
+                    <!-- 6. Loading -->
+                    <StackPanel Margin="16,4,16,8"
+                                HorizontalAlignment="Center"
+                                Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Loading}">
+                        <ProgressBar IsIndeterminate="True" Width="120" Height="4" />
+                        <TextBlock Text="Fetching usage..."
+                                   Margin="0,12,0,0"
+                                   HorizontalAlignment="Center"
+                                   Foreground="{DynamicResource LabelMutedBrush}" />
+                    </StackPanel>
 
-                <!-- Single-account "Add Account" link -->
-                <Button x:Name="AddAccountLinkButton"
-                        Margin="0,4,0,0"
-                        HorizontalAlignment="Center"
-                        Background="Transparent"
-                        BorderThickness="0"
-                        Cursor="Hand"
-                        Visibility="{Binding ShowAddAccountLink, Converter={StaticResource BoolToVisibility}}"
-                        AutomationProperties.Name="Add account"
-                        Content="+ Add Account"
-                        Foreground="{DynamicResource LabelSubtleBrush}"
-                        FontSize="11"
-                        FontWeight="Medium" />
+                    <!-- The accounts, under whatever the panel shows about the open one. The rows are the only
+                         place to open another, so they are there when the open one does not work. -->
+                    <Border Style="{StaticResource CardBorderStyle}"
+                            Margin="12,8,12,0"
+                            Padding="0"
+                            Visibility="{Binding ShowAccountList, Converter={StaticResource BoolToVisibility}}"
+                            AutomationProperties.Name="Accounts">
+                        <StackPanel>
+                            <ItemsControl ItemsSource="{Binding AccountRows}" ItemTemplate="{StaticResource AccountRowTemplate}" />
+                            <StackPanel Visibility="{Binding ShowAddAccountRow, Converter={StaticResource BoolToVisibility}}">
+                                <Border Height="1" Background="{DynamicResource DividerBrush}" />
+                                <Button x:Name="AddAccountRowButton"
+                                        Style="{StaticResource FlatButtonStyle}"
+                                        HorizontalContentAlignment="Left"
+                                        Padding="10,7"
+                                        FontSize="11"
+                                        FontWeight="Medium"
+                                        Foreground="{DynamicResource LabelDetailBrush}"
+                                        AutomationProperties.Name="Add Account">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xECC8;"
+                                                   Margin="0,0,6,0"
+                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                   FontSize="12"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Text="Add Account" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
 
-                <!-- Footer: the running version and how fresh the reading is. Always shown: it used
-                     to disappear whenever an update was available, which is exactly when a user is
-                     most likely to be checking what they are running (R32, R54). -->
-                <StackPanel Margin="0,6,0,0" HorizontalAlignment="Center">
-                    <TextBlock Text="{Binding FooterText}"
-                               HorizontalAlignment="Center"
-                               FontSize="11"
-                               Foreground="{DynamicResource LabelMutedBrush}" />
-                    <TextBlock Text="Right-click the tray icon for Settings."
-                               Margin="0,2,0,0"
-                               FontSize="9"
-                               TextAlignment="Center"
-                               TextWrapping="Wrap"
-                               Foreground="{DynamicResource LabelMutedBrush}" />
+                    <!-- In place of the list while there is only one account -->
+                    <Button x:Name="AddAccountLinkButton"
+                            Style="{StaticResource FlatButtonStyle}"
+                            Margin="0,10,0,0"
+                            HorizontalAlignment="Center"
+                            FontSize="11"
+                            FontWeight="Medium"
+                            Foreground="{DynamicResource LabelMutedBrush}"
+                            Visibility="{Binding ShowAddAccountLink, Converter={StaticResource BoolToVisibility}}"
+                            AutomationProperties.Name="Add another account">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE710;"
+                                       Margin="0,0,4,0"
+                                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                       FontSize="10"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Text="Add another account" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
-            </StackPanel>
+            </ScrollViewer>
 
-            <!-- 5. Failed, with no numbers to show -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Failed}">
-                <ContentControl Focusable="False"
-                                Content="{Binding FailureCard}"
-                                ContentTemplate="{StaticResource FailureCardTemplate}" />
-                <TextBlock Text="Right-click the tray icon for Settings."
-                           Margin="0,10,0,0"
-                           FontSize="9"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
+            <!-- Footer: how fresh the reading is, the running version, and the way to Settings. Always shown
+                 while signed in: it used to disappear whenever an update was available, which is exactly
+                 when a user is most likely to be checking what they are running (R32, R54). -->
+            <Grid Grid.Row="1"
+                  Margin="16,10,12,12"
+                  Visibility="{Binding ShowFooter, Converter={StaticResource BoolToVisibility}}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding FooterText}"
+                           VerticalAlignment="Center"
+                           FontSize="10"
+                           FontWeight="Medium"
+                           TextTrimming="CharacterEllipsis"
                            Foreground="{DynamicResource LabelMutedBrush}" />
-            </StackPanel>
-
-            <!-- 6. Loading -->
-            <StackPanel Margin="16"
-                        VerticalAlignment="Center"
-                        HorizontalAlignment="Center"
-                        Visibility="{Binding State, Converter={StaticResource StateToVisibility}, ConverterParameter=Loading}">
-                <ProgressBar IsIndeterminate="True" Width="120" Height="4" />
-                <TextBlock Text="Fetching usage..."
-                           Margin="0,12,0,0"
-                           HorizontalAlignment="Center"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-                <TextBlock Text="Right-click the tray icon for Settings."
-                           Margin="0,10,0,0"
-                           FontSize="9"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
-                           Foreground="{DynamicResource LabelMutedBrush}" />
-            </StackPanel>
+                <Button x:Name="SettingsButton"
+                        Grid.Column="1"
+                        Style="{StaticResource FlatButtonStyle}"
+                        Width="24"
+                        Height="24"
+                        Margin="6,0,0,0"
+                        Content="&#xE713;"
+                        FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                        FontSize="12"
+                        Foreground="{DynamicResource LabelMutedBrush}"
+                        ToolTip="Settings"
+                        AutomationProperties.Name="Settings" />
+            </Grid>
         </Grid>
     </Border>
 </Window>

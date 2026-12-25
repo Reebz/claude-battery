@@ -249,6 +249,12 @@ public partial class FlyoutWindow : Window
         // regrowth keeps the flyout where it opened instead of jumping under the mouse.
         _openAnchor = (TryGetTrayRect(out var trayRect) ? trayRect : (PlacementRect?)null, GetCursorPosition());
 
+        // Before Show, so that the first layout already keeps to the screen. There is no presentation
+        // source for DeviceScale at that point, but the window knows its DPI.
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var workArea = GetWorkAreaForPoint(AnchorPoint(_openAnchor.Value), dpi.DpiScaleX, dpi.DpiScaleY);
+        MaxHeight = FlyoutPlacement.MaxHeightDips(workArea, dpi.DpiScaleY);
+
         if (!IsVisible)
         {
             Show();
@@ -305,10 +311,7 @@ public partial class FlyoutWindow : Window
             cursor = GetCursorPosition();
         }
 
-        var anchorPoint = trayRect is { } rect
-            ? new PlacementPoint(rect.Left, rect.Top)
-            : cursor;
-        var workArea = GetWorkAreaForPoint(anchorPoint, sx, sy);
+        var workArea = GetWorkAreaForPoint(AnchorPoint((trayRect, cursor)), sx, sy);
 
         var placed = FlyoutPlacement.Compute(
             trayRect,
@@ -320,6 +323,10 @@ public partial class FlyoutWindow : Window
         Left = dip.X;
         Top = dip.Y;
     }
+
+    /// The point that decides which monitor the flyout is on.
+    private static PlacementPoint AnchorPoint((PlacementRect? TrayRect, PlacementPoint Cursor) anchor) =>
+        anchor.TrayRect is { } rect ? new PlacementPoint(rect.Left, rect.Top) : anchor.Cursor;
 
     /// <summary>
     /// The DIP-to-device scale of this window's presentation source (M11/M22 of TransformToDevice).
@@ -509,6 +516,13 @@ public static class FlyoutPlacement
     /// <summary>Scale a device-pixel point back to DIPs by the window's (M11, M22) DPI scale.</summary>
     public static PlacementPoint ToDips(PlacementPoint device, double sx, double sy)
         => new(device.X / sx, device.Y / sy);
+
+    /// <summary>
+    /// The most the flyout can be high, in DIPs: the work area with the same gap above the flyout as below
+    /// it. What does not fit scrolls.
+    /// </summary>
+    public static double MaxHeightDips(PlacementRect workArea, double sy)
+        => (workArea.Height - 2 * Margin) / sy;
 
     /// <summary>
     /// Compute the top-left position for the flyout.

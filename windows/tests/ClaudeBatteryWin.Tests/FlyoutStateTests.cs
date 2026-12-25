@@ -713,6 +713,28 @@ public class FlyoutStateTests
         Assert.True(p.X >= workArea.Left && p.X + size.Width <= workArea.Right + 0.001);
     }
 
+    [Theory]
+    // a screen with a 48-unit taskbar at its scale, and the most the panel can be on it, in units
+    [InlineData(1366, 768, 1.25, 553.6)]
+    [InlineData(1920, 1080, 1.0, 1016)]
+    [InlineData(1920, 1080, 1.5, 661.3)]
+    [InlineData(1920, 1080, 1.75, 560)]
+    [InlineData(1920, 1080, 2.0, 484)]
+    public void Placement_ThePanelAtItsTallest_FitsTheScreen(double width, double height, double scale, double tallest)
+    {
+        var workArea = new PlacementRect(0, 0, width, height - 48 * scale);
+        var trayRect = new PlacementRect(width - 100, workArea.Bottom, width - 60, height);
+
+        var limit = FlyoutPlacement.MaxHeightDips(workArea, scale);
+
+        Assert.Equal(tallest, limit, 1);
+        var size = FlyoutPlacement.ToDevice(new PlacementSize(300, limit), scale, scale);
+        var p = FlyoutPlacement.Compute(trayRect, new PlacementPoint(width - 80, height - 10), workArea, size);
+        // Eight pixels are left above it, and as many above the taskbar.
+        Assert.Equal(8, p.Y, 3);
+        Assert.Equal(workArea.Bottom - 8, p.Y + size.Height, 3);
+    }
+
     private static void AssertWithinWorkArea(PlacementPoint p, PlacementSize size, PlacementRect workArea)
     {
         const double tol = 0.001;
@@ -824,6 +846,24 @@ public class FlyoutStateTests
         Assert.DoesNotContain("ElementName=\"PaceTrack\"", xaml, StringComparison.Ordinal);
         Assert.Contains("ElementName=\"ModelTrack\"", xaml, StringComparison.Ordinal);
         Assert.Contains("ElementName=\"SpendTrack\"", xaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EveryNamedButtonOnThePanel_IsConnectedInTheApp()
+    {
+        // The app finds these buttons by name and says nothing when there is none, so a button that is
+        // renamed, or never connected, would be there and do nothing.
+        var src = FindSourceDir();
+        var xaml = File.ReadAllText(Path.Combine(src, "Views", "FlyoutWindow.xaml"));
+        var body = xaml[xaml.IndexOf("</Window.Resources>", StringComparison.Ordinal)..];
+        var app = File.ReadAllText(Path.Combine(src, "App.xaml.cs"));
+        IEnumerable<string> Names(string text, string pattern) =>
+            System.Text.RegularExpressions.Regex.Matches(text, pattern)
+                .Select(m => m.Groups[1].Value).Order(StringComparer.Ordinal);
+
+        Assert.Equal(
+            Names(body, "<Button x:Name=\"(\\w+)\""),
+            Names(app, "HookButton\\(flyout, \"(\\w+)\""));
     }
 
     [Fact]
