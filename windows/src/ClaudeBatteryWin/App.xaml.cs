@@ -179,8 +179,6 @@ public partial class App : Application
             return;
         }
 
-        _extractedNativeFiles = ExtractedNativeFiles.Hold();
-
         // We are the primary instance. Wait (off the UI thread) for any later launch to signal,
         // and marshal the show-flyout request back onto the dispatcher.
         _showFlyoutWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
@@ -352,6 +350,7 @@ public partial class App : Application
         // that are not constructor-injected (U2).
         _diagnostics = new DiagnosticsLogger(_settings);
         DiagnosticsLogger.SetShared(_diagnostics);
+        _extractedNativeFiles = ExtractedNativeFiles.Hold(); // after the log, which it writes to
 
         // Notifier: weekly-low toasts, gated on the global enable flag (read live), latch on the
         // AccountStore, delivery through the WinRT sink (or a no-op sink off-Windows / in author build).

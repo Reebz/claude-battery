@@ -9,6 +9,7 @@ namespace ClaudeBatteryWin.Tests;
 /// cannot delete them while they are still needed. Each test gets its own folder, laid out like a real
 /// one: the unpacked DLLs in one place, the exe in another.
 /// </summary>
+[Collection(DiagnosticsSharedLogger.Name)]
 public sealed class ExtractedNativeFilesTests : IDisposable
 {
     private readonly string _root =
@@ -101,19 +102,33 @@ public sealed class ExtractedNativeFilesTests : IDisposable
         Assert.Empty(_held);
     }
 
-    /// <summary>Skipped elsewhere, because only Windows refuses to delete a file that is open.</summary>
-    private sealed class WindowsFactAttribute : FactAttribute
+    [Fact]
+    public void ADllThatCannotBeOpened_LeavesTheOthersHeld_AndIsCountedInTheLog()
     {
-        public WindowsFactAttribute()
-        {
-            if (!OperatingSystem.IsWindows())
-            {
-                Skip = "Windows only";
-            }
-        }
+        using var log = new RecordingLog();
+        // The files of a folder are listed before those in its subfolders, so the free one comes second.
+        var taken = AddFile(Unpacked, "wpfgfx_cor3.dll");
+        var free = AddFile(Unpacked, "runtimes", "win-x64", "native", "WebView2Loader.dll");
+        using var scanner = new FileStream(taken, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        _held = ExtractedNativeFiles.Hold(Unpacked, AppFolder);
+
+        Assert.True(IsHeld(free));
+        Assert.Equal(new[] { "count: 1" }, log.Records("native-files-not-held"));
     }
 
-    [WindowsFact]
+    [Fact]
+    public void WhenEveryDllIsHeld_NothingIsLogged()
+    {
+        using var log = new RecordingLog();
+        AddFile(Unpacked, "WebView2Loader.dll");
+
+        _held = ExtractedNativeFiles.Hold(Unpacked, AppFolder);
+
+        Assert.Empty(log.Kinds);
+    }
+
+    [WindowsFact] // only Windows refuses to delete a file that is open
     public void AHeldDll_CannotBeDeletedButCanStillBeRead()
     {
         var unpacked = AddFile(Unpacked, "WebView2Loader.dll");

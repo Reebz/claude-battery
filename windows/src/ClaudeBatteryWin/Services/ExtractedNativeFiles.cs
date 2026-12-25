@@ -22,6 +22,7 @@ internal static class ExtractedNativeFiles
     internal static List<FileStream> Hold(string? searchDirectories, string appDirectory)
     {
         var held = new List<FileStream>();
+        var notHeld = 0;
         var app = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDirectory));
 
         foreach (var entry in (searchDirectories ?? string.Empty)
@@ -37,13 +38,26 @@ internal static class ExtractedNativeFiles
 
                 foreach (var file in Directory.EnumerateFiles(directory, "*.dll", SearchOption.AllDirectories))
                 {
-                    held.Add(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read));
+                    try
+                    {
+                        held.Add(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        notHeld++; // a virus scanner has it open, for one; the others can still be held
+                    }
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
                 // Best effort: a folder that cannot be read must not stop the app from starting.
             }
+        }
+
+        if (notHeld > 0)
+        {
+            DiagnosticsLogger.Shared.EmitMilestone(
+                "native-files-not-held", () => new Dictionary<string, object?> { ["count"] = notHeld });
         }
 
         return held;
