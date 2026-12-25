@@ -523,23 +523,64 @@ public class FlyoutStateTests
         Assert.Equal(expected, vm.SuppressDismissOnDeactivate);
     }
 
-    // MARK: - Account list visibility
+    // MARK: - The account list and the footer
 
-    [Fact]
-    public void AccountList_HiddenWithOneAccount_LinkShownIfSlotFree()
+    [Theory]
+    [InlineData(1, true, false, true, false)]
+    [InlineData(2, true, true, false, true)]
+    [InlineData(9, true, true, false, true)]
+    [InlineData(10, false, true, false, false)]
+    public void InEverySignedInState_TheAccountsAndOneWayToAddAnotherShow(
+        int accounts, bool slotFree, bool list, bool link, bool row)
     {
-        var account = new Account { Email = "a@x.com", SessionKey = "k", OrganizationId = "o1" };
+        var stored = Enumerable.Range(1, accounts)
+            .Select(i => SignInRig.Stored($"person{i}@example.com", $"sk-{i}", $"org-{i}"))
+            .ToArray();
         var vm = new FlyoutViewModel(() => Now)
         {
             IsAuthenticated = true,
-            LatestReading = new UsageReading(UsageWithModels(), null),
-            Accounts = new[] { account },
-            ActiveAccountId = account.Id,
-            CanAddAccount = true,
+            Accounts = stored,
+            ActiveAccountId = stored[0].Id,
+            CanAddAccount = slotFree,
         };
-        Assert.False(vm.ShowAccountList);
-        Assert.True(vm.ShowAddAccountLink);
+
+        void ShowsThem(FlyoutContentState state)
+        {
+            Assert.Equal(state, vm.State);
+            Assert.Equal((state, list, link, row), (state, vm.ShowAccountList, vm.ShowAddAccountLink, vm.ShowAddAccountRow));
+            Assert.Equal(list ? stored.Select(a => a.Email) : [], vm.AccountRows.Select(r => r.DisplayName));
+            Assert.True(vm.ShowFooter);
+        }
+
+        ShowsThem(FlyoutContentState.Loading);
+        vm.IsFailing = true;
+        ShowsThem(FlyoutContentState.Failed);
+        vm.LatestReading = new UsageReading(UsageWithModels(), null);
+        ShowsThem(FlyoutContentState.Authenticated);
+    }
+
+    [Theory]
+    [InlineData(LoginStateKind.SigningIn)]
+    [InlineData(LoginStateKind.Capturing)]
+    [InlineData(LoginStateKind.OrgDiscovery)]
+    [InlineData(LoginStateKind.Picker)]
+    [InlineData(LoginStateKind.Error)]
+    public void DuringASignInAndOnItsError_NoAccountCanBeOpenedOrAdded(LoginStateKind kind)
+    {
+        // Opening an account rewrites the cookies that the sign-in is using.
+        var (vm, a, b) = SignedInWithTwoAccounts();
+        Assert.Equal(2, vm.AccountRows.Count);
+
+        vm.LoginState = new LoginState(kind, kind == LoginStateKind.Error ? "msg" : null);
         Assert.Empty(vm.AccountRows);
+        Assert.Equal((false, false, false), (vm.ShowAccountList, vm.ShowAddAccountRow, vm.ShowFooter));
+
+        vm.Accounts = new[] { a };
+        Assert.False(vm.ShowAddAccountLink);
+
+        vm.Accounts = new[] { a, b };
+        vm.LoginState = LoginState.Idle;
+        Assert.Equal(2, vm.AccountRows.Count);
     }
 
     [Fact]
@@ -573,7 +614,7 @@ public class FlyoutStateTests
             LastSuccessfulFetch = Now.AddSeconds(-30),
         };
         Assert.False(vm.HasUpdate);
-        Assert.Equal("Updated just now", vm.LastUpdatedText);
+        Assert.Equal("Usage updated just now", vm.LastUpdatedText);
     }
 
     [Fact]
@@ -593,17 +634,17 @@ public class FlyoutStateTests
     public void LastUpdatedText_NeverFetched_IsNotYetUpdated()
     {
         var vm = new FlyoutViewModel(() => Now);
-        Assert.Equal("Not yet updated", vm.LastUpdatedText);
+        Assert.Equal("Usage not yet updated", vm.LastUpdatedText);
     }
 
     [Fact]
     public void LastUpdatedText_MinutesAgo_PluralizesCorrectly()
     {
         var vm = new FlyoutViewModel(() => Now) { LastSuccessfulFetch = Now.AddMinutes(-1) };
-        Assert.Equal("Updated 1 minute ago", vm.LastUpdatedText);
+        Assert.Equal("Usage updated 1 minute ago", vm.LastUpdatedText);
 
         vm.LastSuccessfulFetch = Now.AddMinutes(-5);
-        Assert.Equal("Updated 5 minutes ago", vm.LastUpdatedText);
+        Assert.Equal("Usage updated 5 minutes ago", vm.LastUpdatedText);
     }
 
     // MARK: - Placement on a secondary monitor at a different DPI
@@ -1060,8 +1101,11 @@ public class FlyoutStateTests
 
     // MARK: - An in-progress rename survives rebuilds (R36)
 
-    [Fact]
-    public void Rename_TypedTextAndRowSurviveAPollAndTheMinuteTick()
+    [Theory]
+    [InlineData("a good poll")]
+    [InlineData("a failed poll")]
+    [InlineData("the end of the session")]
+    public void Rename_TypedTextAndRowSurviveAPollAndTheMinuteTick(string poll)
     {
         var (vm, a, b) = SignedInWithTwoAccounts();
         vm.BeginRename(a.Id);
@@ -1069,7 +1113,9 @@ public class FlyoutStateTests
         var editingRow = vm.AccountRows.Single(r => r.Id == a.Id);
         var otherRow = vm.AccountRows.Single(r => r.Id == b.Id);
 
-        vm.LatestReading = new UsageReading(UsageWithModels(), null); // a poll lands
+        vm.IsFailing = poll != "a good poll";
+        vm.Refusal = poll == "the end of the session" ? AuthFailureKind.Session : null;
+        vm.LatestReading = vm.IsFailing ? null : new UsageReading(UsageWithModels(), null);
         vm.Accounts = new[] { a, b }; // the sync hands over a fresh list of the same accounts
         vm.Refresh(); // the minute tick
 

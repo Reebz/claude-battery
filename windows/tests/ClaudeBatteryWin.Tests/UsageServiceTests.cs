@@ -862,7 +862,7 @@ public sealed class UsageServiceTests : IDisposable
         Assert.True(rig.Usage.AuthFailed);
 
         AnswerUsageWith(rig, answer);
-        rig.Store.SwitchTo(rig.Store.ActiveAccountId!.Value);
+        rig.ClickRow("alice@example.com");
         Assert.Equal(Expired, CardOn(rig.Panel())); // while it is asked about, too
         var asked = rig.Server.Requests.Count;
         await rig.RunScheduledPollAsync();
@@ -899,7 +899,7 @@ public sealed class UsageServiceTests : IDisposable
         switch (change)
         {
             case "a good answer":
-                rig.Store.SwitchTo(rig.Store.ActiveAccountId!.Value);
+                rig.ClickRow("alice@example.com");
                 await rig.RunScheduledPollAsync();
                 Assert.NotNull(rig.Usage.LatestReading);
                 break;
@@ -1329,6 +1329,111 @@ public sealed class UsageServiceTests : IDisposable
 
         Assert.True(rig.IsPollScheduled);
         Assert.Equal(TimeSpan.Zero, rig.NextPollIn); // not after one wait of the other's
+    }
+
+    // MARK: - Clicking an account's row on the panel
+
+    [Theory]
+    // what became of the request for Alice's usage, the card
+    [InlineData("a good answer", null)]
+    [InlineData("still running", null)]
+    [InlineData("no connection", NoAnswer)]
+    [InlineData("500", Unusable)]
+    [InlineData("region block", Region)]
+    [InlineData("Cloudflare check", Blocked)]
+    [InlineData("403", NoPlan)]
+    [InlineData("404 not_found_error", NotVisible)]
+    [InlineData("401", Expired)]
+    public async Task WhateverIsWrongWithTheOpenAccount_AnotherOneCanBeOpened(string answer, string? card)
+    {
+        var rig = Launch(
+            Alice(answer == "403" ? ApiOnly : Plan), Bob(), SignInRig.Stored("cat@example.com", "sk-CAT", "org-c"));
+        rig.Server.UsageOf["org-b"] = UsageAnswers.Json(UsageAnswers.NoFiveHourLimit);
+        var release = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", release.Task);
+        if (answer != "still running")
+        {
+            release.SetResult();
+        }
+        AnswerUsageWith(rig, answer is "a good answer" or "still running" ? null : answer);
+        var poll = rig.RunScheduledPollAsync();
+        if (answer != "still running")
+        {
+            await poll;
+        }
+
+        var panel = rig.Panel();
+        Assert.Equal(card, CardOn(panel));
+        Assert.Equal(
+            new[] { "alice@example.com", "bob@example.com", "cat@example.com" }, panel.AccountRows.Select(r => r.DisplayName));
+        Assert.Equal((true, true), (panel.ShowAddAccountRow, panel.ShowFooter));
+
+        AnswerUsageWith(rig, null);
+        rig.ClickRow("bob@example.com");
+        release.TrySetResult(); // Alice's answer comes too late
+        await poll;
+        await rig.RunScheduledPollAsync();
+
+        Assert.Equal("bob@example.com", rig.Store.ActiveAccount!.Email);
+        Assert.Equal((null, WeeklyDial, "battery"), Shown(rig));
+    }
+
+    [Theory]
+    [InlineData("region block", Region)]
+    [InlineData("Cloudflare check", Blocked)]
+    [InlineData("403", NoPlan)]
+    [InlineData("500", null)]
+    [InlineData("no connection", null)]
+    public async Task WhileTheOpenAccountFails_ItsRowAsksAgain_AndKeepsTheNumbersAndTheFailureCount(string answer, string? card)
+    {
+        var rig = Launch(Alice(answer == "403" ? ApiOnly : Plan), Bob());
+        await rig.LetPassAsync(TimeSpan.Zero);
+        await FailAsync(rig, answer, failures: 4);
+        await rig.LetPassAsync(TimeSpan.FromMinutes(1));
+        var asked = UsageRequests(rig);
+
+        rig.ClickRow("alice@example.com");
+
+        Assert.Equal((card, BothDials), (CardOn(rig.Panel()), Shown(rig).Dials));
+        Assert.Equal(4, rig.Usage.ConsecutiveFailures);
+        await rig.LetPassAsync(TimeSpan.Zero);
+        Assert.Equal(asked + 1, UsageRequests(rig));
+        Assert.Equal(5, rig.Usage.ConsecutiveFailures); // this one is not forgiven either
+        Assert.Equal((card, BothDials), (CardOn(rig.Panel()), Shown(rig).Dials));
+    }
+
+    [Fact]
+    public async Task WhileTheOpenAccountWorks_ItsRowDoesNothing()
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        await rig.LetPassAsync(TimeSpan.FromSeconds(30));
+        var asked = rig.Server.Requests.Count;
+
+        rig.ClickRow("alice@example.com");
+
+        Assert.Equal((null, BothDials, "battery"), Shown(rig));
+        Assert.Equal(TimeSpan.FromSeconds(90), rig.NextPollIn);
+        Assert.Equal(asked, rig.Server.Requests.Count);
+    }
+
+    [Fact]
+    public async Task ASecondClickOnTheRowOfAnAccountThatIsLoading_LeavesItsRequestAlone()
+    {
+        var rig = Launch(Alice(Plan), Bob());
+        await rig.LetPassAsync(TimeSpan.Zero);
+        var release = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-b/usage", release.Task);
+        rig.ClickRow("bob@example.com");
+        var poll = rig.LetPassAsync(TimeSpan.Zero);
+        Assert.Equal(FlyoutContentState.Loading, rig.Panel().State);
+        var asked = UsageRequests(rig);
+
+        rig.ClickRow("bob@example.com");
+        release.SetResult();
+        await poll;
+
+        Assert.Equal((null, BothDials, "battery"), Shown(rig));
+        Assert.Equal(asked, UsageRequests(rig));
     }
 
     // MARK: - A failed answer on an account without a 5-hour limit, or without any

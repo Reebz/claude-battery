@@ -271,6 +271,8 @@ internal sealed class SignInRig
         };
         Manager.OnAuthSuccess = () => UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
         Paste = new ManualSignIn(api, store) { OnSuspendPolling = Usage.SuspendPollingAsync, OnResumePolling = Resumed };
+        _panel.SwitchAccountRequested += store.SwitchTo;
+        _panel.RetryRequested += Usage.RetryNow;
         _launchCheck = new LaunchOwnerCheck(api, store, Usage, Manager) { OnCorrected = () => Corrections++ };
         Usage.StateChanged += (_, _) => _afterPoll = Task.WhenAll(_afterPoll, _launchCheck.RunAsync());
     }
@@ -327,6 +329,7 @@ internal sealed class SignInRig
             _panel.IsAuthenticated = Store.IsAuthenticated;
             _panel.Accounts = Store.Accounts;
             _panel.ActiveAccountId = Store.ActiveAccountId;
+            _panel.CanAddAccount = Store.CanAddAccount;
             _panel.LoginState = Manager.LoginState;
             _panel.LatestReading = Usage.LatestReading;
             _panel.Refusal = Usage.Refusal;
@@ -335,6 +338,13 @@ internal sealed class SignInRig
             _panel.IsRequestRunning = Usage.IsRequestRunning;
         }
         return _panel;
+    }
+
+    /// Clicks this account's row on the panel. Fails when the panel does not show it.
+    public void ClickRow(string name)
+    {
+        var panel = Panel();
+        panel.SwitchAccountCommand.Execute(panel.AccountRows.Single(r => r.DisplayName == name).Id);
     }
 
     /// What the tray icon shows now: "!", "...", "-" or "battery".

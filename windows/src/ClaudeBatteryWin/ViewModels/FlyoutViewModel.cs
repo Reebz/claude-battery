@@ -343,6 +343,18 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         {
             if (p is Guid id)
             {
+                // The account that is open already. A switch would take its numbers away and drop a request
+                // that is out, so its row asks again when something failed and does nothing otherwise. Only
+                // an ended session is opened again: its polling has stopped, so there is nothing to retry.
+                if (id == _activeAccountId && _refusal != AuthFailureKind.Session)
+                {
+                    if (_isFailing)
+                    {
+                        RetryRequested?.Invoke();
+                    }
+                    return;
+                }
+
                 // A switch from the panel is the user moving on from the sign-in the confirmation
                 // described. Cleared here, not in the ActiveAccountId setter: the sign-in's own switch
                 // reaches that setter on a later dispatcher turn than the confirmation, and would wipe
@@ -366,7 +378,8 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
 
     // MARK: - The failure card's buttons
 
-    /// <summary>Raised by Retry Now. The panel owns neither the poller nor the sign-in.</summary>
+    /// <summary>Raised by Retry Now, and by a click on the open account's row while it is failing. The panel
+    /// owns neither the poller nor the sign-in.</summary>
     public event Action? RetryRequested;
 
     /// <summary>Raised by Sign In Again.</summary>
@@ -546,7 +559,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     // MARK: - Account switching (U15)
 
     /// <summary>
-    /// Raised when an account row is activated from the flyout, carrying the row's account id. The
+    /// Raised when an account row is to be opened from the flyout, carrying the row's account id. The
     /// integration layer subscribes and calls <c>AccountStore.SwitchTo</c> (the flyout VM never owns
     /// the store). Mirrors the Mac account list switching on tap (issue #15).
     /// </summary>
@@ -775,11 +788,19 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
 
     public ObservableCollection<ModelBarRow> ModelBars { get; } = new();
 
+    // MARK: - The accounts and the footer (in every signed-in state)
+
     /// True when the multi-account list section shows (more than one account). Mac parity.
     public bool ShowAccountList { get; private set; }
 
-    /// True when the subtle single-line "Add Account" link shows (exactly one account, slot free).
+    /// True when the "Add Account" row shows under the list (more than one account, slot free).
+    public bool ShowAddAccountRow { get; private set; }
+
+    /// True when the subtle "Add another account" link shows (exactly one account, slot free).
     public bool ShowAddAccountLink { get; private set; }
+
+    /// True when the last line shows: how old the numbers are, the version, and the way to Settings.
+    public bool ShowFooter { get; private set; }
 
     public ObservableCollection<AccountRow> AccountRows { get; } = new();
 
@@ -794,36 +815,36 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         _availableUpdateVersion is { } v ? $"v{v} available - Download" : string.Empty;
 
     /// <summary>
-    /// The footer line: the running version and how fresh the reading is (R54). The version is read
-    /// from the one place the whole app reads it, so the panel, the tray menu and the About row can
-    /// never disagree.
+    /// The footer line: how fresh the reading is, then the running version (R54). The other way round it
+    /// read as news about an app update (#48). The version is read from the one place the whole app reads
+    /// it, so the panel, the tray menu and the About row can never disagree.
     /// </summary>
     public string FooterText
     {
         get
         {
             var version = Services.AppVersionInfo.Version;
-            return version == "unknown" ? LastUpdatedText : $"v{version} \u00b7 {LastUpdatedText}";
+            return version == "unknown" ? LastUpdatedText : $"{LastUpdatedText} \u00b7 v{version}";
         }
     }
 
-    /// "Updated just now" / "Updated N minutes ago" / "Not yet updated". Verbatim Mac copy and
-    /// thresholds (Views/UsagePopoverView.swift <c>lastUpdatedText</c>).
+    /// "Usage updated just now" / "Usage updated N minutes ago" / "Usage not yet updated". Verbatim Mac
+    /// copy and thresholds (Views/UsagePopoverView.swift <c>lastUpdatedText</c>).
     public string LastUpdatedText
     {
         get
         {
             if (_lastSuccessfulFetch is not { } last)
             {
-                return "Not yet updated";
+                return "Usage not yet updated";
             }
             var seconds = (int)(_now() - last).TotalSeconds;
             if (seconds < 60)
             {
-                return "Updated just now";
+                return "Usage updated just now";
             }
             var minutes = seconds / 60;
-            return minutes == 1 ? "Updated 1 minute ago" : $"Updated {minutes} minutes ago";
+            return minutes == 1 ? "Usage updated 1 minute ago" : $"Usage updated {minutes} minutes ago";
         }
     }
 
@@ -870,6 +891,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         {
             ClearAuthenticatedSections();
         }
+        BuildAccountSection();
 
         NoteConfirmationSeen();
 
@@ -923,11 +945,21 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
                 ModelBars.Add(bar);
             }
         }
+    }
 
-        // Account list visibility mirrors the Mac: the list shows with >1 account; the subtle link
-        // shows with exactly 1 account and a free slot.
-        ShowAccountList = _accounts.Count > 1;
-        ShowAddAccountLink = _accounts.Count == 1 && _canAddAccount;
+    /// <summary>
+    /// The account list, the way to add an account, and the footer. They do not depend on the numbers: the
+    /// rows are the only place to open another account, and that is needed most when the open one has
+    /// expired or cannot be loaded. During a sign-in and on its error they are gone, because opening an
+    /// account rewrites the cookies that the sign-in is using.
+    /// </summary>
+    private void BuildAccountSection()
+    {
+        var signedIn = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed or FlyoutContentState.Loading;
+        ShowFooter = signedIn;
+        ShowAccountList = signedIn && _accounts.Count > 1;
+        ShowAddAccountRow = ShowAccountList && _canAddAccount;
+        ShowAddAccountLink = signedIn && _accounts.Count == 1 && _canAddAccount;
         var rows = new List<AccountRow>(ShowAccountList ? _accounts.Count : 0);
         if (ShowAccountList)
         {
@@ -989,9 +1021,6 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         Credits = CreditsRow.None;
         HasModelBars = false;
         ModelBars.Clear();
-        ShowAccountList = false;
-        ShowAddAccountLink = false;
-        AccountRows.Clear();
     }
 
     // MARK: - Pure resolution (static, side-effect-free -- the FlyoutStateTests target these)
