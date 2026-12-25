@@ -304,7 +304,7 @@ public static class ToastPermissions
 /// The minimal registry surface the AUMID registration needs: write one named string value under
 /// the app's <c>AppUserModelId</c> key. Injected so the values <see cref="AumidRegistration.Write"/>
 /// stamps are unit-testable against a recording fake without touching the real <c>HKCU</c> hive.
-/// Deliberately NOT <c>IRunKey</c>: that seam hard-codes the autostart Run key path. Production is
+/// Deliberately NOT <c>IRunKey</c>: that seam also carries Task Manager's on or off record. Production is
 /// <see cref="HkcuAumidRegistration"/>.
 /// </summary>
 public interface IAumidRegistration

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -178,6 +179,13 @@ public partial class SettingsWindow : Window
             _suppressToggleEvents = true;
             LaunchAtLoginToggle.IsChecked = actual;
             _suppressToggleEvents = false;
+
+            if (requested && _autostart.IsTemporaryCopy)
+            {
+                LaunchAtLoginStatus.Visibility = Visibility.Visible;
+                UIElementAutomationPeer.CreatePeerForElement(LaunchAtLoginStatus)
+                    .RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
         }
     }
 

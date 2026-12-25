@@ -1,5 +1,10 @@
 using System.IO;
+using System.Net;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using ClaudeBatteryWin.Services;
+using ClaudeBatteryWin.Views;
 using Xunit;
 
 namespace ClaudeBatteryWin.Tests;
@@ -163,6 +168,16 @@ public sealed class AutostartServiceTests
         return key;
     }
 
+    /// <summary>
+    /// Where Explorer unpacks an exe that is opened inside a zip. It deletes that copy afterwards. TEMP
+    /// is read as it stands, because Windows can hold a short name there (RUNNER~1 on the CI runner),
+    /// and the running exe can then have that spelling in its path.
+    /// </summary>
+    private static readonly string InsideTheZip = Path.Combine(
+        Environment.GetEnvironmentVariable("TEMP") ?? Path.GetTempPath(),
+        "Temp1_ClaudeBattery.zip",
+        "ClaudeBatteryWin.exe");
+
     /// <summary>The 12 bytes Windows keeps beside the value. Only the first one decides on or off.</summary>
     private static byte[] ApprovalRecord(byte first) => new byte[] { first, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
 
@@ -189,14 +204,9 @@ public sealed class AutostartServiceTests
     [Fact]
     public void RefreshPath_WhenTheExeWasOpenedInsideTheZip_KeepsTheOldEntry()
     {
-        // Explorer unpacks an exe opened inside a zip to the temp folder and deletes it afterwards.
-        // TEMP is read as it stands, because Windows can hold a short name there (RUNNER~1 on the CI
-        // runner), and the running exe can then have that spelling in its path.
         var key = KeyWith(OldPath);
-        var temp = Environment.GetEnvironmentVariable("TEMP") ?? Path.GetTempPath();
-        var insideTheZip = Path.Combine(temp, "Temp1_ClaudeBattery.zip", "ClaudeBatteryWin.exe");
 
-        NewService(key, insideTheZip).RefreshPath();
+        NewService(key, InsideTheZip).RefreshPath();
 
         Assert.Equal($"\"{OldPath}\"", key.Values[AutostartService.RunValueName]);
     }
@@ -210,6 +220,60 @@ public sealed class AutostartServiceTests
         NewService(key, NewPath).RefreshPath();
 
         Assert.Equal($"\"{OldPath}\"", key.Values[AutostartService.RunValueName]);
+    }
+
+    // --- Turned on from inside the zip -----------------------------------------------------------
+
+    [Fact]
+    public void Enable_WhenTheExeWasOpenedInsideTheZip_StoresNothingAndStaysOff()
+    {
+        var key = new FakeRunKey();
+
+        Assert.False(NewService(key, InsideTheZip).SetEnabled(true));
+
+        Assert.Empty(key.Values);
+    }
+
+    [Fact]
+    public void Enable_FromInsideTheZip_LeavesAnOlderEntryAndItsSwitchOffAlone()
+    {
+        var key = KeyWith(OldPath);
+        key.Approvals[AutostartService.RunValueName] = ApprovalRecord(3);
+
+        Assert.False(NewService(key, InsideTheZip).SetEnabled(true));
+
+        Assert.Equal($"\"{OldPath}\"", key.Values[AutostartService.RunValueName]);
+        Assert.Equal(ApprovalRecord(3), key.Approvals[AutostartService.RunValueName]);
+    }
+
+    [WpfTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheSettingTurnedOn_GoesBackAndSaysWhy_OnlyInsideTheZip(bool insideTheZip)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "cbw-autostart-tests", Guid.NewGuid().ToString("N"));
+        var store = new AccountStore(
+            new CookieContainer(), new SecretStore(Path.Combine(root, "secrets")), Path.Combine(root, "accounts.json"));
+        // The window is laid out but never shown, so nothing asks the updater anything.
+        var window = new SettingsWindow(
+            store,
+            new ManualSignIn(new FakeClaudeApi(), store),
+            NewService(new FakeRunKey(), insideTheZip ? InsideTheZip : NewPath),
+            new AppSettings(Path.Combine(root, "settings.json")),
+            new UpdateService(updater: null!, teardown: null!));
+        Assert.Equal(Visibility.Collapsed, window.LaunchAtLoginStatus.Visibility);
+
+        window.LaunchAtLoginToggle.IsChecked = true;
+
+        Assert.Equal(!insideTheZip, window.LaunchAtLoginToggle.IsChecked);
+        Assert.Equal(insideTheZip ? Visibility.Visible : Visibility.Collapsed, window.LaunchAtLoginStatus.Visibility);
+        // What a screen reader is given, and that it is told to read it out: the keyboard focus stays on
+        // the setting, so nothing would bring it to this line.
+        var line = UIElementAutomationPeer.CreatePeerForElement(window.LaunchAtLoginStatus);
+        Assert.Equal(
+            "This copy is temporary. Quit it, extract the zip, then start the app from there.",
+            line.GetName());
+        Assert.Equal(AutomationLiveSetting.Polite, line.GetLiveSetting());
     }
 
     // --- Task Manager's own switch ---------------------------------------------------------------

@@ -64,6 +64,15 @@
                       Checked="OnLaunchAtLoginToggled"
                       Unchecked="OnLaunchAtLoginToggled"
                       AutomationProperties.Name="Launch at login" />
+            <!-- Why the setting went back to off. The keyboard focus stays on the setting, so a screen
+                 reader reads this line only because it is a live region. -->
+            <TextBlock x:Name="LaunchAtLoginStatus"
+                       Style="{StaticResource Caption}"
+                       Margin="24,4,0,0"
+                       Foreground="{DynamicResource SettingsErrorTextBrush}"
+                       Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite"
+                       Text="This copy is temporary. Quit it, extract the zip, then start the app from there." />
 
             <CheckBox x:Name="NotificationsToggle"
                       Content="Low usage notifications"

@@ -44,7 +44,7 @@ public sealed class AutostartService
 
     /// <summary>Production constructor: the real HKCU Run key and the canonical Velopack exe path.</summary>
     public AutostartService()
-        : this(new HkcuRunKey(), () => CanonicalExePath())
+        : this(new HkcuRunKey(RunKeyPath, ApprovalKeyPath), () => CanonicalExePath())
     {
     }
 
@@ -106,13 +106,20 @@ public sealed class AutostartService
     private static bool IsInTempFolder(string exe) =>
         Path.GetFullPath(exe).StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Whether this copy runs from the temp folder, so that it may be gone at the next sign-in.
+    /// <see cref="SetEnabled"/> then refuses to turn the setting on, and Settings says why.
+    /// </summary>
+    public bool IsTemporaryCopy => IsInTempFolder(_exePath());
+
     /// <summary>HKCU Run values are parsed as a command line, so an unquoted path with spaces (e.g.
     /// under "Program Files") would split into bad args.</summary>
     private static string QuotedForRun(string exe) => $"\"{exe}\"";
 
     /// <summary>
     /// Enable or disable launch-at-login. Enabling writes the canonical exe path (quoted, so a path
-    /// containing spaces parses as a single argv[0]); disabling removes the value. Idempotent and
+    /// containing spaces parses as a single argv[0]); disabling removes the value. A temporary copy
+    /// (<see cref="IsTemporaryCopy"/>) is not enabled: its path would soon start nothing. Idempotent and
     /// best-effort: a registry failure is swallowed (the Mac catch arm re-reads status and leaves
     /// the toggle reflecting reality), so the caller should re-read <see cref="IsEnabled"/> after.
     /// Returns the resulting enabled state (the actual state after the attempt), so the Settings
@@ -125,7 +132,13 @@ public sealed class AutostartService
         {
             if (enabled)
             {
-                _runKey.SetValue(RunValueName, QuotedForRun(_exePath()));
+                var exe = _exePath();
+                if (IsInTempFolder(exe))
+                {
+                    return IsEnabled;
+                }
+
+                _runKey.SetValue(RunValueName, QuotedForRun(exe));
                 // The user just chose this, so an older switch-off in Task Manager no longer applies.
                 _runKey.ClearApproval(RunValueName);
             }
@@ -220,15 +233,15 @@ public interface IRunKey
 }
 
 /// <summary>
-/// Production <see cref="IRunKey"/> over the real
-/// <c>HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run</c> key. Opens the key
-/// per-operation (cheap; avoids holding a handle for the app lifetime). Not unit-tested.
+/// Production <see cref="IRunKey"/> over a Run key under <c>HKEY_CURRENT_USER</c> and the key where
+/// Windows keeps its on or off records for that one. Opens the key per-operation (cheap; avoids
+/// holding a handle for the app lifetime).
 /// </summary>
-public sealed class HkcuRunKey : IRunKey
+public sealed class HkcuRunKey(string runKeyPath, string approvalKeyPath) : IRunKey
 {
     public object? GetValue(string name)
     {
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(AutostartService.RunKeyPath, writable: false);
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(runKeyPath, writable: false);
         return key?.GetValue(name);
     }
 
@@ -236,27 +249,27 @@ public sealed class HkcuRunKey : IRunKey
     {
         // CreateSubKey returns the existing key when present, so this both creates Run (it always
         // exists on a real Windows profile) and opens it writable.
-        using RegistryKey key = Registry.CurrentUser.CreateSubKey(AutostartService.RunKeyPath, writable: true)
+        using RegistryKey key = Registry.CurrentUser.CreateSubKey(runKeyPath, writable: true)
             ?? throw new InvalidOperationException("Could not open the HKCU Run key for writing.");
         key.SetValue(name, value, RegistryValueKind.String);
     }
 
     public void DeleteValue(string name)
     {
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(AutostartService.RunKeyPath, writable: true);
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(runKeyPath, writable: true);
         // throwOnMissingValue: false -> disabling when already disabled is a no-op.
         key?.DeleteValue(name, throwOnMissingValue: false);
     }
 
     public byte[]? GetApproval(string name)
     {
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(AutostartService.ApprovalKeyPath, writable: false);
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(approvalKeyPath, writable: false);
         return key?.GetValue(name) as byte[];
     }
 
     public void ClearApproval(string name)
     {
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(AutostartService.ApprovalKeyPath, writable: true);
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(approvalKeyPath, writable: true);
         key?.DeleteValue(name, throwOnMissingValue: false);
     }
 }
