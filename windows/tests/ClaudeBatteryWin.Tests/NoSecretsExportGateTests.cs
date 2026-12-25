@@ -309,6 +309,33 @@ public class NoSecretsExportGateTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(UsageAnswers.IdleFiveHourWindow, "true", "true")]
+    [InlineData(UsageAnswers.NoFiveHourLimit, "false", "true")]
+    [InlineData(UsageAnswers.Enterprise, "true", "false")]
+    public void EndToEnd_PlanSample_SaysWhichLimitsClaudeReported(string answer, string sessionLimit, string planLimits)
+    {
+        // The plan name cannot tell: an account without the 5-hour limit still calls itself Max 20x.
+        // Without these two a report of a wrong or missing dial cannot be explained.
+        var account = new Account
+        {
+            Email = "Account 1",
+            SessionKey = "sk",
+            OrganizationId = "org-1",
+            RateLimitTier = "default_claude_max_20x",
+        };
+        var reading = new UsageReading(UsageAnswers.Read(answer), PlanRatio.Max20x);
+
+        Logger().EmitMilestone(
+            UsageService.PlanSampleKind,
+            () => UsageService.PlanSamplePayload(account, reading, new RatioMeasurement()));
+
+        var (combined, _) = ExportAndDecode();
+
+        Assert.Contains($"\"session_limit_present\":{sessionLimit}", combined, StringComparison.Ordinal);
+        Assert.Contains($"\"plan_limits_present\":{planLimits}", combined, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void PlanSamplePayload_WritesAbsenceAsAnExplicitNull()
     {

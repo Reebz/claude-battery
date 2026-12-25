@@ -37,4 +37,20 @@ public sealed record UsageSnapshot
 
     /// <inheritdoc cref="SessionPercentWasRead"/>
     public bool WeeklyPercentWasRead { get; init; }
+
+    /// <summary>
+    /// Whether the account has a 5-hour limit. Read from each answer, never from the plan name: an
+    /// account without the limit still calls itself Max 20x. False only when a weekly percentage was
+    /// read and neither shape mentions a 5-hour limit. A listed session with nothing used is an idle
+    /// window on a plan that has the limit. Mirrors the Mac <c>hasSessionLimit</c>.
+    ///
+    /// Says nothing about an answer without any limits, so ask <see cref="HasPlanLimits"/> first.
+    /// </summary>
+    public bool HasSessionLimit { get; init; } = true;
+
+    /// <summary>
+    /// False when the answer carried no 5-hour, weekly or other limit at all, as for an Enterprise
+    /// seat that is billed by use. The percentages above are then invented, and nothing may show them.
+    /// </summary>
+    public bool HasPlanLimits { get; init; } = true;
 }

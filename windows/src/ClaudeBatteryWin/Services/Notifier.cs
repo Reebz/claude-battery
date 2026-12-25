@@ -117,19 +117,30 @@ public sealed class Notifier
     }
 
     /// <summary>
-    /// Evaluate one weekly-remaining reading for an account and apply the side effects:
+    /// Evaluate one poll's weekly remaining for an account and apply the side effects:
     /// on <see cref="NotifyAction.Fire"/>, attempt delivery via the toast sink and latch the
     /// account's dedup flag ONLY if delivery is confirmed; on <see cref="NotifyAction.ResetLatch"/>,
     /// clear the latch. Returns whether a toast was actually delivered (true only on a confirmed
     /// fire, so a suppressed toast returns false and leaves the latch clear).
     ///
-    /// Call this from the poll-success path with the resolved weekly-remaining percentage (the Mac
-    /// calls <c>checkAndNotify(account:remaining:)</c> with <c>weeklyRemaining</c>, never the
-    /// session value).
+    /// Call this from the poll-success path. It reads the weekly remaining (the Mac calls
+    /// <c>checkAndNotify(account:remaining:)</c> with <c>weeklyRemaining</c>, never the session value),
+    /// and the session reset for the rollover below.
     /// </summary>
-    public bool Evaluate(Account account, double weeklyRemaining, DateTimeOffset? sessionResetDate = null)
+    public bool Evaluate(Account account, UsageSnapshot usage)
     {
         ArgumentNullException.ThrowIfNull(account);
+        ArgumentNullException.ThrowIfNull(usage);
+
+        // Without a week in the answer the snapshot says 100. Taken as a new week, that would clear the
+        // latch, and the next real reading would send the same alert again.
+        if (!usage.WeeklyPercentWasRead)
+        {
+            return false;
+        }
+
+        var weeklyRemaining = usage.WeeklyRemaining;
+        var sessionResetDate = usage.SessionResetDate;
 
         // A toast can be accepted by the OS (Setting==Enabled) yet never surfaced - Focus Assist
         // "priority only" queues it to the Action Center, and there is no reliable synchronous "was

@@ -1322,8 +1322,7 @@ public partial class App : Application
                 && svc.LastSuccessfulFetch is { } fetched && fetched != _lastNotifiedFetch)
             {
                 _lastNotifiedFetch = fetched;
-                // Pass the session reset so the Notifier can clear its latch on a window rollover (U13).
-                _notifier?.Evaluate(active, usage.WeeklyRemaining, usage.SessionResetDate);
+                _notifier?.Evaluate(active, usage);
             }
 
             RefreshIcon();

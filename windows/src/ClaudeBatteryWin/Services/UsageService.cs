@@ -749,9 +749,10 @@ public sealed class UsageService : IDisposable
     /// What one poll's plan reading looks like in the diagnostics file (R7).
     ///
     /// Three plans publish a capacity anyone can divide out; the rest do not, and a reporter on one
-    /// of those is the whole reason this record exists. It carries the tier, both remainders, both
-    /// reset times, the running totals, and both ratios - the measured one and the one the dial
-    /// actually used - so a reading can be checked without anyone having that account.
+    /// of those is the whole reason this record exists. It carries the tier, which limits Claude
+    /// reported, both remainders, both reset times, the running totals, and both ratios - the measured
+    /// one and the one the dial actually used - so a reading can be checked without anyone having that
+    /// account.
     ///
     /// What it deliberately does not carry: the organization name, the organization id, and the
     /// email. Organization names are commonly shaped like "someone@gmail.com's Organization", so not
@@ -769,6 +770,8 @@ public sealed class UsageService : IDisposable
             ["rate_limit_tier"] = account.RateLimitTier,
             ["capabilities"] = account.Capabilities,
             ["billing_type"] = account.BillingType,
+            ["session_limit_present"] = reading.Snapshot.HasSessionLimit,
+            ["plan_limits_present"] = reading.Snapshot.HasPlanLimits,
             ["session_remaining"] = reading.Snapshot.SessionRemaining,
             ["session_resets_at"] = InternetDateTime(reading.Snapshot.SessionResetDate),
             ["weekly_remaining"] = reading.Snapshot.WeeklyRemaining,
@@ -1401,6 +1404,10 @@ public static class UsageSnapshotResolver
             Credits = DeriveCredits(response.Spend, credits),
             SessionPercentWasRead = sessionWasRead,
             WeeklyPercentWasRead = weeklyWasRead,
+            HasSessionLimit = response.FiveHour is not null
+                || limits?.Any(l => l.Kind == "session") == true // even without a percentage
+                || !weeklyWasRead, // a half-read answer must not change the layout
+            HasPlanLimits = response.FiveHour is not null || response.SevenDay is not null || limits is { Count: > 0 },
         };
     }
 

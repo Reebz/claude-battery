@@ -66,6 +66,15 @@ public sealed class NotifierTests
         DidNotifyBelowThreshold = didNotify,
     };
 
+    /// What a poll read: how much of the week is left, and when the session window resets.
+    private static UsageSnapshot Week(double remaining, DateTimeOffset? sessionReset = null) => new()
+    {
+        SessionRemaining = 50,
+        SessionResetDate = sessionReset,
+        WeeklyRemaining = remaining,
+        WeeklyPercentWasRead = true,
+    };
+
     // ---- pure Decide rule ----
 
     [Fact]
@@ -105,7 +114,7 @@ public sealed class NotifierTests
         var notifier = new Notifier(() => true, latch, sink);
         var account = NewAccount(threshold: 20);
 
-        var delivered = notifier.Evaluate(account, weeklyRemaining: 15);
+        var delivered = notifier.Evaluate(account, Week(15));
 
         Assert.True(delivered);
         Assert.Equal(1, sink.Delivered);
@@ -121,13 +130,13 @@ public sealed class NotifierTests
         var account = NewAccount(threshold: 20);
 
         // First poll below: fires and latches.
-        notifier.Evaluate(account, 15);
+        notifier.Evaluate(account, Week(15));
         Assert.Equal(1, sink.Delivered);
 
         // Next poll, still below: model the persisted latch by rebuilding the account from it.
         var stillBelow = account with { DidNotifyBelowThreshold = latch.Get(account.Id) };
-        notifier.Evaluate(stillBelow, 12);
-        notifier.Evaluate(stillBelow, 8);
+        notifier.Evaluate(stillBelow, Week(12));
+        notifier.Evaluate(stillBelow, Week(8));
 
         Assert.Equal(1, sink.Delivered); // never re-fired while continuously below
     }
@@ -140,18 +149,37 @@ public sealed class NotifierTests
         var notifier = new Notifier(() => true, latch, sink);
         var account = NewAccount(threshold: 20);
 
-        notifier.Evaluate(account, 15);                 // fire + latch
+        notifier.Evaluate(account, Week(15));           // fire + latch
         Assert.True(latch.Get(account.Id));
 
         var latched = account with { DidNotifyBelowThreshold = true };
-        notifier.Evaluate(latched, 55);                 // climbs back: reset latch
+        notifier.Evaluate(latched, Week(55));           // climbs back: reset latch
         Assert.False(latch.Get(account.Id));
 
         // Dropping below again after the reset must fire a fresh toast.
         var reset = account with { DidNotifyBelowThreshold = latch.Get(account.Id) };
-        var redelivered = notifier.Evaluate(reset, 10);
+        var redelivered = notifier.Evaluate(reset, Week(10));
         Assert.True(redelivered);
         Assert.Equal(2, sink.Delivered);
+    }
+
+    [Theory]
+    [InlineData(UsageAnswers.Enterprise)]
+    [InlineData(UsageAnswers.WeekWithoutANumber)]
+    public void AnAnswerWithoutAWeeklyValue_LeavesASentAlertMarkedAsSent(string answer)
+    {
+        var latch = new FakeLatch();
+        var sink = new FakeToastSink();
+        var notifier = new Notifier(() => true, latch, sink);
+        var account = NewAccount(threshold: 20);
+
+        notifier.Evaluate(account, Week(15)); // fire + latch
+        var latched = account with { DidNotifyBelowThreshold = true };
+
+        Assert.False(notifier.Evaluate(latched, UsageAnswers.Read(answer)));
+        Assert.True(latch.Get(account.Id), "the alert is no longer marked as sent");
+        Assert.False(notifier.Evaluate(latched with { DidNotifyBelowThreshold = latch.Get(account.Id) }, Week(12)));
+        Assert.Equal(1, sink.Delivered);
     }
 
     // ---- OS-suppressed toast does NOT latch (the delivery-order fix) ----
@@ -166,7 +194,7 @@ public sealed class NotifierTests
 
         // Below threshold, but the OS drops the toast: an attempt was made, nothing delivered,
         // and CRITICALLY the latch is NOT set (otherwise the user is permanently suppressed).
-        var delivered = notifier.Evaluate(account, 15);
+        var delivered = notifier.Evaluate(account, Week(15));
         Assert.False(delivered);
         Assert.Equal(1, sink.ShowAttempts);
         Assert.Equal(0, sink.Delivered);
@@ -176,7 +204,7 @@ public sealed class NotifierTests
         // un-latched (we never set it), still below threshold: the next poll fires once.
         sink.Deliverable = true;
         var stillUnlatched = account with { DidNotifyBelowThreshold = latch.Get(account.Id) };
-        var redelivered = notifier.Evaluate(stillUnlatched, 14);
+        var redelivered = notifier.Evaluate(stillUnlatched, Week(14));
 
         Assert.True(redelivered);
         Assert.Equal(1, sink.Delivered);
@@ -198,18 +226,18 @@ public sealed class NotifierTests
         var t2 = t1.AddHours(5); // the session window rolls over
 
         // First below-threshold reading: fires + latches against session window t1.
-        Assert.True(notifier.Evaluate(account, weeklyRemaining: 10, sessionResetDate: t1));
+        Assert.True(notifier.Evaluate(account, Week(10, t1)));
         Assert.Equal(1, sink.Delivered);
         Assert.True(latch.Get(account.Id));
 
         // Same session window, still below, already latched: no re-fire (intra-session dedup holds).
         var latched = account with { DidNotifyBelowThreshold = true };
-        Assert.False(notifier.Evaluate(latched, weeklyRemaining: 10, sessionResetDate: t1));
+        Assert.False(notifier.Evaluate(latched, Week(10, t1)));
         Assert.Equal(1, sink.Delivered);
 
         // Session window rolled over (t2): the latch is reset, so a still-below reading re-attempts -
         // the unshown toast is not suppressed for the full week.
-        Assert.True(notifier.Evaluate(latched, weeklyRemaining: 10, sessionResetDate: t2));
+        Assert.True(notifier.Evaluate(latched, Week(10, t2)));
         Assert.Equal(2, sink.Delivered);
     }
 
@@ -222,12 +250,12 @@ public sealed class NotifierTests
         var account = NewAccount(threshold: 20);
         var t1 = new DateTimeOffset(2026, 6, 19, 12, 0, 0, TimeSpan.Zero);
 
-        notifier.Evaluate(account, 10, t1); // fire + latch
+        notifier.Evaluate(account, Week(10, t1)); // fire + latch
         var latched = account with { DidNotifyBelowThreshold = true };
 
         // Repeated polls inside the SAME window do not re-fire (no spurious latch reset).
-        Assert.False(notifier.Evaluate(latched, 9, t1));
-        Assert.False(notifier.Evaluate(latched, 8, t1));
+        Assert.False(notifier.Evaluate(latched, Week(9, t1)));
+        Assert.False(notifier.Evaluate(latched, Week(8, t1)));
         Assert.Equal(1, sink.Delivered);
     }
 
@@ -244,17 +272,17 @@ public sealed class NotifierTests
         var wholeSeconds = new DateTimeOffset(2026, 6, 19, 12, 0, 0, TimeSpan.Zero);
         var withFraction = wholeSeconds.AddMilliseconds(500);
 
-        Assert.True(notifier.Evaluate(account, 10, wholeSeconds)); // fire + latch
+        Assert.True(notifier.Evaluate(account, Week(10, wholeSeconds))); // fire + latch
         var latched = account with { DidNotifyBelowThreshold = true };
 
         // Flipping between the two shapes is the same window: the latch holds, no second toast.
-        Assert.False(notifier.Evaluate(latched, 10, withFraction));
-        Assert.False(notifier.Evaluate(latched, 10, wholeSeconds));
+        Assert.False(notifier.Evaluate(latched, Week(10, withFraction)));
+        Assert.False(notifier.Evaluate(latched, Week(10, wholeSeconds)));
         Assert.Equal(1, sink.Delivered);
         Assert.True(latch.Get(account.Id));
 
         // A real rollover (hours later) still clears the latch and re-attempts delivery.
-        Assert.True(notifier.Evaluate(latched, 10, wholeSeconds.AddHours(5)));
+        Assert.True(notifier.Evaluate(latched, Week(10, wholeSeconds.AddHours(5))));
         Assert.Equal(2, sink.Delivered);
     }
 
@@ -269,7 +297,7 @@ public sealed class NotifierTests
         var notifier = new Notifier(() => false, latch, sink);
         var account = NewAccount(threshold: 20);
 
-        var delivered = notifier.Evaluate(account, 5); // far below threshold
+        var delivered = notifier.Evaluate(account, Week(5)); // far below threshold
 
         Assert.False(delivered);
         Assert.Equal(0, sink.ShowAttempts);
