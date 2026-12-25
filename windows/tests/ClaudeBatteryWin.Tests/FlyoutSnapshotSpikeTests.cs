@@ -2,9 +2,12 @@ using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Xunit;
+using ClaudeBatteryWin.Icons;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.ViewModels;
@@ -219,6 +222,7 @@ public class FlyoutSnapshotSpikeTests
         Assert.True(
             HasNonUniformPixels(target),
             $"the panel rendered as one flat colour at {scale:0.#}x scale; apply the KD12 fallback.");
+        Assert.Empty(Visible<ScrollBar>(root)); // everything fits
     }
 
     /// <summary>
@@ -302,16 +306,19 @@ public class FlyoutSnapshotSpikeTests
 
     /// <summary>
     /// Ten accounts on a screen with 550 units above the taskbar. Everything but the footer scrolls, so the
-    /// footer is always there and the last account can be reached.
+    /// footer is always there and the last account can be reached. The scroll bar is a slim one in the gap
+    /// beside the cards.
     /// </summary>
-    [WpfFact]
-    public void TenAccountsOnALowScreen_ScrollAboveAFooterThatStays()
+    [WpfTheory]
+    [InlineData(ThemeBucket.Dark, "")]
+    [InlineData(ThemeBucket.Light, "-light")]
+    public void TenAccountsOnALowScreen_ScrollAboveAFooterThatStays(ThemeBucket theme, string suffix)
     {
         var vm = PanelWithManyAccounts(10);
         var limit = FlyoutPlacement.MaxHeightDips(new PlacementRect(0, 0, 1000, 550), sy: 1);
 
-        var (root, picture) = RenderPanel(vm, scale: 2, limit);
-        SavePng(picture, "flyout-ten-accounts-top-200");
+        var (root, picture) = RenderPanel(vm, scale: 2, limit, theme);
+        SavePng(picture, $"flyout-ten-accounts-top-200{suffix}");
 
         Assert.InRange(root.ActualHeight, limit - 1, limit);
         var scroller = Visible<ScrollViewer>(root).First();
@@ -325,14 +332,43 @@ public class FlyoutSnapshotSpikeTests
         Assert.Equal(new double[] { 0, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, rows.Select(b => b.BorderThickness.Top));
         Assert.All(rows.Skip(1), b => Assert.Equal(35, b.ActualHeight, 0));
 
+        // The cards are as wide as without a scroll bar: the panel's 300 less a gap of 12 on each side. The
+        // bar and its thumb are in that gap, and the thumb can be told from the panel.
+        Assert.Equal(276, rows[0].ActualWidth, 0);
+        var bar = Assert.Single(Visible<ScrollBar>(root));
+        Assert.InRange(bar.ActualWidth, 4, 8);
+        Assert.InRange(Place(bar, root).Left, Place(rows[0], root).Right, 300 - bar.ActualWidth);
+        var thumb = Assert.Single(Visible<Thumb>(bar));
+        Assert.Equal(bar.ActualWidth, thumb.ActualWidth, 0);
+        Assert.Equal(Place(bar, root).Top, Place(thumb, root).Top, 0);
+        var middle = Place(thumb, root).Top + thumb.ActualHeight / 2;
+        var contrast = Brightness(picture, Place(thumb, root).Left + thumb.ActualWidth / 2, middle, scale: 2)
+            - Brightness(picture, Place(bar, root).Left - 1, middle, scale: 2);
+        Assert.True(Math.Abs(contrast) > 60, $"the thumb is hard to see, it differs from the panel by {contrast} of 255");
+
         var before = (Place(footer, root), Place(gear, root));
         scroller.ScrollToEnd();
         root.UpdateLayout();
-        SavePng(Draw(root, scale: 2), "flyout-ten-accounts-end-200");
+        SavePng(Draw(root, scale: 2), $"flyout-ten-accounts-end-200{suffix}");
+        Assert.Equal(Place(bar, root).Bottom, Place(thumb, root).Bottom, 0);
 
         Assert.Equal(before, (Place(footer, root), Place(gear, root)));
         Assert.InRange(Place(gear, root).Bottom, Place(scroller, root).Bottom, root.ActualHeight);
         Assert.InRange(Place(rows[^1], root).Bottom, Place(scroller, root).Top, Place(scroller, root).Bottom + 1);
+
+        // Dragged up by ten units, the thumb takes the panel with it. A click above it moves up by one page,
+        // which is all the way here, and one below it moves down again.
+        thumb.RaiseEvent(new DragDeltaEventArgs(0, -10));
+        root.UpdateLayout();
+        Assert.InRange(scroller.VerticalOffset, 1, scroller.ScrollableHeight - 10);
+        var pages = Visible<RepeatButton>(bar).OrderBy(b => Place(b, root).Top).ToList();
+        Assert.Equal(2, pages.Count);
+        ((RoutedCommand)pages[0].Command).Execute(null, pages[0]);
+        root.UpdateLayout();
+        Assert.Equal(0, scroller.VerticalOffset);
+        ((RoutedCommand)pages[1].Command).Execute(null, pages[1]);
+        root.UpdateLayout();
+        Assert.Equal(scroller.ScrollableHeight, scroller.VerticalOffset, 0);
     }
 
     /// <summary>
@@ -434,12 +470,13 @@ public class FlyoutSnapshotSpikeTests
     /// and drawn at the given scale.
     /// </summary>
     private static (FrameworkElement Root, RenderTargetBitmap Picture) RenderPanel(
-        FlyoutViewModel vm, double scale, double maxHeight = double.PositiveInfinity)
+        FlyoutViewModel vm, double scale, double maxHeight = double.PositiveInfinity, ThemeBucket theme = ThemeBucket.Dark)
     {
         EnableHeadlessRendering();
         EnsureApplication();
 
         var window = new FlyoutWindow { DataContext = vm };
+        window.ApplyTheme(theme);
         var root = (FrameworkElement)window.Content;
 
         // The window is 300 DIP wide with SizeToContent=Height; measure against that.
@@ -453,6 +490,15 @@ public class FlyoutSnapshotSpikeTests
         }
 
         return (root, Draw(root, scale));
+    }
+
+    /// <summary>How bright the picture is at one spot of the panel, from 0 to 255. The panel's neutral
+    /// colours are greys, so one channel says it.</summary>
+    private static int Brightness(BitmapSource picture, double x, double y, double scale)
+    {
+        var pixel = new byte[4];
+        picture.CopyPixels(new Int32Rect((int)(x * scale), (int)(y * scale), 1, 1), pixel, stride: 4, offset: 0);
+        return pixel[0];
     }
 
     /// <summary>The panel as it is laid out now.</summary>
