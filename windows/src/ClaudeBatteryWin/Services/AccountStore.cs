@@ -115,6 +115,9 @@ public sealed class AccountStore
     /// in-flight request, re-read <see cref="CurrentGeneration"/>, and restart (or stop, when
     /// <see cref="ActiveAccount"/> is null). This is the Windows analog of the Mac calling
     /// <c>ClaudeAPI.activateCookies</c> then letting the next poll pick up the new jar.
+    ///
+    /// The jar still holds the cookies from before (<see cref="ChangeSession"/>). So a handler stops the poll
+    /// at once and starts the next one later, as the app does through its dispatcher.
     /// </summary>
     public event Action? ActiveAccountChanged;
 
@@ -275,8 +278,7 @@ public sealed class AccountStore
             // and bump the generation so any in-flight poll on stale cookies is discarded.
             if (_activeAccountId == updated.Id)
             {
-                ActivateCookies(updated);
-                BumpGenerationAndNotify();
+                ChangeSession(updated);
             }
 
             DebugLog($"Updated existing account in place: {updated.Id:N}");
@@ -327,18 +329,7 @@ public sealed class AccountStore
         if (wasActive)
         {
             _activeAccountId = _accounts.Count > 0 ? _accounts[0].Id : (Guid?)null;
-            if (ActiveAccount is { } newActive)
-            {
-                ActivateCookies(newActive);
-            }
-            else
-            {
-                ClearClaudeCookies();
-            }
-
-            // Either way the active session changed: bump so a late poll from the removed account is
-            // discarded, and notify so the poller restarts (or stops, when no account remains).
-            BumpGenerationAndNotify();
+            ChangeSession(ActiveAccount);
         }
 
         PersistMetadata();
@@ -360,8 +351,7 @@ public sealed class AccountStore
 
         _activeAccountId = id;
         PersistMetadata();
-        ActivateCookies(account);
-        BumpGenerationAndNotify();
+        ChangeSession(account);
         DebugLog($"Switched to account {id:N}");
     }
 
@@ -409,8 +399,7 @@ public sealed class AccountStore
 
         if (_activeAccountId == id)
         {
-            ActivateCookies(updated);
-            BumpGenerationAndNotify();
+            ChangeSession(updated);
         }
     }
 
@@ -755,10 +744,25 @@ public sealed class AccountStore
 
     // MARK: - Generation
 
-    private void BumpGenerationAndNotify()
+    /// <summary>
+    /// Opens another session, or none. The order matters. The new generation discards what a poll that is
+    /// still running finds out, and the event stops that poll. Only then is the jar filled. The cookies of an
+    /// answer go into it too, a new session key among them, and an answer that came after the jar was filled
+    /// would put the session from before back. One whose cookies are being stored at this very moment still
+    /// can, because it no longer notices that its poll was stopped.
+    /// </summary>
+    private void ChangeSession(Account? account)
     {
         _generation++;
         ActiveAccountChanged?.Invoke();
+        if (account is not null)
+        {
+            ActivateCookies(account);
+        }
+        else
+        {
+            ClearClaudeCookies();
+        }
     }
 
     // MARK: - Cookie jar management (ported from Mac ClaudeAPI)
@@ -775,12 +779,13 @@ public sealed class AccountStore
     private void ActivateCookies(Account account)
     {
         ClearClaudeCookies();
-        InjectCookies(CookieHeaderFor(account.SessionKey, account.AllCookieHeader));
+        InjectCookies(_cookieJar, CookieHeaderFor(account.SessionKey, account.AllCookieHeader));
     }
 
     /// <summary>
     /// Restore-only variant of <see cref="ActivateCookies"/>, called SOLELY by <see cref="Load"/>: it
-    /// primes the active account's captured set but DROPS a stored <c>__cf_bm</c> at injection time so
+    /// primes the active account's captured set but DROPS a stored <c>__cf_bm</c>
+    /// (<see cref="CookiesAsARestartSendsThem"/>) so
     /// Cloudflare re-issues a fresh one on the first cold-start exchange (the persisted token is
     /// commonly past its ~30-min TTL). A sibling method - not a shared flag threaded through the
     /// full-set <see cref="ActivateCookies"/> callers - so a future edit cannot silently start
@@ -790,18 +795,17 @@ public sealed class AccountStore
     private void ActivateCookiesForRestore(Account account)
     {
         ClearClaudeCookies();
-        InjectCookies(CookieHeaderFor(account.SessionKey, account.AllCookieHeader), skipCfBm: true);
+        InjectCookies(_cookieJar, CookieHeaderFor(account.SessionKey, CookiesAsARestartSendsThem(account)));
     }
 
     /// <summary>
-    /// An entry's own cookies as a restart sends them, for a question about its session: without
+    /// An entry's own cookies as a restart sends them, also for a question about its session: without
     /// <c>__cf_bm</c>, which lives for about half an hour and which Cloudflare replaces. Null when only its
     /// session key is known.
     /// </summary>
     internal static string? CookiesAsARestartSendsThem(Account entry) =>
         entry.AllCookieHeader is { } header
-            ? string.Join(";", header.Split(';').Where(
-                pair => !pair.TrimStart().StartsWith("__cf_bm=", StringComparison.Ordinal)))
+            ? string.Join(";", header.Split(';').Where(pair => pair.Split('=', 2)[0].Trim() != "__cf_bm"))
             : null;
 
     /// <summary>
@@ -824,17 +828,13 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Parse a <c>"name1=value1; name2=value2"</c> cookie header and add each pair to the shared jar
+    /// Parse a <c>"name1=value1; name2=value2"</c> cookie header and add each pair to a jar
     /// scoped to <c>.claude.ai</c>. Ported verbatim from the Mac <c>injectCookies</c>:
     /// split on <c>";"</c> (not <c>"; "</c> - a bare semicolon is valid per RFC 6265 and must not
     /// drop later cookies), trim, split on the first <c>"="</c> only, and skip a pair whose name or
     /// value is empty.
     /// </summary>
-    private void InjectCookies(string headerString, bool skipCfBm = false) =>
-        InjectCookies(_cookieJar, headerString, skipCfBm);
-
-    /// <inheritdoc cref="InjectCookies(string, bool)"/>
-    private static void InjectCookies(CookieContainer jar, string headerString, bool skipCfBm = false)
+    private static void InjectCookies(CookieContainer jar, string headerString)
     {
         foreach (var rawPair in headerString.Split(';'))
         {
@@ -854,15 +854,6 @@ public sealed class AccountStore
             var name = trimmed[..eq].Trim();
             var value = trimmed[(eq + 1)..];
             if (name.Length == 0 || value.Length == 0)
-            {
-                continue;
-            }
-
-            // Cold-start restore drops a stored __cf_bm so Cloudflare issues a FRESH one on the first
-            // exchange (the persisted token is commonly past its ~30-min TTL). Exact-match only, never
-            // a suffix/contains (mirrors the ClearClaudeCookies discipline at :391). Restore-only:
-            // every other caller leaves skipCfBm=false and keeps injecting the full set (KTD5/U5).
-            if (skipCfBm && name == "__cf_bm")
             {
                 continue;
             }

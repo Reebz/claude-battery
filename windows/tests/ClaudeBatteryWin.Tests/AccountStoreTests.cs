@@ -1069,6 +1069,39 @@ public sealed class AccountStoreTests : IDisposable
         Assert.Null(bCookies["lastActiveOrg"]); // A-only cookie did not leak into B's session
     }
 
+    [Theory]
+    [InlineData("a switch", "sk-B")]
+    [InlineData("a removal", "sk-B")]
+    [InlineData("a removal of every account", null)]
+    [InlineData("a sign-in to the open account", "sk-A2")]
+    [InlineData("a repair of the open account", "sk-A2")]
+    public void AnAnswerThatArrivesBeforeThePollIsStopped_LeavesNoSessionInTheJar(string change, string? expected)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        var a = store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-A")).EntryId;
+        var b = store.UpsertAccount(EntryOf("bob@example.com", "org-B", "sk-B")).EntryId;
+        // The event is what stops the poll, so up to here its answer can arrive, with a new session key.
+        store.ActiveAccountChanged += () =>
+            jar.SetCookies(ClaudeUri, "sessionKey=sk-A-LATE; Domain=.claude.ai; Path=/; Secure");
+
+        switch (change)
+        {
+            case "a switch": store.SwitchTo(b); break;
+            case "a removal": store.RemoveAccount(a); break;
+            case "a removal of every account":
+                store.RemoveAccount(b);
+                store.RemoveAccount(a);
+                break;
+            case "a sign-in to the open account":
+                store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-A2"));
+                break;
+            case "a repair of the open account": store.UpdateSession(a, "sk-A2"); break;
+        }
+
+        Assert.Equal(expected, SignInRig.SessionKeyIn(jar));
+    }
+
     [Fact]
     public void Switch_BumpsGeneration_AndNotifiesPoller()
     {

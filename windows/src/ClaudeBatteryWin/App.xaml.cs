@@ -1331,7 +1331,7 @@ public partial class App : Application
 
     private void OnActiveAccountChanged()
     {
-        // At once, not with the rest: the shared jar holds the new account's cookies already. A poll of
+        // At once, not with the rest: the shared jar gets the new account's cookies next. A poll of
         // the old organization must not go out with them, and an answer still on its way must not put the
         // old account's session back in the jar, where the new account would go on polling with it.
         _usageService?.StopPolling();
