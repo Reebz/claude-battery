@@ -304,7 +304,8 @@ public sealed class ManualSignIn
         // Single organization: AddOrReactivate re-primes the jar to the chosen account on success,
         // and restores the active account's cookies itself on every failure (limit reached, save
         // failed), so there is nothing to restore here.
-        return AddOrReactivate(check, selection.Org!, parsed.SessionKey, parsed.CookieHeader, orgs);
+        return AddOrReactivate(
+            check, selection.Org!, parsed.SessionKey, parsed.CookieHeader, orgs, hasSharedJar: true);
     }
 
     /// <summary>
@@ -320,7 +321,7 @@ public sealed class ManualSignIn
         }
 
         _pending = null;
-        return AddOrReactivate(ctx.Check, org, ctx.SessionKey, ctx.CookieHeader, ctx.Orgs);
+        return AddOrReactivate(ctx.Check, org, ctx.SessionKey, ctx.CookieHeader, ctx.Orgs, hasSharedJar: false);
     }
 
     /// <summary>
@@ -385,9 +386,14 @@ public sealed class ManualSignIn
         return ManualSignInResult.AlreadySignedInAllOrgs(refreshedIds.Count, activeRefreshed);
     }
 
+    /// <param name="hasSharedJar">
+    /// Whether the shared jar holds the pasted credential, so that a failure has to put the active account's
+    /// cookies back. After the user was asked which organization to use it does not. A poll can be running
+    /// then, and would lose the newer cookies claude.ai has sent since the stored ones.
+    /// </param>
     private ManualSignInResult AddOrReactivate(
         EntryOwnerCheck check, Organization org, string sessionKey, string? cookieHeader,
-        IReadOnlyList<Organization> orgs)
+        IReadOnlyList<Organization> orgs, bool hasSharedJar)
     {
         // UpsertAccount adds a new account OR updates this person's entry in place (the corrected Mac
         // re-auth path); it primes the jar + bumps the generation when the account becomes/stays
@@ -422,7 +428,11 @@ public sealed class ManualSignIn
                 // cookies back before the finally resumes polling, or the active account polls with
                 // someone else's cookies, gets a 401/403 and is marked expired. Mac parity: a
                 // limit-reached result restores (restoreActiveJar after addOrReactivateManualAccount).
-                _accountStore.RestoreActiveCookies();
+                if (hasSharedJar)
+                {
+                    _accountStore.RestoreActiveCookies();
+                }
+
                 return saved.Outcome == UpsertOutcome.LimitReached
                     ? ManualSignInResult.AccountLimitReached
                     : ManualSignInResult.ConnectionError;
@@ -455,11 +465,15 @@ public sealed class ManualSignIn
         }
         catch (AccountPersistenceException)
         {
-            // The store changed nothing, but the shared jar is still primed with the pasted
+            // The store changed nothing, but the shared jar can still be primed with the pasted
             // credential from discovery: put the healthy active account's cookies back so it keeps
             // polling, then report a distinct outcome (not "Connection error") so Settings can say
             // what actually went wrong.
-            _accountStore.RestoreActiveCookies();
+            if (hasSharedJar)
+            {
+                _accountStore.RestoreActiveCookies();
+            }
+
             DebugLog("Manual sign-in could not save the account");
             return ManualSignInResult.SaveFailed;
         }

@@ -718,6 +718,37 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("cfA", jar.GetCookies(new Uri("https://claude.ai"))["__cf_bm"]!.Value);
     }
 
+    [Theory]
+    [InlineData("the list is full", ManualSignInResult.ResultKind.AccountLimitReached)]
+    [InlineData("it cannot be saved", ManualSignInResult.ResultKind.SaveFailed)]
+    public async Task AChoiceThatStoresNothing_LeavesTheCookiesOfARunningPollAlone(
+        string because, ManualSignInResult.ResultKind outcome)
+    {
+        // The active account got its cookies back when the question came up, and polling went on. Putting the
+        // stored ones back again would take away the newer ones claude.ai has sent since.
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(ActiveA());
+        for (var i = 1; because == "the list is full" && i < AccountStore.MaxAccounts; i++)
+        {
+            store.UpsertAccount(SignInRig.Stored($"u{i}@example.com", $"sk-{i}", $"org-{i}"));
+        }
+        var manual = new ManualSignIn(new FakeApi { Orgs = new[] { Org("o1"), Org("o2") } }, store);
+        Assert.Equal(
+            ManualSignInResult.ResultKind.NeedsOrgChoice, (await manual.SignInAsync("sessionKey=sk-PASTED; __cf_bm=cfP")).Kind);
+        jar.Add(new Cookie("__cf_bm", "from-the-last-poll", "/", ".claude.ai") { Secure = true });
+        if (because == "it cannot be saved")
+        {
+            Directory.Delete(_secretsDir, recursive: true);
+            File.WriteAllText(_secretsDir, "a file where the folder has to be");
+        }
+
+        Assert.Equal(outcome, manual.CompleteWithChosenOrg(Org("o1")).Kind);
+
+        Assert.Equal("sk-A", JarSessionKey(jar));
+        Assert.Equal("from-the-last-poll", jar.GetCookies(new Uri("https://claude.ai"))["__cf_bm"]!.Value);
+    }
+
     [Fact]
     public async Task SignIn_OrganizationsServerError_IsConnectionError_RestoresActiveAccountJar()
     {
