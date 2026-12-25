@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Interop;
 using ClaudeBatteryWin.Views;
 using Xunit;
 
@@ -72,4 +74,33 @@ public sealed class LoginWindowTests
         window.HideOverlays();
         Assert.Equal(Visibility.Visible, window.WebView.Visibility);
     }
+
+    [WpfFact]
+    public void AnErrorWhileTheUserIsInAnotherWindow_HasTryAgainReadyWhenTheyComeBack()
+    {
+        var window = NewWindowWithoutABrowser();
+        try
+        {
+            window.ShowError("Connection error. Please try again."); // not shown yet, so not the active window
+            Assert.False(window.RetryButton.IsFocused);
+
+            window.Show();
+            // The message Windows sends when the user comes to the window. Showing it normally brings
+            // that already, but Windows may refuse to activate a window that a test run opens.
+            SendMessage(new WindowInteropHelper(window).Handle, WM_ACTIVATE, WA_ACTIVE, IntPtr.Zero);
+
+            Assert.True(window.RetryButton.IsFocused);
+        }
+        finally
+        {
+            window.Dispose();
+            window.Close(); // Dispose closes only a window that has finished loading
+        }
+    }
+
+    private const int WM_ACTIVATE = 0x0006;
+    private static readonly IntPtr WA_ACTIVE = new(1);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 }

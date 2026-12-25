@@ -328,8 +328,21 @@ public partial class LoginWindow : Window, ILoginWebView
 
         // The keyboard was inside the browser that was just hidden, so without this Enter would not
         // reach the default button. Only in the active window: taking the focus would also bring this
-        // window in front of the one the user is in.
+        // window in front of the one the user is in. OnActivated does it when they come back.
         if (IsActive)
+        {
+            RetryButton.Focus();
+        }
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+
+        // WPF hands the keyboard back to the child window that last had it. When the error came up
+        // while the user was in another window, that is the hidden browser, and Enter would go to a
+        // page nobody can see. Someone who had already moved to the other button stays there.
+        if (ErrorOverlay.Visibility == Visibility.Visible && !ManualButton.IsFocused)
         {
             RetryButton.Focus();
         }
