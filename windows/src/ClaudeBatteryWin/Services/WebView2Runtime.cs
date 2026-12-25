@@ -271,10 +271,16 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
     /// <summary>Upper bound on the whole stub download, headers plus the ~2 MB body.</summary>
     private static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(3);
 
+    /// <summary>
+    /// How long the stub may run. It downloads about 300 MB itself, which fits from 1.4 Mbit/s up.
+    /// </summary>
+    private static readonly TimeSpan InstallerDeadline = TimeSpan.FromMinutes(30);
+
     private readonly Func<string?> _locateBundled;
     private readonly Func<CancellationToken, Task<string?>> _download;
     private readonly IBootstrapperSignatureVerifier _verifier;
     private readonly Func<string, CancellationToken, Task<int>> _runInstaller;
+    private readonly TimeProvider _time;
 
     public EvergreenBootstrapper() : this(null, null, null, null)
     {
@@ -285,20 +291,23 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
     /// null when there is none; <paramref name="download"/> fetches a stub and returns its path
     /// (null = none obtainable, reported as a non-throwing false; a throw propagates);
     /// <paramref name="verifier"/> decides whether a file is Microsoft-signed and may be run;
-    /// <paramref name="runInstaller"/> runs it and returns the process exit code. Any null falls
-    /// back to the production behavior, which for <paramref name="locateBundled"/> is "none".
+    /// <paramref name="runInstaller"/> runs it and returns the process exit code;
+    /// <paramref name="time"/> measures how long that takes. Any null falls back to the production
+    /// behavior, which for <paramref name="locateBundled"/> is "none".
     /// </summary>
     public EvergreenBootstrapper(
         Func<string?>? locateBundled = null,
         Func<CancellationToken, Task<string?>>? download = null,
         IBootstrapperSignatureVerifier? verifier = null,
-        Func<string, CancellationToken, Task<int>>? runInstaller = null)
+        Func<string, CancellationToken, Task<int>>? runInstaller = null,
+        TimeProvider? time = null)
     {
         // Production has no stub beside the exe to find (review F5).
         _locateBundled = locateBundled ?? (() => null);
         _download = download ?? DownloadAsync;
         _verifier = verifier ?? new AuthenticodeSignatureVerifier();
         _runInstaller = runInstaller ?? RunInstallerAsync;
+        _time = time ?? TimeProvider.System;
     }
 
     public async Task<bool> InstallAsync(CancellationToken cancellationToken)
@@ -324,7 +333,13 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
             }
         }
 
-        var exitCode = await _runInstaller(bootstrapperPath, cancellationToken).ConfigureAwait(false);
+        // Every later sign-in joins an install that still runs, so one that hangs would keep Retry and the
+        // link to Microsoft away until the app is started again. The installer is given up on and not ended,
+        // because on a slow line it can still be downloading. Retry then looks for the runtime first, and
+        // starts another installer beside this one only when it is not there yet.
+        var exitCode = await _runInstaller(bootstrapperPath, cancellationToken)
+            .WaitAsync(InstallerDeadline, _time, cancellationToken)
+            .ConfigureAwait(false);
         return exitCode == 0;
     }
 

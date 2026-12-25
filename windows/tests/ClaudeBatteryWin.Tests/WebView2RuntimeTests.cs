@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
@@ -471,6 +472,60 @@ public class WebView2RuntimeTests
         await Assert.ThrowsAsync<HttpRequestException>(() => bootstrapper.InstallAsync(CancellationToken.None));
         Assert.Equal(RuntimeBootstrapResult.Failed, await runtime.EnsureRuntimeAsync());
         Assert.Empty(runner.Paths);
+    }
+
+    /// <summary>A clock that stands still. The timer that was set runs out when the test says so.</summary>
+    private sealed class StandingTime : TimeProvider
+    {
+        private readonly Channel<(TimeSpan After, Action RunOut)> _timers =
+            Channel.CreateUnbounded<(TimeSpan After, Action RunOut)>();
+
+        public async Task<(TimeSpan After, Action RunOut)> NextTimerAsync() =>
+            await _timers.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            _timers.Writer.TryWrite((dueTime, () => callback(state)));
+            return new Timer(_ => { }); // never runs out by itself
+        }
+    }
+
+    [Fact]
+    public async Task AnInstallerThatHangs_IsGivenUpAfterHalfAnHour_AndRetryLooksForTheRuntimeFirst()
+    {
+        // Every later sign-in joins an install that still runs. One that never ended would keep Retry and the
+        // link to Microsoft away until the app is started again.
+        var time = new StandingTime();
+        var probe = new FakeProbe(initialVersion: null);
+        var started = 0;
+        var runtime = new WebView2Runtime(probe, new EvergreenBootstrapper(
+            download: new RecordingDownload(DownloadedPath).DownloadAsync,
+            verifier: new FakeVerifier(new[] { DownloadedPath }),
+            runInstaller: (_, _) =>
+            {
+                started++;
+                return new TaskCompletionSource<int>().Task;
+            },
+            time: time));
+
+        var install = runtime.EnsureRuntimeAsync();
+        var limit = await time.NextTimerAsync();
+        Assert.Equal(TimeSpan.FromMinutes(30), limit.After);
+        Assert.True(runtime.IsInstalling);
+        limit.RunOut();
+        Assert.Equal(RuntimeBootstrapResult.Failed, await install);
+        Assert.False(runtime.IsInstalling);
+
+        // Nothing has arrived yet, so Retry starts another installer.
+        var retry = runtime.EnsureRuntimeAsync();
+        (await time.NextTimerAsync()).RunOut();
+        Assert.Equal(RuntimeBootstrapResult.Failed, await retry);
+        Assert.Equal(2, started);
+
+        // The first installer was only slow, and has ended since.
+        probe.Version = "120.0.0.0";
+        Assert.Equal(RuntimeBootstrapResult.AlreadyInstalled, await runtime.EnsureRuntimeAsync());
+        Assert.Equal(2, started);
     }
 
     [Fact]
