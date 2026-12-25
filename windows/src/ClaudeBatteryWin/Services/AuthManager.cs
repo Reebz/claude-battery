@@ -76,6 +76,25 @@ public sealed class AuthManager
     private string? _pendingSessionKey;
     private string? _pendingCookieHeader;
 
+    /// A page has been on screen in this window, so a refused link still leaves the user somewhere to
+    /// sign in.
+    private bool _pageLoaded;
+
+    /// A session was taken from this window since it opened or since the last Try again. An error that
+    /// comes before that is about a page, so a session that turns up later is still worth taking.
+    private bool _sessionTried;
+
+    /// The last session taken from this window was refused, or it reaches no Claude plan. Try again then
+    /// has to start without it.
+    private bool _sessionUseless;
+
+    /// The cookies that keep a browser signed in to claude.ai. The key comes under three names, and two
+    /// of them have a date beside them.
+    private static readonly string[] SessionCookieNames =
+    {
+        "sessionKey", "sessionKeyV2", "sessionKeyV3", "sessionKeyLC", "sessionKeyV3LC",
+    };
+
     private LoginState _loginState = LoginState.Idle;
 
     /// <summary>
@@ -481,14 +500,16 @@ public sealed class AuthManager
     /// live cookie jar.
     /// </summary>
     private void RepairAllStoredOrganizations(
-        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, string sessionKey)
+        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, IReadOnlyList<Organization> plans, string sessionKey)
     {
         var repaired = check.EntriesToRepair();
 
-        // Which of them to end up on. The active account wins when it is one of them: only its write
-        // re-primes the live cookie jar, so switching anywhere else would leave the session that is
-        // actually polling on stale cookies.
-        var target = repaired.FirstOrDefault(a => a.Id == _accountStore.ActiveAccountId) ?? repaired.FirstOrDefault();
+        // Which of them to end up on: one with a Claude plan, because an API organization never has
+        // usage to show. The active account wins when it is one of those: only its write re-primes the
+        // live cookie jar, so switching anywhere else would leave the session that is actually polling
+        // on stale cookies.
+        var withPlan = EntryOwnerCheck.EntriesIn(plans, repaired);
+        var target = withPlan.FirstOrDefault(a => a.Id == _accountStore.ActiveAccountId) ?? withPlan.FirstOrDefault();
         if (target is null)
         {
             // Nobody can say whose any of them is.
@@ -586,6 +607,9 @@ public sealed class AuthManager
         _pendingCookieHeader = null;
         CapturedUserAgent = null;
         _loginInitFailed = false;
+        _pageLoaded = false;
+        _sessionTried = false;
+        _sessionUseless = false;
 
         var webView = _loginWebViewFactory.Create();
         _loginWebView = webView;
@@ -682,6 +706,7 @@ public sealed class AuthManager
         _hasCapturedSession = false;
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
+        _sessionTried = false;
         LoginState = LoginState.Idle;
 
         // Two shapes where navigating the existing window cannot work, and only a fresh window
@@ -699,6 +724,11 @@ public sealed class AuthManager
         }
 
         ArmLoginTimeout();
+        if (_sessionUseless)
+        {
+            // Left in the browser, it would be taken again at once, with the same result.
+            _loginWebView.DeleteClaudeCookies(SessionCookieNames);
+        }
         _loginWebView.Navigate("https://claude.ai/login");
     }
 
@@ -719,11 +749,20 @@ public sealed class AuthManager
     /// <summary>
     /// What the sign-in window tells a user when it cancels a hop to a company identity provider
     /// (R49). Deliberately a fixed string with no host in it: the host is a company's identity
-    /// provider and belongs only in the opt-in diagnostics record, never in always-on error text.
+    /// provider and belongs only in the opt-in diagnostics record, never in always-on error text. It
+    /// does not send people to email sign-in, which a company with SSO may have switched off.
     /// </summary>
     public const string SsoBlockedMessage =
-        "This sign-in window can't complete single sign-on (SSO). Choose \"Continue with email\" and "
-        + "enter the code Claude sends you, or use Sign in manually to paste your cookie header under Settings.";
+        "This sign-in window can't open that page. If your company uses single sign-on (SSO), choose "
+        + "Sign in manually to copy your session from your browser into Settings.";
+
+    /// <summary>What a sign-in says when claude.ai does not serve the region it comes from.</summary>
+    public const string RegionUnavailableMessage =
+        "Claude isn't available in your region. Check your VPN, then try again.";
+
+    /// <summary>What a sign-in says when Cloudflare stops the request before claude.ai sees it.</summary>
+    public const string ConnectionBlockedMessage =
+        "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.";
 
     /// <summary>The last blocked navigation recorded, so a page retrying the same hop writes once.</summary>
     private (string Host, NavigationBlockKind Kind)? _lastBlockedNavigation;
@@ -788,9 +827,9 @@ public sealed class AuthManager
     /// after a session was already captured must not replace "finishing sign-in" with an error and a
     /// stale "Try again".
     /// </summary>
-    private void RecordBlockedNavigation(string host, NavigationBlockKind kind)
+    private void RecordBlockedNavigation(string url, NavigationBlockKind kind)
     {
-        var safeHost = HostForDiagnostics(host);
+        var safeHost = HostForDiagnostics(HostOf(url));
 
         if (_lastBlockedNavigation != (safeHost, kind))
         {
@@ -803,11 +842,6 @@ public sealed class AuthManager
             });
         }
 
-        if (kind is NavigationBlockKind.Link)
-        {
-            return; // the page's own policy links open in a new window; not a sign-in failure
-        }
-
         if (kind is NavigationBlockKind.PopupMain)
         {
             // A dead popup showing nothing is worse than no popup: close it, so the message below
@@ -815,11 +849,34 @@ public sealed class AuthManager
             _loginWebView?.ClosePopup();
         }
 
-        if (LoginState.Kind == LoginStateKind.Idle && !_hasCapturedSession)
+        if (LoginState.Kind == LoginStateKind.Idle && !_hasCapturedSession
+            && MessageForBlocked(url, kind) is { } message)
         {
-            LoginState = LoginState.ErrorWith(SsoBlockedMessage);
+            LoginState = LoginState.ErrorWith(message);
         }
     }
+
+    /// What a blocked page is worth telling the user, or null when they can simply go on.
+    private string? MessageForBlocked(string url, NavigationBlockKind kind)
+    {
+        if (IsRegionPage(url))
+        {
+            return RegionUnavailableMessage;
+        }
+
+        // A refused help, pricing or legal link is not a sign-in failure: the sign-in page is still
+        // there. Before any page has loaded there is only an empty window behind it, so it does speak
+        // then. A request for a new window can only come from a page.
+        var isLink = kind is NavigationBlockKind.Link
+            || (_pageLoaded && ClassifyBlockedNewWindow(url) is NavigationBlockKind.Link);
+        return isLink ? null : SsoBlockedMessage;
+    }
+
+    /// The page claude.ai sends people to from a region it does not serve, on whatever host and in
+    /// whatever language it is.
+    private static bool IsRegionPage(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && uri.AbsolutePath.Split('/').Contains("app-unavailable-in-region", StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The value written to the diagnostics record for each kind.</summary>
     private static string NavigationBlockKindName(NavigationBlockKind kind) => kind switch
@@ -834,7 +891,8 @@ public sealed class AuthManager
     /// <summary>
     /// Which kind a refused new-window request is: <see cref="NavigationBlockKind.Popup"/> (a sign-in
     /// attempt, which shows the SSO card) or <see cref="NavigationBlockKind.Link"/> (an ordinary page,
-    /// recorded only). Either way the window is refused, as on the Mac.
+    /// recorded only). Either way the window is refused, as on the Mac. A page refused in the window
+    /// itself or in a popup is told apart by the same rule.
     ///
     /// The Mac splits these on the navigation type: a clicked link (<c>.linkActivated</c>) is a link,
     /// anything else is a popup. WebView2's <c>NewWindowRequested</c> carries no navigation type, and
@@ -998,7 +1056,7 @@ public sealed class AuthManager
             return true;
         }
 
-        RecordBlockedNavigation(HostOf(url), NavigationBlockKind.Main);
+        RecordBlockedNavigation(url, NavigationBlockKind.Main);
         return false;
     }
 
@@ -1010,6 +1068,8 @@ public sealed class AuthManager
         {
             CapturedUserAgent = info.UserAgent;
         }
+
+        _pageLoaded |= info.PageLoaded;
 
         // Check cookies on every page load and reset the inactivity timeout (proves the user is
         // still actively signing in). Mirrors the Mac didFinish.
@@ -1038,7 +1098,7 @@ public sealed class AuthManager
         if (!AllowsOAuthPopup(url))
         {
             // Still refused either way; the classification only decides whether the SSO card shows.
-            RecordBlockedNavigation(HostOf(url), ClassifyBlockedNewWindow(url));
+            RecordBlockedNavigation(url, ClassifyBlockedNewWindow(url));
             return NewWindowDecision.Block;
         }
 
@@ -1058,7 +1118,7 @@ public sealed class AuthManager
             return true;
         }
 
-        RecordBlockedNavigation(HostOf(url), NavigationBlockKind.PopupMain);
+        RecordBlockedNavigation(url, NavigationBlockKind.PopupMain);
         return false;
     }
 
@@ -1084,15 +1144,16 @@ public sealed class AuthManager
     /// <summary>
     /// Single capture funnel (Mac <c>captureSessionCookie</c>). Every trigger (poll, history change,
     /// navigation, popup close) routes its cookie set through here so the <see cref="_hasCapturedSession"/>
-    /// guard enforces exactly-once capture. Skipped while an error card is shown (Mac
-    /// <c>!loginState.isError</c>): a cancelled/failed login leaves the session cookie live and the
-    /// poll armed; without this gate the next tick would re-capture and re-launch discovery, silently
-    /// undoing the user's Cancel. <see cref="RetryLogin"/> clears the error first, so the
-    /// user-initiated retry path still captures.
+    /// guard enforces exactly-once capture. Skipped while the error card of a session that was already
+    /// tried is shown: a cancelled/failed login leaves the session cookie live and the poll armed;
+    /// without this gate the next tick would re-capture and re-launch discovery, silently undoing the
+    /// user's Cancel. <see cref="RetryLogin"/> clears the error first, so the user-initiated retry path
+    /// still captures. The card of a blocked page does not stop it: no session was tried yet, and one can
+    /// still arrive, from a popup for example.
     /// </summary>
     internal void TryCaptureFromCookies(IReadOnlyList<CapturedCookie> cookies)
     {
-        if (_hasCapturedSession || LoginState.IsError)
+        if (_hasCapturedSession || (LoginState.IsError && _sessionTried))
         {
             return;
         }
@@ -1131,6 +1192,8 @@ public sealed class AuthManager
         }
 
         _hasCapturedSession = true;
+        _sessionTried = true;
+        _sessionUseless = false;
         _pendingSessionKey = sessionCookie.Value;
 
         // Build the full .claude.ai Cookie header so the org-discovery request carries the whole set
@@ -1247,7 +1310,21 @@ public sealed class AuthManager
         catch (ClaudeAuthException authEx)
         {
             EmitOrgDiscoveryStatus(authEx.StatusCode, "webview");
-            HandleOrgDiscoveryFailure("Sign-in failed. Please try again.");
+            switch (authEx.Kind)
+            {
+                case AuthFailureKind.RegionUnavailable:
+                    HandleOrgDiscoveryFailure(RegionUnavailableMessage);
+                    break;
+
+                case AuthFailureKind.CloudflareBlock:
+                    HandleOrgDiscoveryFailure(ConnectionBlockedMessage);
+                    break;
+
+                default:
+                    _sessionUseless = true;
+                    HandleOrgDiscoveryFailure("Sign-in failed. Please try again.");
+                    break;
+            }
             return;
         }
         catch (Exception)
@@ -1267,8 +1344,12 @@ public sealed class AuthManager
         // silently and leave LoginState stuck at OrgDiscovery / Picker with the overlay spinning.
         try
         {
-            if (orgs.Count == 0)
+            // An API organization has no usage to show, so it is never offered or gone to. A stored one
+            // still gets the new session below, like every other entry of this person.
+            var plans = orgs.Where(o => !o.IsApiOnly).ToList();
+            if (plans.Count == 0)
             {
+                _sessionUseless = true;
                 HandleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.");
                 return;
             }
@@ -1279,16 +1360,16 @@ public sealed class AuthManager
                 _api, _accountStore, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
 
             Organization chosenOrg;
-            switch (SelectOrg(orgs, _accountStore.Accounts, check.Person))
+            switch (SelectOrg(plans, _accountStore.Accounts, check.Person))
             {
                 case { Kind: OrgSelectionKind.Single } single:
                     chosenOrg = single.Org!;
                     break;
 
                 case { Kind: OrgSelectionKind.AllAlreadyAdded } all:
-                    // This person already has every organization in the response, so there is nothing to
-                    // choose: this sign-in repairs all of them at once (R16, F2).
-                    RepairAllStoredOrganizations(check, all.Orgs!, sessionKey);
+                    // This person already has every organization they could choose, so there is nothing
+                    // to ask: this sign-in repairs all of them at once (R16, F2).
+                    RepairAllStoredOrganizations(check, orgs, plans: all.Orgs!, sessionKey);
                     return;
 
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
@@ -1524,13 +1605,16 @@ public sealed record NavigationCompletedInfo
 
     /// The WebView2 session User-Agent (<c>CoreWebView2.Settings.UserAgent</c>), captured once.
     public string? UserAgent { get; init; }
+
+    /// Whether this put a page on screen. WebView2 also reports the end of a navigation that failed or
+    /// that the app cancelled, and of the blank page a browser starts with.
+    public required bool PageLoaded { get; init; }
 }
 
 /// <summary>
-/// Where a blocked navigation came from (R50). Written verbatim into the diagnostics record, and
-/// what decides whether the user sees anything: the page's own policy links opening in a new window
-/// are recorded and otherwise ignored, while a blocked main-frame or popup hop is what the single
-/// sign-on message exists for.
+/// Where a blocked navigation came from (R50). Written verbatim into the diagnostics record. It also
+/// helps to decide whether the user sees anything: ordinary links are recorded and otherwise ignored,
+/// while a blocked sign-in page is what the single sign-on message exists for.
 ///
 /// The Mac also distinguishes a blocked sub-frame. WebView2 raises frame navigations on a separate
 /// event this port does not subscribe to, so that case cannot arise here; recorded as a deliberate
@@ -1548,8 +1632,9 @@ public enum NavigationBlockKind
     Popup,
 
     /// A new window for an ordinary page (a help or terms link) was requested for a host that is not
-    /// allowed. Recorded, never shown. WebView2 gives no navigation type for a new window, so the
-    /// split from <see cref="Popup"/> is made by <see cref="AuthManager.ClassifyBlockedNewWindow"/>.
+    /// allowed. Recorded, and shown only when it is the page about an unsupported region. WebView2 gives
+    /// no navigation type for a new window, so the split from <see cref="Popup"/> is made by
+    /// <see cref="AuthManager.ClassifyBlockedNewWindow"/>.
     Link,
 }
 
@@ -1586,6 +1671,9 @@ public interface ILoginWebView : IDisposable
 
     /// Navigate the main frame to <paramref name="url"/>.
     void Navigate(string url);
+
+    /// Delete claude.ai's cookies with these names from the window's own browser profile.
+    void DeleteClaudeCookies(IReadOnlyCollection<string> names);
 
     /// Begin polling cookies on the 0.2s timer while the window is open.
     void StartCookiePolling();

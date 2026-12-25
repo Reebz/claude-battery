@@ -370,6 +370,185 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.Empty(store.Accounts);
     }
 
+    // ---- what a failed sign-in says, and what Try again starts from ----------------------------
+
+    [Theory]
+    [InlineData("a refused session", "Sign-in failed. Please try again.")]
+    [InlineData("an empty list", "No Claude organizations were found for this account. A Pro or Max plan may be required.")]
+    [InlineData("only an API organization", "No Claude organizations were found for this account. A Pro or Max plan may be required.")]
+    public async Task ASessionThatCannotBeUsed_IsTriedOnce_AndTryAgainStartsWithoutIt(string cause, string message)
+    {
+        var rig = new SignInRig(NewStore(), _jar);
+        if (cause != "a refused session")
+        {
+            rig.Server.Knows("sk-DEAD", "bob@example.com", cause == "an empty list" ? Array.Empty<string>() : new[] { "org-api" });
+            rig.Server.Capabilities["org-api"] = new[] { "api" };
+        }
+        rig.Window.Profile.AddRange(
+            new[] { "sessionKey", "sessionKeyV2", "sessionKeyV3", "sessionKeyLC", "sessionKeyV3LC", "cf_clearance", "lastActiveOrg" }
+                .Select(name => AuthManagerTests.Cookie(name, "sk-DEAD")));
+        rig.Manager.PresentLogin();
+        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), SignInRig.WindowUserAgent);
+        // Behind the card of a blocked page the window goes on looking for a session.
+        rig.Window.RaiseNavigationStarting("https://acme.okta.com/app/sso");
+
+        for (var i = 0; i < 200; i++)
+        {
+            rig.Window.CheckCookies();
+        }
+        await rig.Manager.LastDiscoveryTask!;
+
+        Assert.Equal(LoginState.ErrorWith(message), rig.Manager.LoginState);
+        Assert.Empty(rig.Store.Accounts);
+        Assert.Single(rig.Server.Requests);
+
+        rig.Manager.RetryLogin();
+
+        Assert.Equal("https://claude.ai/login", rig.Window.LastNavigatedUrl);
+        Assert.Equal(new[] { "cf_clearance", "lastActiveOrg" }, rig.Window.CookiesSentWithNavigation);
+        rig.Window.CheckCookies();
+        Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
+        Assert.Single(rig.Server.Requests);
+
+        // The next try can meet a blocked page too, and still finishes when a session comes.
+        rig.Window.RaiseNavigationStarting("https://acme.okta.com/app/sso");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        Assert.Equal(new[] { "org-b: bob@example.com with sk-BOB" }, rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("region block", "Claude isn't available in your region. Check your VPN, then try again.")]
+    [InlineData("Cloudflare check", "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")]
+    [InlineData("no connection", "Connection error. Please try again.")]
+    [InlineData("a full account list", "You can have up to 10 accounts. Remove one first in Settings, then try again.")]
+    public async Task ASessionThatIsStillGood_IsTriedOnce_AndTryAgainUsesItAgain(string cause, string message)
+    {
+        var store = NewStore();
+        for (var i = 0; cause == "a full account list" && i < AccountStore.MaxAccounts; i++)
+        {
+            store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", $"org-{i}"));
+        }
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        if (cause != "a full account list")
+        {
+            rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer(cause);
+        }
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        var asked = rig.Server.Requests.Count;
+        for (var i = 0; i < 200; i++)
+        {
+            rig.Window.CheckCookies();
+        }
+
+        Assert.Equal(LoginState.ErrorWith(message), rig.Manager.LoginState);
+        Assert.Equal(asked, rig.Server.Requests.Count);
+
+        rig.Server.AnswersInstead = null;
+        if (cause == "a full account list")
+        {
+            store.RemoveAccount(store.Accounts[0].Id);
+        }
+        rig.Manager.RetryLogin();
+        rig.Window.CheckCookies();
+        await rig.Manager.LastDiscoveryTask!;
+
+        Assert.Contains("org-b: bob@example.com with sk-BOB", rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task AGoodSessionThatFollowsARefusedOne_IsKeptForTryAgain()
+    {
+        var rig = new SignInRig(NewStore(), _jar);
+        await rig.SignInThroughTheWindowAsync("sk-DEAD");
+        rig.Manager.RetryLogin();
+        rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer("region block");
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        rig.Manager.RetryLogin();
+
+        Assert.Equal(new[] { "sessionKey", "cf_clearance" }, rig.Window.CookiesSentWithNavigation);
+    }
+
+    // ---- organizations that have the API and no Claude plan -------------------------------------
+
+    [Theory]
+    [InlineData("window", "api", false)]
+    [InlineData("window", "api,chat", true)]
+    [InlineData("window", null, true)] // not known, so it is not left out
+    [InlineData("paste", "api", false)]
+    [InlineData("paste", "api,chat", true)]
+    [InlineData("paste", null, true)]
+    public async Task OnlyAnApiOrganization_IsLeftOutOfTheChoice(string route, string? capabilities, bool offered)
+    {
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-other", "org-plan"); // the other one comes first
+        rig.Server.Capabilities["org-plan"] = new[] { "claude_max", "chat" };
+        if (capabilities is not null)
+        {
+            rig.Server.Capabilities["org-other"] = capabilities.Split(',');
+        }
+
+        await rig.SignInAsync(route, "sk-BOB");
+
+        if (offered)
+        {
+            var organizations = route == "window" ? rig.Picker.PresentedOrgs : rig.PasteResult!.Orgs;
+            Assert.Equal(new[] { "org-other", "org-plan" }, organizations!.Select(o => o.Uuid));
+        }
+        else
+        {
+            Assert.False(rig.Picker.WasAsked);
+            Assert.Equal(new[] { "org-plan: bob@example.com with sk-BOB" }, rig.StoredEntries());
+        }
+    }
+
+    [Fact]
+    public async Task APasteThatFindsOnlyAnApiOrganization_SaysThereIsNoPlan()
+    {
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-api");
+        rig.Server.Capabilities["org-api"] = new[] { "api" };
+
+        await rig.SignInAsync("paste", "sk-BOB");
+
+        Assert.Equal(ManualSignInResult.ResultKind.NoOrganizations, rig.PasteResult!.Kind);
+        Assert.Empty(rig.Store.Accounts);
+    }
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task ASignInThatFindsEverythingStored_LeavesAnApiOrganizationForAPlan(string route)
+    {
+        // An API organization never has usage to show, so going back to it shows the same refusal.
+        var store = NewStore();
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-OLD", "org-api"));
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-OLD", "org-plan-1"));
+        store.UpsertAccount(SignInRig.Stored("bob@example.com", "sk-OLD", "org-plan-2"));
+        Assert.Equal("org-api", store.ActiveAccount!.OrganizationId);
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-api", "org-plan-1", "org-plan-2");
+        rig.Server.Capabilities["org-api"] = new[] { "api" };
+
+        await rig.SignInAsync(route, "sk-BOB");
+
+        Assert.True(rig.SignedIn);
+        Assert.Equal("org-plan-1", store.ActiveAccount!.OrganizationId);
+        Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(_jar));
+        // The entry that is left behind still gets the new session, like every other one of this person.
+        Assert.Equal(
+            new[]
+            {
+                "org-api: bob@example.com with sk-BOB",
+                "org-plan-1: bob@example.com with sk-BOB",
+                "org-plan-2: bob@example.com with sk-BOB",
+            },
+            rig.StoredEntries());
+    }
+
     // ---- one browser identity from the first request to the last --------------------------------
 
     [Theory]

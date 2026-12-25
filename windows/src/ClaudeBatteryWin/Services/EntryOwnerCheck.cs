@@ -139,6 +139,11 @@ internal sealed class EntryOwnerCheck
                 && TryDecide(a.OrganizationId, out var entry) && entry?.Id == a.Id)
             .ToList();
 
+    /// The entries that are stored in one of these organizations.
+    public static IReadOnlyList<Account> EntriesIn(
+        IReadOnlyList<Organization> organizations, IReadOnlyList<Account> entries) =>
+        entries.Where(a => organizations.Any(o => o.Uuid == a.OrganizationId)).ToList();
+
     /// <summary>
     /// Saves the sign-in in the organization it ended up in. Answers
     /// <see cref="UpsertOutcome.CannotChoose"/> and writes nothing when it is not known whose entry that

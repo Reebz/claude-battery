@@ -291,6 +291,19 @@ public partial class LoginWindow : Window, ILoginWebView
         _pendingNavigation.Set(url);
     }
 
+    public void DeleteClaudeCookies(IReadOnlyCollection<string> names)
+    {
+        if (WebView.CoreWebView2 is not { } core)
+        {
+            return; // no page has been opened yet, so there are none
+        }
+
+        foreach (var name in names)
+        {
+            core.CookieManager.DeleteCookies(name, ClaudeApi.BaseUrl);
+        }
+    }
+
     void ILoginWebView.Show() => Show();
 
     void ILoginWebView.Focus()
@@ -388,8 +401,11 @@ public partial class LoginWindow : Window, ILoginWebView
                 }
             }
 
+            var pageLoaded = e.IsSuccess
+                && WebView.CoreWebView2?.Source.StartsWith("about:", StringComparison.Ordinal) == false;
             var cookies = await ReadCookiesAsync().ConfigureAwait(true);
-            NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua });
+            NavigationCompleted?.Invoke(
+                new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua, PageLoaded = pageLoaded });
         }
         catch (Exception ex)
         {

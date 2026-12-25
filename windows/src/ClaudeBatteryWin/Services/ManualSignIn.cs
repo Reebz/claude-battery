@@ -87,6 +87,14 @@ public sealed class ManualSignIn
         // CRLF is stripped before parsing so neither the returned sessionKey nor the cookie header
         // can carry an embedded newline (header-injection guard).
         var trimmed = Sanitize(raw).Trim();
+
+        // Copied as a whole line, the header still has its name in front.
+        const string headerName = "Cookie:";
+        if (trimmed.StartsWith(headerName, StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[headerName.Length..].TrimStart();
+        }
+
         if (trimmed.Length == 0)
         {
             return null;
@@ -207,11 +215,17 @@ public sealed class ManualSignIn
         catch (ClaudeAuthException authEx)
         {
             AuthManager.EmitOrgDiscoveryStatus(authEx.StatusCode, "manual");
-            // 401/403. A bare key (no full header) most often means a missing HttpOnly __cf_bm
-            // (Cloudflare block): steer the user to paste the full header. Pattern #5: the server is
-            // authoritative; we do not guess validity client-side.
             _accountStore.RestoreActiveCookies();
-            return ManualSignInResult.AuthFailed(suggestFullHeader: parsed.CookieHeader is null);
+            return authEx.Kind switch
+            {
+                AuthFailureKind.RegionUnavailable => ManualSignInResult.RegionUnavailable,
+                AuthFailureKind.CloudflareBlock when parsed.CookieHeader is not null
+                    => ManualSignInResult.ConnectionBlocked,
+                // 401/403. A bare key (no full header) most often means a missing HttpOnly __cf_bm
+                // (Cloudflare block): steer the user to paste the full header. Pattern #5: the server is
+                // authoritative; we do not guess validity client-side.
+                _ => ManualSignInResult.AuthFailed(suggestFullHeader: parsed.CookieHeader is null),
+            };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -230,7 +244,10 @@ public sealed class ManualSignIn
             return ManualSignInResult.ConnectionError;
         }
 
-        if (orgs.Count == 0)
+        // An API organization has no usage to show, so it is never offered or gone to. A stored one
+        // still gets the new session below, like every other entry of this person.
+        var plans = orgs.Where(o => !o.IsApiOnly).ToList();
+        if (plans.Count == 0)
         {
             _accountStore.RestoreActiveCookies();
             return ManualSignInResult.NoOrganizations;
@@ -260,12 +277,13 @@ public sealed class ManualSignIn
 
         // ONE org-selection rule, shared with the WebView path (AuthManager.SelectOrg); never blindly
         // orgs[0].
-        var selection = AuthManager.SelectOrg(orgs, _accountStore.Accounts, check.Person);
+        var selection = AuthManager.SelectOrg(plans, _accountStore.Accounts, check.Person);
 
         if (selection.Kind == OrgSelectionKind.AllAlreadyAdded)
         {
             // Nothing new to add: this paste is a repair of everything it can reach (R16).
-            return RepairAllStoredOrganizations(check, selection.Orgs!, parsed.SessionKey, parsed.CookieHeader);
+            return RepairAllStoredOrganizations(
+                check, orgs, plans: selection.Orgs!, parsed.SessionKey, parsed.CookieHeader);
         }
 
         if (selection.Kind == OrgSelectionKind.NeedsChoice)
@@ -310,7 +328,8 @@ public sealed class ManualSignIn
     ///
     /// The active account is deliberately left where it is. A paste is a repair, not a request to
     /// move: the user is looking at one account and must not find themselves on another because they
-    /// fixed a different one (R24).
+    /// fixed a different one (R24). The exception is an API organization of this person. It never has
+    /// usage to show, so staying there would leave the user looking at the same refusal.
     ///
     /// Which of two things happens next depends on whether the account being viewed was one of the
     /// repaired ones. If it was, the shared jar already holds its fresh credentials from the last
@@ -320,10 +339,12 @@ public sealed class ManualSignIn
     /// on the viewed account's own cookies and never on the pasted ones (R22, R24).
     /// </summary>
     private ManualSignInResult RepairAllStoredOrganizations(
-        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, string sessionKey, string? cookieHeader)
+        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, IReadOnlyList<Organization> plans,
+        string sessionKey, string? cookieHeader)
     {
         var toRefresh = check.EntriesToRepair();
-        if (toRefresh.Count == 0)
+        var withPlan = EntryOwnerCheck.EntriesIn(plans, toRefresh);
+        if (withPlan.Count == 0)
         {
             // Nobody can say whose any of them is.
             _accountStore.RestoreActiveCookies();
@@ -353,6 +374,10 @@ public sealed class ManualSignIn
         if (!activeRefreshed)
         {
             _accountStore.RestoreActiveCookies();
+        }
+        else if (withPlan.All(a => a.Id != _accountStore.ActiveAccountId))
+        {
+            _accountStore.SwitchTo(withPlan[0].Id);
         }
 
         DebugLog($"Manual sign-in repaired {refreshedIds.Count} stored organizations");
@@ -473,6 +498,13 @@ public sealed record ManualSignInResult
         AccountLimitReached,
         ConnectionError,
 
+        /// claude.ai refused the region, which says nothing about the pasted cookies.
+        RegionUnavailable,
+
+        /// Cloudflare stopped the request although the full header was pasted, so pasting it again
+        /// does not help.
+        ConnectionBlocked,
+
         /// The credential was valid and the org resolved, but the account's sign-in data could not
         /// be written to disk (<see cref="AccountPersistenceException"/>). Nothing was added; the
         /// prior active account's cookies are restored. Windows-only (the Mac Keychain path has no
@@ -537,6 +569,10 @@ public sealed record ManualSignInResult
     public static readonly ManualSignInResult AccountLimitReached = new() { Kind = ResultKind.AccountLimitReached };
 
     public static readonly ManualSignInResult ConnectionError = new() { Kind = ResultKind.ConnectionError };
+
+    public static readonly ManualSignInResult RegionUnavailable = new() { Kind = ResultKind.RegionUnavailable };
+
+    public static readonly ManualSignInResult ConnectionBlocked = new() { Kind = ResultKind.ConnectionBlocked };
 
     public static readonly ManualSignInResult SaveFailed = new() { Kind = ResultKind.SaveFailed };
 }

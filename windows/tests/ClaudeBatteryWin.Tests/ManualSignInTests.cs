@@ -2,8 +2,11 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Windows;
+using System.Windows.Controls.Primitives;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
+using ClaudeBatteryWin.Views;
 using Xunit;
 
 namespace ClaudeBatteryWin.Tests;
@@ -215,6 +218,19 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("sessionKey=sk-1; __cf_bm=cf-1; lastOrg=o", parsed.CookieHeader);
     }
 
+    [Theory]
+    [InlineData("Cookie: sessionKey=sk-1; __cf_bm=cf-1", "sessionKey=sk-1; __cf_bm=cf-1")]
+    [InlineData("cookie:__cf_bm=cf-1; sessionKey=sk-1", "__cf_bm=cf-1; sessionKey=sk-1")]
+    [InlineData("Cookie: sessionKey=sk-1", null)]
+    public void Parse_AWholeHeaderLine_IsReadWithoutItsName(string pasted, string? header)
+    {
+        // Kept, the name became part of the first cookie: a session key there was not found, and any
+        // other cookie was lost.
+        var parsed = ManualSignIn.ParsePastedCredentials(pasted);
+
+        Assert.Equal(new ParsedCredentials("sk-1", header), parsed);
+    }
+
     [Fact]
     public void Sanitize_StripsCarriageReturnAndNewline()
     {
@@ -352,6 +368,54 @@ public sealed class ManualSignInTests : IDisposable
 
         Assert.Equal(ManualSignInResult.ResultKind.AuthFailed, result.Kind);
         Assert.False(result.SuggestFullHeader); // already a full header; expired-cookies message
+    }
+
+    [Theory]
+    [InlineData("region block", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.RegionUnavailable, false)]
+    [InlineData("region block", "sk-1", ManualSignInResult.ResultKind.RegionUnavailable, false)]
+    [InlineData("Cloudflare check", "sessionKey=sk-1; __cf_bm=cf", ManualSignInResult.ResultKind.ConnectionBlocked, false)]
+    // Cloudflare stops a key that comes without its cookies, and pasting those too is the way out.
+    [InlineData("Cloudflare check", "sk-1", ManualSignInResult.ResultKind.AuthFailed, true)]
+    public async Task ARefusedPaste_SaysWhatRefusedIt(
+        string answer, string pasted, ManualSignInResult.ResultKind expected, bool asksForTheFullHeader)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer(answer);
+
+        var result = await rig.Paste.SignInAsync(pasted);
+
+        Assert.Equal((expected, asksForTheFullHeader), (result.Kind, result.SuggestFullHeader));
+        Assert.Equal("sk-ALICE", SignInRig.SessionKeyIn(jar)); // the active account goes on as before
+    }
+
+    [WpfTheory]
+    [InlineData("region block", "Claude isn't available in your region. Check your VPN, then try again.")]
+    [InlineData("Cloudflare check", "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")]
+    public async Task ARefusedPaste_NamesTheReasonInSettings(string answer, string expected)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        var rig = new SignInRig(store, jar);
+        rig.Server.AnswersInstead = (_, _) => FakeClaudeServer.Answer(answer);
+        // The window is laid out but never shown, so nothing asks the updater or the registry anything.
+        var window = new SettingsWindow(
+            store,
+            rig.Paste,
+            new AutostartService(),
+            new AppSettings(Path.Combine(_root, "settings.json")),
+            new UpdateService(updater: null!, teardown: null!));
+
+        window.CookieHeaderBox.Password = "sessionKey=sk-pasted; __cf_bm=cf-new";
+        window.ValidateAddButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        for (var i = 0; i < 100 && window.ManualStatus.Visibility != Visibility.Visible; i++)
+        {
+            await Task.Delay(50);
+        }
+
+        Assert.Equal(expected, window.ManualStatus.Text);
     }
 
     [Fact]

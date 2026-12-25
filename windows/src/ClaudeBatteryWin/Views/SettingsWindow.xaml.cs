@@ -811,6 +811,14 @@ public partial class SettingsWindow : Window
                     isError: true);
                 break;
 
+            case ManualSignInResult.ResultKind.RegionUnavailable:
+                ShowManualStatus(AuthManager.RegionUnavailableMessage, isError: true);
+                break;
+
+            case ManualSignInResult.ResultKind.ConnectionBlocked:
+                ShowManualStatus(AuthManager.ConnectionBlockedMessage, isError: true);
+                break;
+
             case ManualSignInResult.ResultKind.NoOrganizations:
                 ShowManualStatus(
                     "No Claude organizations were found for this account. A Pro or Max plan may be required.",

@@ -597,7 +597,20 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public void Focus() => FocusCount++;
 
-    public void Navigate(string url) => LastNavigatedUrl = url;
+    /// The cookies in the window's own browser profile.
+    public List<CapturedCookie> Profile { get; } = new();
+
+    /// The names of the cookies the last page load went out with.
+    public string[] CookiesSentWithNavigation { get; private set; } = Array.Empty<string>();
+
+    public void Navigate(string url)
+    {
+        LastNavigatedUrl = url;
+        CookiesSentWithNavigation = Profile.Select(c => c.Name).ToArray();
+    }
+
+    public void DeleteClaudeCookies(IReadOnlyCollection<string> names) =>
+        Profile.RemoveAll(c => names.Contains(c.Name));
 
     /// True once a blocked popup navigation retired the popup.
     public bool PopupClosed { get; private set; }
@@ -610,12 +623,16 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public bool RaiseNavigationStarting(string url) => NavigationStarting!.Invoke(url);
 
-    public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, string? ua) =>
-        NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua });
+    public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, string? ua, bool pageLoaded = true) =>
+        NavigationCompleted?.Invoke(
+            new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua, PageLoaded = pageLoaded });
 
     public void RaiseHistoryChanged(IReadOnlyList<CapturedCookie> cookies) => HistoryChanged?.Invoke(cookies);
 
     public void RaiseCookiesObserved(IReadOnlyList<CapturedCookie> cookies) => CookiesObserved?.Invoke(cookies);
+
+    /// The next look at the profile. The real window takes one five times a second.
+    public void CheckCookies() => RaiseCookiesObserved(Profile.ToArray());
 
     public NewWindowDecision RaiseNewWindowRequested(string url) => NewWindowRequested!.Invoke(url);
 

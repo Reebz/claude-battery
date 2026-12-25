@@ -39,11 +39,17 @@ public sealed record Organization
     public string? RateLimitTier { get; init; }
 
     /// <summary>
-    /// Plan capabilities, carried for the diagnostics record only. Nothing in the dial or conversion
-    /// logic reads it.
+    /// What the organization can do: "chat" is a Claude plan and "api" is the API. Nothing in the dial
+    /// or conversion logic reads it.
     /// </summary>
     [JsonConverter(typeof(TolerantJsonConverter<List<string>>))]
     public List<string>? Capabilities { get; init; }
+
+    /// <summary>
+    /// An organization with the API and no Claude plan. claude.ai refuses to give its usage, however
+    /// good the session is. False when the capabilities are not known.
+    /// </summary>
+    public bool IsApiOnly => Capabilities is { } can && can.Contains("api") && !can.Contains("chat");
 
     /// <summary>
     /// Picker label. Mirrors the Mac <c>displayName</c>: a sanitized name (newlines and

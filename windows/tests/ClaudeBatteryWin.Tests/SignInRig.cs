@@ -33,6 +33,10 @@ internal sealed class FakeClaudeServer
     /// </summary>
     public Func<string, string?, HttpResponseMessage?>? AnswersInstead { get; set; }
 
+    /// What an organization can do, as the organizations request lists it: "chat" is a Claude plan and
+    /// "api" is the API. One that is not in here is listed without it.
+    public Dictionary<string, string[]> Capabilities { get; } = new();
+
     /// Holds back the answers to one path, and lets the others through.
     public (string Path, Task Until)? Holds { get; set; }
 
@@ -78,7 +82,13 @@ internal sealed class FakeClaudeServer
             "/api/account" => JsonSerializer.Serialize(new { email_address = person.Email }),
             // An organization has an address too, and gives the same one to everybody in it.
             "/api/organizations" => JsonSerializer.Serialize(person.Organizations.Select(
-                o => new { uuid = o, name = o, email_address = "billing@example.com" })),
+                o => new
+                {
+                    uuid = o,
+                    name = o,
+                    email_address = "billing@example.com",
+                    capabilities = Capabilities.GetValueOrDefault(o),
+                })),
             _ => "{}", // a poll that reads no limits is still a good one
         });
     }
@@ -280,12 +290,11 @@ internal sealed class SignInRig
     {
         Manager.PresentLogin();
         Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), WindowUserAgent);
-        Window.RaiseCookiesObserved(new[]
-        {
-            AuthManagerTests.Cookie("sessionKey", sessionKey),
-            AuthManagerTests.Cookie("cf_clearance", "cl-" + sessionKey),
-        });
-        await Manager.LastDiscoveryTask!;
+        Window.Profile.Clear();
+        Window.Profile.Add(AuthManagerTests.Cookie("sessionKey", sessionKey));
+        Window.Profile.Add(AuthManagerTests.Cookie("cf_clearance", "cl-" + sessionKey));
+        Window.CheckCookies();
+        await (Manager.LastDiscoveryTask ?? throw new InvalidOperationException("The window did not take the session."));
     }
 
     /// <summary>
