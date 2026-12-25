@@ -60,8 +60,9 @@ LOGIN_PAGE = """<!doctype html>
     const answer = await fetch("/stand-in/session", { method: "POST" });
     if (answer.status !== 200) setTimeout(askForSession, 500);
   }
-  // Nobody is let in the moment the page is there. The app reads the browser's name when it has loaded.
-  addEventListener("load", () => setTimeout(askForSession, 1000));
+  // Somebody who is let in already gets a session before the app has heard that the page is up. Its
+  // requests have to carry the browser's name then too.
+  askForSession();
 </script>
 </html>
 """

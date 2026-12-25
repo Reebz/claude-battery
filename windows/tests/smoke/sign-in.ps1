@@ -315,11 +315,11 @@ try {
   Open-Panel
   Confirm-Panel 'signed-in-panel' ('82%', '37%', $addSecondAccount, $settings) ($addAccount)
 
-  # From here on, every state needs a new answer, and the app asks by itself only every 2 minutes. It asks
-  # at once when the user
+  # From here on, every state needs a new answer, and the app asks by itself only every 2 minutes, or less
+  # often while that fails. It asks at once when the user
   #   - opens another account by a click on its row. That starts without numbers.
   #   - presses Retry Now, or clicks the row of the open account while that is refused. Both keep the last
-  #     numbers.
+  #     numbers. Opening the panel does the same, 15 seconds after the last request at the earliest.
   #   - tries to sign in. The app asks nothing meanwhile, because both use the same cookies, and asks about
   #     the open account as soon as the attempt ends, also when it was refused. Nothing else in the app makes
   #     it ask again about an open account that works, so this is the way to a refusal over numbers.
@@ -388,7 +388,7 @@ try {
   # The request that is still waiting gets this answer.
   Set-StandIn 'answers/failing'
   Confirm-Panel 'unreachable-panel' ($always + $retryNow,
-    'Unable to reach Claude', 'Check your connection. Retrying automatically.') ('*%', $signInAgain)
+    'Unable to reach Claude', 'The app may need an update.') ('*%', $signInAgain)
 
   Set-StandIn 'answers/weekly-only'
   Press-InPanel $retryNow
