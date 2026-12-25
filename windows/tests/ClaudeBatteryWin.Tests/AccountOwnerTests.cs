@@ -112,6 +112,7 @@ public sealed class AccountOwnerTests
 
     [Theory]
     [InlineData("region block")]
+    [InlineData("403 cut off")]
     [InlineData("Cloudflare check")]
     [InlineData("429")]
     [InlineData("500")]

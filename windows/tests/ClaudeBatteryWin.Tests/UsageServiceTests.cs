@@ -583,6 +583,8 @@ public sealed class UsageServiceTests : IDisposable
     // answer, what the organization is, reason, last reading kept, polling goes on
     [InlineData("region block", "plan", AuthFailureKind.RegionUnavailable, true, true)]
     [InlineData("region block", "API", AuthFailureKind.RegionUnavailable, true, true)]
+    [InlineData("region block with Cloudflare's header", "plan", AuthFailureKind.RegionUnavailable, true, true)]
+    [InlineData("403 cut off", "plan", null, true, true)]
     [InlineData("Cloudflare check", "plan", AuthFailureKind.CloudflareBlock, true, true)]
     [InlineData("Cloudflare check", "API", AuthFailureKind.CloudflareBlock, true, true)]
     [InlineData("403", "API", AuthFailureKind.NoPlanUsage, true, true)]
@@ -868,10 +870,18 @@ public sealed class UsageServiceTests : IDisposable
     [InlineData("a good answer")]
     [InlineData("a sign-in through the window")]
     [InlineData("a paste of the same session with its other cookies")]
+    [InlineData("a paste of a new key, for an entry that has no other cookies")]
     [InlineData("a switch")]
+    [InlineData("a switch to the same person's other organization")]
     public async Task AnExpiredSession_IsOverAfter(string change)
     {
-        var rig = Launch(Alice(Plan), Bob());
+        var alice = change.StartsWith("a paste of a new key", StringComparison.Ordinal)
+            ? Alice(Plan) with { AllCookieHeader = null }
+            : Alice(Plan);
+        var other = change.EndsWith("other organization", StringComparison.Ordinal)
+            ? SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a2") // one sign-in, so one session
+            : Bob();
+        var rig = Launch(alice, other);
         rig.Server.Capabilities["org-a"] = Plan;
         AnswerUsageWith(rig, "401");
         await rig.RunScheduledPollAsync();
@@ -889,7 +899,12 @@ public sealed class UsageServiceTests : IDisposable
                 rig.Server.Knows("sk-ALICE2", "alice@example.com", "org-a");
                 await rig.SignInThroughTheWindowAsync("sk-ALICE2");
                 break;
+            case "a paste of a new key, for an entry that has no other cookies":
+                rig.Server.Knows("sk-ALICE2", "alice@example.com", "org-a");
+                await rig.Paste.SignInAsync("sk-ALICE2");
+                break;
             case "a switch":
+            case "a switch to the same person's other organization":
                 rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
                 break;
             default:
@@ -966,7 +981,7 @@ public sealed class UsageServiceTests : IDisposable
     [Fact]
     public async Task SkippedPollsAreCountedInARow_AndAReadingStaysOnScreenThroughThem()
     {
-        var rig = Launch(Alice(Plan));
+        var rig = Launch(Alice(Plan), Bob());
         rig.Network.IsAvailable = false;
         await rig.RunScheduledPollAsync();
         rig.Network.IsAvailable = true;
@@ -980,6 +995,10 @@ public sealed class UsageServiceTests : IDisposable
         Assert.True(rig.Usage.IsFailing);
         Assert.Equal((FlyoutContentState.Authenticated, "battery"), (rig.Panel().State, rig.Icon()));
         Assert.False(rig.Panel().HasFailureCard);
+
+        rig.Store.SwitchTo(rig.Store.Accounts[1].Id);
+        await rig.RunScheduledPollAsync();
+        Assert.False(rig.Usage.IsFailing); // the first for this account
     }
 
     // MARK: - A failed answer on an account without a 5-hour limit, or without any

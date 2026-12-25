@@ -468,8 +468,10 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     /// live from a Moscow IP on 2026-10-06). An expired session is ALSO a JSON 403
     /// (<c>account_session_invalid</c>), so the headers cannot tell them apart and the body has to be read.
     /// Only these two strings leave this method, and no further than <see cref="RefusedAnswer"/>; the bytes
-    /// are dropped here and never logged (redaction gate). Any read or parse failure answers null, which
-    /// names no reason. Caller cancellation still propagates.
+    /// are dropped here and never logged (redaction gate). A body with anything else in it answers null,
+    /// which names no reason. One that is cut off throws, because the reason was in it: calling that an
+    /// ended session would stop the poll, and would let another person's sign-in replace a working entry.
+    /// Caller cancellation still propagates.
     /// </summary>
     private static async Task<(string? Code, string? Type)> ReadErrorAsync(
         HttpResponseMessage response, CancellationToken cancellationToken)
@@ -501,7 +503,7 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
                 : null;
             return (code, StringIn(error, "type"));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not (OperationCanceledException or HttpRequestException))
         {
             return default;
         }

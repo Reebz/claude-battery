@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -67,6 +68,12 @@ internal sealed class FakeClaudeServer
         "500" => Json(HttpStatusCode.InternalServerError, "{}"),
         "region block" => Json(
             HttpStatusCode.Forbidden, "{\"error\":{\"details\":{\"error_code\":\"region_unavailable\"}}}"),
+        "region block with Cloudflare's header" => WithCloudflareHeader(Answer("region block")),
+        // The status arrived and the reason did not, as when a VPN drops in between.
+        "403 cut off" => new HttpResponseMessage(HttpStatusCode.Forbidden)
+        {
+            Content = new StreamContent(new CutOffStream()) { Headers = { ContentType = new("application/json") } },
+        },
         "Cloudflare check" => Page(HttpStatusCode.Forbidden),
         "timeout" => throw new TaskCanceledException(),
         "no connection" => throw new HttpRequestException(),
@@ -115,6 +122,13 @@ internal sealed class FakeClaudeServer
     {
         answer.Headers.Add("cf-mitigated", "challenge");
         return answer;
+    }
+
+    /// A body whose connection is lost before anything of it arrives.
+    private sealed class CutOffStream : MemoryStream
+    {
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken) =>
+            throw new IOException();
     }
 
     private sealed class Handler(FakeClaudeServer server, CookieContainer jar) : HttpMessageHandler

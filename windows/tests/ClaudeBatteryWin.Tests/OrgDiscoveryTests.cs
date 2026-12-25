@@ -484,6 +484,7 @@ public sealed class OrgDiscoveryTests : IDisposable
     [InlineData("window", "api", false)]
     [InlineData("window", "api,chat", true)]
     [InlineData("window", null, true)] // not known, so it is not left out
+    [InlineData("window", "something new", true)] // neither of the two, so that is not known either
     [InlineData("paste", "api", false)]
     [InlineData("paste", "api,chat", true)]
     [InlineData("paste", null, true)]

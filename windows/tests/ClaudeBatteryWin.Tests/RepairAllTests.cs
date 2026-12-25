@@ -510,10 +510,12 @@ public sealed class RepairAllTests : IDisposable
     [InlineData("window", "500")]
     [InlineData("window", "Cloudflare check")]
     [InlineData("window", "404")]
+    [InlineData("window", "403 cut off")]
     [InlineData("paste", "timeout")]
     [InlineData("paste", "500")]
     [InlineData("paste", "Cloudflare check")]
     [InlineData("paste", "404")]
+    [InlineData("paste", "403 cut off")]
     public async Task AnUnnamedEntryClaudeSaysNothingAbout_StaysAsItIs(string route, string answer)
     {
         // The person signing in is known, and the entry may be somebody else's.
