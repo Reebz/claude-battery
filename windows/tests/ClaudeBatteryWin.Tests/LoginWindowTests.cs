@@ -157,15 +157,12 @@ public sealed class LoginWindowTests
             window.Navigate(page); // waits for the browser to be up
             Assert.Equal(403, (await NextFailureAsync()).Status);
 
-            // A port that nothing listens on, and that this browser has no open connection to.
-            var closed = new TcpListener(IPAddress.Loopback, 0);
-            closed.Start();
-            var nobody = $"http://127.0.0.1:{((IPEndPoint)closed.LocalEndpoint).Port}/";
-            closed.Stop();
-            window.Navigate(nobody);
+            // A name that can never exist (.invalid is reserved for that). A refused connection would not do:
+            // WebView2 calls that one "Unknown".
+            window.Navigate("http://claude-battery.invalid/");
             var (error, status) = await NextFailureAsync();
             Assert.Equal(0, status);
-            Assert.NotEqual("Unknown", error);
+            Assert.Equal("HostNameNotResolved", error);
         }
         finally
         {
