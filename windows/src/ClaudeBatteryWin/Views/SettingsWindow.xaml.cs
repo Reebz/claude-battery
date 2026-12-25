@@ -426,10 +426,11 @@ public partial class SettingsWindow : Window
 
     /// <summary>
     /// Rebuild the account list from the store. Explicit hook for the integration layer (e.g. after
-    /// a login completes); the store's <see cref="AccountStore.ActiveAccountChanged"/> already
-    /// drives the same rebuild while the window is open.
+    /// a login completes, or when an entry got its real address in the background); the store's
+    /// <see cref="AccountStore.ActiveAccountChanged"/> already drives the same rebuild while the
+    /// window is open.
     /// </summary>
-    public void RefreshAccounts() => RebuildAccountList();
+    public void RefreshAccounts() => OnStoreChanged();
 
     /// <summary>
     /// Store change -> rebuild on the UI thread. The store raises synchronously on the caller's

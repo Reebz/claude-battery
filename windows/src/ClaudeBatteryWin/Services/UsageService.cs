@@ -328,6 +328,12 @@ public sealed class UsageService : IDisposable
         }
     }
 
+    /// True while a sign-in holds polling paused.
+    public bool IsSuspended
+    {
+        get { lock (_gate) { return _suspendCount > 0; } }
+    }
+
     /// <summary>
     /// Resume polling after a sign-in. Fires on every exit of a sign-in route, including failures
     /// and cancellation: a missed resume leaves polling dead until the app restarts, which is worse

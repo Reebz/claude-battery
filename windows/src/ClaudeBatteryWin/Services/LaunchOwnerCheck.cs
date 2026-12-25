@@ -1,0 +1,119 @@
+using ClaudeBatteryWin.Models;
+
+namespace ClaudeBatteryWin.Services;
+
+/// <summary>
+/// Corrects entries that carry somebody else's address. An earlier beta could leave one person's session
+/// on another person's entry (issue #64), so once per launch claude.ai is asked whose session each entry
+/// holds. Only an address it gives changes anything.
+///
+/// It waits for a good poll, because right after Windows starts the network is often not up yet, and a
+/// tray app may not start again for weeks. A session that was not reached is asked about again after the
+/// next good poll.
+///
+/// UI thread only, like the <see cref="AccountStore"/> it reads and writes.
+/// </summary>
+internal sealed class LaunchOwnerCheck
+{
+    private readonly IClaudeApi _api;
+    private readonly AccountStore _store;
+    private readonly UsageService _usage;
+    private readonly AuthManager _signInWindow;
+
+    /// The sessions stored when the first good poll came in, without those claude.ai has answered about.
+    /// Null before that poll.
+    private List<string>? _unanswered;
+
+    /// The good poll last seen. A failed poll leaves the time of the one before it in place.
+    private DateTimeOffset? _lastGoodPoll;
+
+    private bool _isAsking;
+
+    /// <summary>Runs when an entry was changed, so a list that is on screen can show it.</summary>
+    public Action? OnCorrected { get; init; }
+
+    public LaunchOwnerCheck(IClaudeApi api, AccountStore store, UsageService usage, AuthManager signInWindow)
+    {
+        _api = api;
+        _store = store;
+        _usage = usage;
+        _signInWindow = signInWindow;
+    }
+
+    /// <summary>
+    /// A sign-in works on the shared cookie jar and transport, and giving a session to another entry
+    /// changes both. A paste keeps polling paused for as long as it runs. The window lets polling go on
+    /// while it asks which organization to use.
+    /// </summary>
+    private bool IsSignInRunning => _signInWindow.LoginState.IsLoginInProgress || _usage.IsSuspended;
+
+    /// <summary>
+    /// Call after every change in the poll's state. Asks about one session after another, and only when
+    /// that change was a good poll and no sign-in is running.
+    /// </summary>
+    public async Task RunAsync()
+    {
+        if (_usage.LastSuccessfulFetch is not { } poll || poll == _lastGoodPoll)
+        {
+            return;
+        }
+
+        _lastGoodPoll = poll;
+        if (_isAsking || IsSignInRunning)
+        {
+            return;
+        }
+
+        _isAsking = true;
+        try
+        {
+            _unanswered ??= _store.Accounts.Select(a => a.SessionKey).Distinct().ToList();
+            foreach (var sessionKey in _unanswered.ToList())
+            {
+                // Looked up now, because the user can remove or repair an entry while another is asked about.
+                if (_store.Accounts.FirstOrDefault(a => a.SessionKey == sessionKey) is not { } entry)
+                {
+                    continue;
+                }
+
+                var owner = await _api.GetSessionOwnerAsync(
+                    sessionKey, CookiesToAskWith(entry), App.ResolveSeedUserAgent(entry), CancellationToken.None)
+                    .ConfigureAwait(true);
+                if (IsSignInRunning)
+                {
+                    return;
+                }
+
+                if (owner.Kind == SessionOwnerKind.CannotTell)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (owner.Email is { } email && _store.NameSessionOwner(sessionKey, email))
+                    {
+                        OnCorrected?.Invoke();
+                    }
+                    _unanswered.Remove(sessionKey);
+                }
+                catch (AccountPersistenceException)
+                {
+                    // The entry is as it was, and its session stays on the list for the next good poll.
+                }
+            }
+        }
+        finally
+        {
+            _isAsking = false;
+        }
+    }
+
+    /// The entry's own cookies, as a restart sends them: without __cf_bm, which lives for about half an
+    /// hour and which Cloudflare replaces.
+    private static string? CookiesToAskWith(Account entry) =>
+        entry.AllCookieHeader is { } header
+            ? string.Join(";", header.Split(';').Where(
+                pair => !pair.TrimStart().StartsWith("__cf_bm=", StringComparison.Ordinal)))
+            : null;
+}

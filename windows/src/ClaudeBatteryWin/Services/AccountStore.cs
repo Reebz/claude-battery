@@ -510,33 +510,41 @@ public sealed class AccountStore
     ///
     /// A person has one entry for each organization. When they have one there already, it takes over the
     /// session just checked and the duplicate is removed.
+    ///
+    /// A nickname the user gave while the entry showed another person's address goes with that address. It
+    /// was meant for that person, and a list shows the nickname instead of the address.
     /// </summary>
+    /// <returns>True when an entry was changed.</returns>
     /// <exception cref="AccountPersistenceException">The session could not be saved on the entry that
     /// takes it over. Both entries are as they were.</exception>
-    public void NameSessionOwner(string sessionKey, string email)
+    public bool NameSessionOwner(string sessionKey, string email)
     {
         var misnamed = _accounts
             .Where(a => a.SessionKey == sessionKey && AccountOwner.Compare(a, email) != OwnerMatch.Same)
             .ToList();
         foreach (var entry in misnamed)
         {
+            var nickname = AccountOwner.PersonOn(entry) is null ? entry.Nickname : null;
             var own = _accounts.FirstOrDefault(a => a.OrganizationId == entry.OrganizationId
                 && AccountOwner.Compare(a, email) == OwnerMatch.Same);
             if (own is null)
             {
-                UpdateEmail(entry.Id, email);
+                _accounts[_accounts.IndexOf(entry)] = entry with { Email = email, Nickname = nickname };
+                PersistMetadata();
                 continue;
             }
 
             UpdateSession(own.Id, entry.SessionKey, entry.AllCookieHeader, entry.UserAgent);
             var index = _accounts.FindIndex(a => a.Id == own.Id);
-            _accounts[index] = CarryOver(from: entry, onto: _accounts[index]);
+            _accounts[index] = CarryOver(from: entry with { Nickname = nickname }, onto: _accounts[index]);
             if (_activeAccountId == entry.Id)
             {
                 SwitchTo(own.Id); // the user stays on this account, not on the first one in the list
             }
             RemoveAccount(entry.Id);
         }
+
+        return misnamed.Count > 0;
     }
 
     /// <summary>

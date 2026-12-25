@@ -29,6 +29,9 @@ internal sealed class FakeClaudeServer
     /// </summary>
     public Func<string, string?, HttpResponseMessage?>? AnswersInstead { get; set; }
 
+    /// Holds back the answers to one path, and lets the others through.
+    public (string Path, Task Until)? Holds { get; set; }
+
     /// When set, Cloudflare stops every request that does not carry this cf_clearance cookie, or that
     /// carries a __cf_bm.
     public string? OnlyClearance { get; set; }
@@ -66,11 +69,14 @@ internal sealed class FakeClaudeServer
             return Json(HttpStatusCode.Forbidden, "{}");
         }
 
-        return Json(HttpStatusCode.OK, path == "/api/account"
-            ? JsonSerializer.Serialize(new { email_address = person.Email })
+        return Json(HttpStatusCode.OK, path switch
+        {
+            "/api/account" => JsonSerializer.Serialize(new { email_address = person.Email }),
             // An organization has an address too, and gives the same one to everybody in it.
-            : JsonSerializer.Serialize(person.Organizations.Select(
-                o => new { uuid = o, name = o, email_address = "billing@example.com" })));
+            "/api/organizations" => JsonSerializer.Serialize(person.Organizations.Select(
+                o => new { uuid = o, name = o, email_address = "billing@example.com" })),
+            _ => "{}", // a poll that reads no limits is still a good one
+        });
     }
 
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
@@ -83,13 +89,17 @@ internal sealed class FakeClaudeServer
     {
         private bool _disposed;
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
             var sessionKey = SignInRig.SessionKeyIn(jar);
             // A real browser's name is stored as several values, one for each of its products.
             server.Requests.Add((path, sessionKey, string.Join(" ", request.Headers.GetValues("User-Agent"))));
             server.WhileAnswering?.Invoke(path);
+            if (server.Holds is { } held && held.Path == path)
+            {
+                await held.Until;
+            }
             // Replacing a transport cuts off whatever is still running on it.
             if (_disposed)
             {
@@ -110,7 +120,7 @@ internal sealed class FakeClaudeServer
                     jar.SetCookies(request.RequestUri, cookie);
                 }
             }
-            return Task.FromResult(answer);
+            return answer;
         }
 
         protected override void Dispose(bool disposing)
@@ -122,17 +132,24 @@ internal sealed class FakeClaudeServer
 }
 
 /// <summary>
-/// The sign-in window, the manual paste and the store wired together the way the app wires them, on
-/// one shared cookie jar and one shared transport. After an account change the app posts its handler
-/// to the dispatcher; here it runs at once.
+/// The sign-in window, the manual paste, the poll and the store wired together the way the app wires
+/// them, on one shared cookie jar and one shared transport. After an account change or a poll the app
+/// posts its handler to the dispatcher; here it runs at once. Nothing polls until a test says so.
 /// </summary>
 internal sealed class SignInRig
 {
     public const string WindowUserAgent = "UA/Window";
 
+    private readonly FakeClock _clock = new();
+    private readonly LaunchOwnerCheck _launchCheck;
     private string _transportUserAgent;
 
+    /// What the last change in the poll's state led to.
+    private Task _afterPoll = Task.CompletedTask;
+
     public FakeClaudeServer Server { get; } = new();
+    public FakeNetwork Network { get; } = new() { IsAvailable = true };
+    public UsageService Usage { get; }
     public AccountStore Store { get; }
     public FakeLoginWebView Window { get; } = new();
     public FakeOrgPicker Picker { get; } = new();
@@ -147,6 +164,9 @@ internal sealed class SignInRig
 
     /// What the last paste answered. Null when the last sign-in went through the window.
     public ManualSignInResult? PasteResult { get; private set; }
+
+    /// How often the check after a poll said that it changed an entry.
+    public int Corrections { get; private set; }
 
     /// The session and User-Agent polling would go out with, each time it was resumed.
     public List<(string? SessionKey, string UserAgent)> Resumes { get; } = new();
@@ -166,18 +186,56 @@ internal sealed class SignInRig
             }
         }
 
-        void Resumed() => Resumes.Add((SessionKeyIn(jar), _transportUserAgent));
+        void Resumed()
+        {
+            Resumes.Add((SessionKeyIn(jar), _transportUserAgent));
+            Usage!.ResumePolling();
+        }
 
-        store.ActiveAccountChanged += () => UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
+        Usage = new UsageService(
+            api, Network, _clock, () => store.CurrentGeneration, activeAccount: () => store.ActiveAccount);
+        if (store.ActiveAccount is { } restored)
+        {
+            Usage.StartPolling(restored.OrganizationId);
+        }
+        store.ActiveAccountChanged += () =>
+        {
+            UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
+            if (store.ActiveAccount is { } active)
+            {
+                Usage.SwitchAccount(active.OrganizationId);
+            }
+        };
         Manager = new AuthManager(api, store, new FakeLoginWebViewFactory(Window), Picker)
         {
             OnTransportUserAgent = ua => UseUserAgent(ua ?? App.ResolveSeedUserAgent(store.ActiveAccount)),
+            OnSuspendPolling = Usage.SuspendPollingAsync,
             OnResumePolling = Resumed,
             OnSignInConfirmation = Confirmations.Add,
         };
         Manager.OnAuthSuccess = () => UseUserAgent(Manager.CapturedUserAgent ?? _transportUserAgent);
-        Paste = new ManualSignIn(api, store) { OnResumePolling = Resumed };
+        Paste = new ManualSignIn(api, store) { OnSuspendPolling = Usage.SuspendPollingAsync, OnResumePolling = Resumed };
+        _launchCheck = new LaunchOwnerCheck(api, store, Usage, Manager) { OnCorrected = () => Corrections++ };
+        Usage.StateChanged += (_, _) => _afterPoll = _launchCheck.RunAsync();
     }
+
+    /// <summary>
+    /// The next poll. Answers once the poll is over and hands back what it led to, which can still be
+    /// waiting for claude.ai.
+    /// </summary>
+    public async Task<Task> StartPollAsync()
+    {
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        await Usage.PollUsageAsync(CancellationToken.None);
+        return _afterPoll;
+    }
+
+    /// The next poll and everything it leads to.
+    public async Task PollAsync() => await await StartPollAsync();
+
+    /// The sessions claude.ai was asked about, in order, sign-ins included.
+    public string?[] SessionsAskedAbout() =>
+        Server.Requests.Where(r => r.Path == "/api/account").Select(r => r.SessionKey).ToArray();
 
     public bool SignedIn => PasteResult is { } paste
         ? paste.Kind is ManualSignInResult.ResultKind.Success or ManualSignInResult.ResultKind.AlreadySignedInAllOrgs

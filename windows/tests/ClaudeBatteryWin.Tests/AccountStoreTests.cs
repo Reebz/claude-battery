@@ -205,7 +205,7 @@ public sealed class AccountStoreTests : IDisposable
         store.UpsertAccount(EntryOf("wrong@example.com", "org-B", "sk-1"));
         store.UpsertAccount(EntryOf("Account 3", "org-C", "sk-2"));
 
-        store.NameSessionOwner("sk-1", "alice@example.com");
+        Assert.True(store.NameSessionOwner("sk-1", "alice@example.com"));
 
         var expected = new[]
         {
@@ -213,13 +213,30 @@ public sealed class AccountStoreTests : IDisposable
         };
         Assert.Equal(expected, Entries(store));
         Assert.Equal(expected, Entries(NewStore(new CookieContainer()))); // and after a restart
+        Assert.False(store.NameSessionOwner("sk-1", "Alice@Example.com")); // it says so already
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
+    [InlineData("Account 1", "Work")]
+    [InlineData("wrong@example.com", null)]
+    public void NameSessionOwner_TakesANicknameAwayWithAnotherPersonsAddress(string label, string? expected)
+    {
+        // The user gave it to the person the entry named, and lists show it instead of the address.
+        var store = NewStore(new CookieContainer());
+        store.UpsertAccount(EntryOf(label, "org-A", "sk-1") with { Nickname = "Work" });
+
+        store.NameSessionOwner("sk-1", "alice@example.com");
+
+        Assert.Equal(("alice@example.com", expected), (store.Accounts[0].Email, store.Accounts[0].Nickname));
+        Assert.Equal(expected, NewStore(new CookieContainer()).Accounts[0].Nickname); // and after a restart
+    }
+
+    [Theory]
+    [InlineData(true, "Account 3", "Work")]
+    [InlineData(false, "Account 3", "Work")]
+    [InlineData(true, "wrong@example.com", null)]
     public void NameSessionOwner_WhenThePersonHasAnEntryThereAlready_LeavesThatOneWithTheCheckedSession(
-        bool duplicateIsActive)
+        bool duplicateIsActive, string label, string? nickname)
     {
         var jar = new CookieContainer();
         var store = NewStore(jar);
@@ -227,6 +244,7 @@ public sealed class AccountStoreTests : IDisposable
         var own = store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-UNCHECKED") with { UserAgent = "UA/Old" }).EntryId;
         var duplicate = store.UpsertAccount(
             EntryOf("wrong@example.com", "org-A", "sk-CHECKED") with { UserAgent = "UA/New", Nickname = "Work" }).EntryId;
+        store.UpdateEmail(duplicate, label);
         store.SwitchTo(duplicateIsActive ? duplicate : own);
         var changes = 0;
         store.ActiveAccountChanged += () => changes++;
@@ -236,7 +254,7 @@ public sealed class AccountStoreTests : IDisposable
         var expected = new[] { "org-A: cat@example.com with sk-CAT", "org-A: alice@example.com with sk-CHECKED" };
         Assert.Equal(expected, Entries(store));
         var entry = store.Accounts[1];
-        Assert.Equal((own, "Work", "UA/New"), (entry.Id, entry.Nickname, entry.UserAgent));
+        Assert.Equal((own, nickname, "UA/New"), (entry.Id, entry.Nickname, entry.UserAgent));
 
         // The user stays on that account, and polling goes on with the session just checked.
         Assert.Equal(own, store.ActiveAccountId);

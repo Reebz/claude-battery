@@ -82,6 +82,7 @@ public partial class App : Application
     private UpdateService? _updateService;
     private AutostartService? _autostart;
     private ManualSignIn? _manualSignIn;
+    private LaunchOwnerCheck? _launchOwnerCheck;
 
     private FlyoutWindow? _flyout;
     private FlyoutViewModel? _flyoutViewModel;
@@ -404,6 +405,15 @@ public partial class App : Application
             ua => RebuildApiWithUserAgent(ua ?? ResolveSeedUserAgent(_accountStore?.ActiveAccount));
         _manualSignIn.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _manualSignIn.OnResumePolling = () => _usageService?.ResumePolling();
+
+        _launchOwnerCheck = new LaunchOwnerCheck(_api, _accountStore, _usageService, _authManager)
+        {
+            OnCorrected = () =>
+            {
+                SyncViewModelFromServices();
+                _settingsWindow?.RefreshAccounts();
+            },
+        };
 
         // The flyout view-model is the single state machine the borderless window binds against.
         _flyoutViewModel = new FlyoutViewModel();
@@ -1247,6 +1257,7 @@ public partial class App : Application
 
             RefreshIcon();
             SyncViewModelFromServices();
+            _ = _launchOwnerCheck?.RunAsync();
         }));
     }
 
