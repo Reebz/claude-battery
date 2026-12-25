@@ -58,9 +58,14 @@ public partial class App : Application
     // frees it on process exit even after a crash, so the relaunched instance always becomes primary.
     private DiagnosticsLogger? _diagnostics;
     private FileStream? _singleInstanceLock;
+
+    // Never read: holding these open is what keeps a temp-file cleaner from deleting them.
+    private List<FileStream>? _extractedNativeFiles;
+
     private EventWaitHandle? _showFlyoutEvent;
     private RegisteredWaitHandle? _showFlyoutWaitRegistration;
     private TaskbarIcon? _trayIcon;
+    private TrayIconRegistration? _trayRegistration;
 
     // --- Object graph (constructed in OnStartup once we are the primary instance) --------------
     private CookieContainer? _cookieJar;
@@ -167,7 +172,11 @@ public partial class App : Application
         if (_singleInstanceLock is null)
         {
             // Another instance is already running. Signal it to surface the flyout, then exit
-            // WITHOUT showing a tray icon (so a double-launch never yields two icons).
+            // WITHOUT showing a tray icon (so a double-launch never yields two icons). Windows lets
+            // only the process the user just started come to the front, and that is this one. Pass
+            // the right on before signalling, or the panel can open without the keyboard and then
+            // ignores Escape and a click elsewhere.
+            AllowSetForegroundWindow(ASFW_ANY);
             _showFlyoutEvent.Set();
             // Release our (non-owning) handles before bailing; we never acquired the lock.
             _showFlyoutEvent.Dispose();
@@ -175,6 +184,8 @@ public partial class App : Application
             Shutdown();
             return;
         }
+
+        _extractedNativeFiles = ExtractedNativeFiles.Hold();
 
         // We are the primary instance. Wait (off the UI thread) for any later launch to signal,
         // and marshal the show-flyout request back onto the dispatcher.
@@ -201,11 +212,7 @@ public partial class App : Application
 #endif
 
         BuildObjectGraph();
-        if (!AcquireTrayIcon())
-        {
-            return; // Shutdown() already requested; OnExit runs the ordered teardown.
-        }
-        ShowFirstRunTrayNoticeIfDue();
+        AcquireTrayIcon();
         SubscribeSystemEvents();
         StartTimers();
 
@@ -561,56 +568,101 @@ public partial class App : Application
     // ============================================================================================
 
     /// <summary>
-    /// Resolve the App.xaml tray icon, give it its identity, and register it with the shell. Returns
-    /// false when the icon could not be created even after a fresh-GUID retry; the app has then
-    /// already requested <see cref="Application.Shutdown()"/> and the caller must stop.
+    /// Resolve the App.xaml tray icon, wire it, and start putting it on the taskbar. When the taskbar
+    /// cannot take it yet, <see cref="TrayIconRegistration"/> keeps trying while the rest of startup
+    /// carries on: polling runs, and starting the exe again still opens the panel.
+    /// </summary>
+    private void AcquireTrayIcon()
+    {
+        var tray = (TaskbarIcon)FindResource("TrayIcon");
+        _trayIcon = tray;
+
+        // Left-click toggles the flyout. Wired in code (App.xaml declares no LeftClickCommand binding,
+        // since the resource has no DataContext) so the shell is self-consistent.
+        tray.TrayLeftMouseUp += (_, _) => ShowFlyout(fromTrayClick: true);
+
+        tray.ContextMenu = BuildTrayContextMenu();
+
+        // Explorer restarted, or the main display changed scale. The library adds the icon again by
+        // itself (its handler runs before this one), but with the last image the taskbar took, which
+        // may be out of date or already disposed. Draw and send a new one.
+        tray.TrayIcon.MessageWindow.TaskbarCreated += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _renderer?.ResetSignature();
+            RefreshIcon();
+        }));
+
+        _trayRegistration = new TrayIconRegistration(
+            tryRegister: () => TryRegisterTrayIcon(tray),
+            onRegistered: ShowFirstRunTrayNoticeIfDue,
+            onGaveUp: QuitWithoutATrayIcon,
+            new DispatcherDelayedAction(Dispatcher));
+        _trayRegistration.Start();
+    }
+
+    /// <summary>
+    /// One try at putting the icon on the taskbar: why it failed, or null when the icon is there.
     ///
     /// The Id is path-derived (<see cref="TrayIconIdentity"/>) rather than a fixed literal: Windows
     /// binds an unsigned exe's tray GUID to the path that first registered it, so a fixed GUID makes
     /// <c>Shell_NotifyIcon(NIM_ADD)</c> fail the moment the same exe runs from another path (a move,
     /// a rename, a re-download saved as "ClaudeBatteryWin (1).exe"). That failure surfaces here as an
     /// <see cref="InvalidOperationException"/> from <c>ForceCreate</c>; a stale registration for
-    /// the same path can still trip it, so one retry with a throwaway GUID (pinning lost, icon
-    /// present) precedes giving up. The flyout's <c>Shell_NotifyIconGetRect</c> keys on whichever Id
-    /// finally registered, so <see cref="FlyoutWindow.TrayIconGuid"/> is read back AFTER creation.
+    /// the same path can still trip it, so each try falls back to a throwaway GUID (pinning lost, icon
+    /// present). The flyout's <c>Shell_NotifyIconGetRect</c> keys on whichever Id finally registered,
+    /// so <see cref="FlyoutWindow.TrayIconGuid"/> is read back AFTER creation.
     /// </summary>
-    private bool AcquireTrayIcon()
+    private static Exception? TryRegisterTrayIcon(TaskbarIcon tray)
     {
-        _trayIcon = (TaskbarIcon)FindResource("TrayIcon");
-        _trayIcon.Id = TrayIconIdentity.Current;
+        Exception? failure = null;
 
-        // Left-click toggles the flyout. Wired in code (App.xaml declares no LeftClickCommand binding,
-        // since the resource has no DataContext) so the shell is self-consistent.
-        _trayIcon.TrayLeftMouseUp += (_, _) => ShowFlyout(fromTrayClick: true);
+        // The library may have added the icon since the last try, when Explorer announced itself.
+        if (!tray.TrayIcon.IsCreated)
+        {
+            failure = TryCreateTrayIcon(tray, TrayIconIdentity.Current) is null
+                ? null
+                : TryCreateTrayIcon(tray, FallbackTrayId);
+            if (failure is not null)
+            {
+                // Neither was taken, so the taskbar is not answering. Put the real Id back for the
+                // library's own try when Explorer announces itself, so a pinned icon stays pinned.
+                tray.Id = TrayIconIdentity.Current;
+            }
+        }
 
-        _trayIcon.ContextMenu = BuildTrayContextMenu();
+        FlyoutWindow.TrayIconGuid = tray.Id;
+        return failure;
+    }
 
-        // ForceCreate ensures the Win32 icon exists immediately at startup, with no taskbar window
-        // present (R1). registerAlsoInWow64 = false: this is a 64-bit (win-x64) build.
+    /// <summary>
+    /// The throwaway tray GUID, which no path can be bound to. One per run, not one per try: the
+    /// library first deletes any icon that already has the Id it is adding, so a try that got half way
+    /// leaves nothing behind for the next one to double.
+    /// </summary>
+    private static readonly Guid FallbackTrayId = Guid.NewGuid();
+
+    private static InvalidOperationException? TryCreateTrayIcon(TaskbarIcon tray, Guid id)
+    {
         try
         {
-            _trayIcon.ForceCreate(enablesEfficiencyMode: false);
+            tray.Id = id;
+            // ForceCreate adds the Win32 icon at once, although the app has no window.
+            tray.ForceCreate(enablesEfficiencyMode: false);
+            return null;
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex)
         {
-            // Drop any half-registered icon, then retry once under a GUID no path can be bound to.
-            _trayIcon.TrayIcon.TryRemove();
-            _trayIcon.Id = Guid.NewGuid();
-            try
-            {
-                _trayIcon.ForceCreate(enablesEfficiencyMode: false);
-            }
-            catch (InvalidOperationException ex)
-            {
-                WriteCrashLog("tray-icon", new InvalidOperationException("tray icon could not be created", ex));
-                MessageBox.Show($"Claude Battery could not add its tray icon: {ex.Message}", "Claude Battery");
-                Shutdown();
-                return false;
-            }
+            return ex;
         }
+    }
 
-        FlyoutWindow.TrayIconGuid = _trayIcon.Id;
-        return true;
+    /// <summary>The taskbar never took the icon. Without one the app cannot be reached, so say so and
+    /// quit.</summary>
+    private void QuitWithoutATrayIcon(Exception reason)
+    {
+        WriteCrashLog("tray-icon", new InvalidOperationException("tray icon could not be created", reason));
+        MessageBox.Show($"Claude Battery could not add its tray icon: {reason.Message}", "Claude Battery");
+        Shutdown();
     }
 
     /// <summary>What to do about the first-run tray notice (R44, KTD13).</summary>
@@ -779,6 +831,13 @@ public partial class App : Application
             return;
         }
 
+        // The icon was on the taskbar and is gone: Explorer restarted, and the library tries only once
+        // to add it again. Without this the app would run on with no icon until it was restarted.
+        if (_trayRegistration is { IsRegistered: true } && !_trayIcon.TrayIcon.IsCreated)
+        {
+            TryRegisterTrayIcon(_trayIcon);
+        }
+
         var state = ResolveTrayState();
         var theme = _themeWatcher.CurrentTrayBucket;
         var reading = _usageService?.LatestReading;
@@ -812,7 +871,27 @@ public partial class App : Application
         }
 
         var size = Math.Max(16, GetSystemMetrics(SM_CXSMICON));
-        var bitmap = _renderer.Render(state, theme, countdown, size);
+        var tray = _trayIcon;
+        DrawIcon(_renderer, state, theme, countdown, size, icon =>
+        {
+            // Setting Icon does not say whether the shell took it, but only a taken one reaches TrayIcon.
+            tray.Icon = icon;
+            return tray.TrayIcon.Icon == icon.Handle;
+        });
+    }
+
+    /// <summary>
+    /// Draw the icon and hand it to <paramref name="send"/>, unless nothing about it changed. Explorer
+    /// can refuse it while it restarts or hangs, and <paramref name="send"/> then returns false. The
+    /// renderer has already noted the drawing as shown by that time, so a refusal makes it forget: the
+    /// next refresh draws and sends the icon again instead of keeping an old battery on the taskbar.
+    /// Internal so that this is tested without a taskbar.
+    /// </summary>
+    internal static void DrawIcon(
+        TrayIconRendererHost renderer, TrayRenderState state, ThemeBucket theme, string countdown, int size,
+        Func<Icon, bool> send)
+    {
+        var bitmap = renderer.Render(state, theme, countdown, size);
         if (bitmap is null)
         {
             return; // signature matched; keep the current icon
@@ -827,7 +906,10 @@ public partial class App : Application
             try
             {
                 using var icon = Icon.FromHandle(hicon);
-                _trayIcon.Icon = (Icon)icon.Clone();
+                if (!send((Icon)icon.Clone()))
+                {
+                    renderer.ResetSignature();
+                }
             }
             finally
             {
@@ -905,6 +987,9 @@ public partial class App : Application
             _flyout = new FlyoutWindow { DataContext = _flyoutViewModel };
             _flyout.ApplyTheme(_themeWatcher?.CurrentAppBucket ?? ThemeBucket.Light);
             WireFlyoutInteractions(_flyout);
+            // Alt+F4 closes the panel for good, and WPF cannot show a closed window again. Forget it,
+            // so the next click builds a new one.
+            _flyout.Closed += (_, _) => _flyout = null;
         }
 
         if (fromTrayClick && _flyout.IsVisible && !_flyoutViewModel.SuppressDismissOnDeactivate)
@@ -1150,6 +1235,10 @@ public partial class App : Application
         }
 
         _settingsWindow.Show();
+        if (_settingsWindow.WindowState == WindowState.Minimized)
+        {
+            _settingsWindow.WindowState = WindowState.Normal; // neither Show nor Activate restores it
+        }
         _settingsWindow.Activate();
 
         // When invoked from the login error surface's "Sign in manually" affordance, land the user
@@ -1438,6 +1527,9 @@ public partial class App : Application
 
         _updateSchedule?.Dispose();
         _updateSchedule = null;
+
+        _trayRegistration?.Dispose();
+        _trayRegistration = null;
 
         // Stop the single theme-debounce timer so no post-shutdown tick fires (U11).
         _themeDebounceTimer?.Stop();
@@ -1795,6 +1887,13 @@ public partial class App : Application
     // The shell's small-icon cell size (GetSystemMetrics(SM_CXSMICON)): 16 at 100% scaling, 24 at
     // 150%, 32 at 200%. Rendering at this size keeps the tray icon crisp instead of shell-upscaled.
     private const int SM_CXSMICON = 49;
+
+    // AllowSetForegroundWindow: any process may come to the front.
+    private const int ASFW_ANY = -1;
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(int processId);
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);

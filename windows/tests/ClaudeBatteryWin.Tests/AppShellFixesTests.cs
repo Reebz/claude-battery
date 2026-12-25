@@ -1,6 +1,8 @@
+using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Windows.Threading;
+using ClaudeBatteryWin.Icons;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using Xunit;
@@ -137,6 +139,37 @@ public sealed class AppShellFixesTests : IDisposable
     public void ShouldRebuildTransport_DifferentUserAgent_Rebuilds(string? current, string next)
     {
         Assert.True(App.ShouldRebuildTransport(current, next));
+    }
+
+    // --- An icon the taskbar refused is sent again --------------------------------------------------
+
+    [Theory]
+    [InlineData(TrayIconStyle.StackedBars)]
+    [InlineData(TrayIconStyle.DualArcGauge)]
+    public void DrawIcon_WhatTheTaskbarRefused_IsSentAgainOnTheNextTick_AndWhatItTookIsNot(TrayIconStyle style)
+    {
+        using var renderer = new TrayIconRendererHost(style);
+        var reading = new TrayRenderState.Battery(new UsageSnapshot { SessionRemaining = 75, WeeklyRemaining = 43 });
+        var taskbarTakesIt = false;
+        var sent = 0;
+
+        // The same reading at every tick, so only the taskbar's answer can cause another send.
+        void Tick() => App.DrawIcon(renderer, reading, ThemeBucket.Dark, countdown: "", size: 16, icon =>
+        {
+            icon.Dispose();
+            sent++;
+            return taskbarTakesIt;
+        });
+
+        Tick();
+        Tick();
+        Assert.Equal(2, sent);
+
+        taskbarTakesIt = true;
+        Tick();
+        Assert.Equal(3, sent);
+        Tick();
+        Assert.Equal(3, sent);
     }
 
     // --- F3: the previous version's crash log survives an update -----------------------------------
