@@ -401,6 +401,7 @@ public partial class App : Application
         _updateService = new UpdateService(_velopackUpdater, new AppUpdateTeardown(this));
 
         _autostart = new AutostartService();
+        _autostart.RefreshPath();
         _manualSignIn = new ManualSignIn(_api, _accountStore);
 
         // Nothing polls while a sign-in is rewriting the shared cookie jar, or a poll answered on
