@@ -159,8 +159,11 @@ function Confirm-TrayTooltip([string]$picture, [string]$tooltip) {
   $desktop = [AutomationElement]::RootElement
   $isChevron = [PropertyCondition]::new([AutomationElement]::NameProperty, $hiddenIcons)
   $isButton = [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, [ControlType]::Button)
-  $chevron = $desktop.FindFirst([TreeScope]::Descendants, $isChevron)
-  if ($null -ne $chevron) { Press $chevron }
+  # Tried again, because a taskbar that has just started still replaces its buttons.
+  Wait-For "The taskbar has no button '$hiddenIcons' that can be pressed." {
+    Press ($desktop.FindFirst([TreeScope]::Descendants, $isChevron))
+    $true
+  } | Out-Null
   $script:buttons = $script:tooltips = @()
   try {
     Wait-For "The tray icon does not say '$tooltip'." {
@@ -175,7 +178,7 @@ function Confirm-TrayTooltip([string]$picture, [string]$tooltip) {
   }
   Start-Sleep -Seconds 1
   Take-Screenshot $picture
-  if ($null -ne $chevron) { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') }
+  [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 }
 
 # Waits for the sign-in window and puts it on top, so that the screen shows all of it. Windows may not let
@@ -321,11 +324,13 @@ try {
     throw "The browser is painted over the sign-in card: its page still covers $share% of the window, so the user cannot see why the sign-in failed."
   }
 
-  # The refused session stays refused, as on claude.ai. So this works only when the browser no longer has it
-  # and the page gets a new one.
+  # The refused session stays refused, as on claude.ai. The browser must not send it again: claude.ai may then
+  # not ask the user to sign in at all.
   Set-StandIn 'answers/numbers'
   Press $retry
   Complete-SignIn 'ada'
+  $again = (Get-Requests).Where({ $_.path -eq '/login' })[-1]
+  if ($again.session) { throw "Try again opened the login page with the refused session, $($again.session)." }
   Open-Panel
   Confirm-Panel 'signed-in-panel' ('82%', '37%', $addSecondAccount, $settings) ($addAccount)
 

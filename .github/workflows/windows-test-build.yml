@@ -66,7 +66,7 @@ jobs:
           - The panel says why there are no new numbers: a region block, a Cloudflare check, an ended session, or an organization without plan usage. It says "Session expired" only when Claude has ended the session.
           - When your VPN or internet connection is back, open the panel and the app asks for new numbers right away. With no connection at all, it also tries again by itself every 5 minutes at the latest. It used to wait up to 30.
           - The app stays in the tray. Closing the panel with Alt+F4, a taskbar that is slow after you log in to Windows, or a tool that cleans temporary files no longer ends the app or breaks the next sign-in.
-          - "Launch at login" starts the version you used last, and the setting shows when it was switched off in Task Manager.
+          - "Launch at login" starts the version you used last, and the setting shows when it was switched off in Task Manager. It cannot be turned on in a copy that you opened from inside the zip. Unzip it first.
           - "Check for Updates" opens claudebattery.com, which has the newest Windows version. The list on GitHub shows Mac versions first.
 
           Notes:
