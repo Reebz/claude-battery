@@ -138,6 +138,12 @@ public sealed class UsageService : IDisposable
     /// Guarded by _gate.
     private Account? _account;
 
+    /// The request generation that was current when the organization above was set. A poll goes out only
+    /// while it still is: the AccountStore changes its account and the cookies in the jar at once, so
+    /// until <see cref="SwitchAccount"/> follows, a poll would ask about the old organization with the
+    /// new person's cookies. Guarded by _gate.
+    private int _accountGeneration;
+
     /// Stores an account's updated ratio measurement. Null in tests that do not wire it, which
     /// leaves the measurement in memory for that poll only. Invoked from a thread-pool thread.
     private readonly Action<Guid, RatioMeasurement>? _persistMeasurement;
@@ -277,6 +283,7 @@ public sealed class UsageService : IDisposable
     {
         _organizationId = organizationId;
         _account = account is not null && account.OrganizationId == organizationId ? account : null;
+        _accountGeneration = _currentGeneration?.Invoke() ?? 0;
     }
 
     /// Stop polling: cancel any in-flight poll, NULL the CTS so a stopped state is detectable, and
@@ -549,6 +556,10 @@ public sealed class UsageService : IDisposable
                 if (_suspendCount > 0)
                 {
                     return; // a sign-in is rewriting the jar; this poll must not read it
+                }
+                if (dispatchGeneration != _accountGeneration)
+                {
+                    return; // the account has changed, and the switch that is on its way polls the new one
                 }
             }
             if (org is null) return; // no active account; mirror the Mac "Poll skipped" guard

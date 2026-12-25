@@ -144,9 +144,8 @@ public sealed class RepairAllTests : IDisposable
     [Fact]
     public async Task AllStored_Repair_PersistsTheCapturedUserAgentOnEveryRepairedAccount()
     {
-        // Cloudflare binds the fresh cf_clearance to the WebView2 UA it was issued to. The live
-        // transport gets that UA from OnAuthSuccess, but the next launch and every account switch
-        // seed the poll from the STORED UA, so a repair that kept the old one polled the new cookies
+        // Cloudflare binds the fresh cf_clearance to the WebView2 UA it was issued to. Every poll
+        // goes out under the STORED UA, so a repair that kept the old one polled the new cookies
         // under the wrong UA and got a 403 right after a good sign-in (U1/U2).
         var store = NewStore();
         store.UpsertAccount(Stored("org-a") with { UserAgent = "UA/Old" });

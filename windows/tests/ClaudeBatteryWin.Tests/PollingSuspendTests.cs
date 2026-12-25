@@ -164,6 +164,7 @@ public class PollingSuspendTests
         Assert.Equal(
             new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB" },
             rig.StoredEntries());
+        Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(jar)); // or Bob's entry would show Alice's usage
     }
 
     [Fact]
@@ -231,7 +232,8 @@ public class PollingSuspendTests
             CancellationToken cancellationToken)
             => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
-        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<Organization>>(Array.Empty<Organization>());
     }
 

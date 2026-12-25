@@ -19,8 +19,12 @@ internal sealed class FakeClaudeServer
     /// Every request received, with the session and User-Agent it carried.
     public List<(string Path, string? SessionKey, string UserAgent)> Requests { get; } = new();
 
+    /// Runs for each request while its connection is being opened. The cookies are read from the jar only
+    /// after that, so whatever a test changes in the jar here is what the request carries.
+    public Action<string>? WhileConnecting { get; set; }
+
     /// Runs for each request, once it has left with its cookies and before its answer comes back.
-    /// This is where a test puts what the user does in the meantime.
+    /// This and <see cref="WhileConnecting"/> are where a test puts what the user does in the meantime.
     public Action<string>? WhileAnswering { get; set; }
 
     /// <summary>
@@ -92,6 +96,7 @@ internal sealed class FakeClaudeServer
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
+            server.WhileConnecting?.Invoke(path);
             var sessionKey = SignInRig.SessionKeyIn(jar);
             // A real browser's name is stored as several values, one for each of its products.
             server.Requests.Add((path, sessionKey, string.Join(" ", request.Headers.GetValues("User-Agent"))));
@@ -213,7 +218,7 @@ internal sealed class SignInRig
             OnResumePolling = Resumed,
             OnSignInConfirmation = Confirmations.Add,
         };
-        Manager.OnAuthSuccess = () => UseUserAgent(Manager.CapturedUserAgent ?? _transportUserAgent);
+        Manager.OnAuthSuccess = () => UseUserAgent(App.ResolveSeedUserAgent(store.ActiveAccount));
         Paste = new ManualSignIn(api, store) { OnSuspendPolling = Usage.SuspendPollingAsync, OnResumePolling = Resumed };
         _launchCheck = new LaunchOwnerCheck(api, store, Usage, Manager) { OnCorrected = () => Corrections++ };
         Usage.StateChanged += (_, _) => _afterPoll = _launchCheck.RunAsync();
@@ -284,21 +289,43 @@ internal sealed class SignInRig
     }
 
     /// <summary>
-    /// Switches to, or removes down to, the account of organization "org-c" once the organizations
-    /// request is out, the way a user can from the panel or Settings while a sign-in is checked.
+    /// Switches to, or removes down to, the account of organization "org-c" while the organizations
+    /// request is "connecting" or being "answered", the way a user can from the panel or Settings while a
+    /// sign-in is checked.
     /// </summary>
-    public void ChangeAccountsWhileChecking(string change) => Server.WhileAnswering = _ =>
+    public void ChangeAccountsWhileChecking(string change, string moment)
     {
-        Server.WhileAnswering = null;
-        if (change == "remove")
+        void Change(string path)
         {
-            Store.RemoveAccount(Store.ActiveAccountId!.Value);
+            Server.WhileConnecting = Server.WhileAnswering = null;
+            if (change == "remove")
+            {
+                Store.RemoveAccount(Store.ActiveAccountId!.Value);
+            }
+            else
+            {
+                Store.SwitchTo(Store.Accounts.Single(a => a.OrganizationId == "org-c").Id);
+            }
+        }
+
+        if (moment == "connecting")
+        {
+            Server.WhileConnecting = Change;
         }
         else
         {
-            Store.SwitchTo(Store.Accounts.Single(a => a.OrganizationId == "org-c").Id);
+            Server.WhileAnswering = Change;
         }
-    };
+    }
+
+    /// What is stored once Bob signed in to his own organization beside Alice and Cat, and Alice's account
+    /// was removed or only switched away from meanwhile.
+    public static IEnumerable<string> EntriesAfterBobSignedIn(string change) => new[]
+    {
+        "org-a: alice@example.com with sk-ALICE",
+        "org-b: bob@example.com with sk-BOB",
+        "org-c: cat@example.com with sk-CAT",
+    }.Skip(change == "remove" ? 1 : 0);
 
     /// Who is stored where, and with whose session.
     public string[] StoredEntries() => Store.Accounts

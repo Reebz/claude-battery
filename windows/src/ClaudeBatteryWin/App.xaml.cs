@@ -1095,17 +1095,14 @@ public partial class App : Application
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            // Repoint the transport at the WebView2-captured UA (necessary for Cloudflare), then
-            // poll the newly active account and refresh the UI.
-            if (_authManager?.CapturedUserAgent is { Length: > 0 } ua)
-            {
-                RebuildApiWithUserAgent(ua);
-            }
-
             // The sign-in may have written the plan fields; publish before the first poll reads them.
             PublishPolledAccount();
             if (_accountStore?.ActiveAccount is { } active)
             {
+                // Repoint the transport at the UA of the account that is active now (necessary for
+                // Cloudflare): the one this sign-in captured, which is stored with it, unless a paste
+                // finished in the same moment and made its own account the active one.
+                RebuildApiWithUserAgent(ResolveSeedUserAgent(active));
                 _usageService?.StartPolling(active.OrganizationId);
             }
 
@@ -1274,6 +1271,11 @@ public partial class App : Application
 
     private void OnActiveAccountChanged()
     {
+        // At once, not with the rest: the shared jar holds the new account's cookies already. A poll of
+        // the old organization must not go out with them, and an answer still on its way must not put the
+        // old account's session back in the jar, where the new account would go on polling with it.
+        _usageService?.StopPolling();
+
         Dispatcher.BeginInvoke(new Action(() =>
         {
             // Publish the new active account before SwitchAccount arms the next poll (review F1).

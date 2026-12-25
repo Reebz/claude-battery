@@ -109,7 +109,8 @@ public class SwappableClaudeApiTests
             CancellationToken cancellationToken)
             => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
-        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<Organization>>(Array.Empty<Organization>());
 
         public void Dispose() => Disposed = true;

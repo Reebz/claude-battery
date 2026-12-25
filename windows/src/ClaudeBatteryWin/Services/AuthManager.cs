@@ -144,7 +144,7 @@ public sealed class AuthManager
     /// Points the shared transport at the browser identity that goes with the cookies in the shared
     /// jar: the sign-in window's own User-Agent once its cookies are in, or null for the active
     /// account's when those go back. The app may replace the transport to do it, so nothing may be
-    /// running on the old one: polling is suspended, and an abandoned lookup is cancelled first.
+    /// running on the old one: polling is suspended, and a sign-in's own requests do not use it.
     /// </summary>
     public Action<string?>? OnTransportUserAgent { get; set; }
 
@@ -498,9 +498,9 @@ public sealed class AuthManager
 
         foreach (var account in repaired)
         {
-            // Persist the captured WebView2 UA with the fresh cookies (U1/U2). OnAuthSuccess swaps it
-            // into the live transport, but the activation re-seed and every later launch read the
-            // STORED UA: leaving it stale polled the new cf_clearance under the old UA and got a 403.
+            // Persist the captured WebView2 UA with the fresh cookies (U1/U2). The app points the
+            // transport at the STORED UA, right after this sign-in, on every activation and at every
+            // later launch: leaving it stale polled the new cf_clearance under the old UA and got a 403.
             _accountStore.RepairFromSignIn(account, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, check.Person);
         }
 
@@ -663,8 +663,7 @@ public sealed class AuthManager
         // Undo any PrimeCookies done during this (now-abandoned) login: a capture may have clobbered
         // the active account's cookies in the shared jar. Mirror ManualSignIn's jar discipline so a
         // healthy active account is never left signed out by a cancelled add. No-op / clears when
-        // there is no active account (first-login cancel). A lookup still running is cancelled first,
-        // because restoring may replace the transport it runs on.
+        // there is no active account (first-login cancel). A lookup still running is cancelled with it.
         _orgDiscoveryCts?.Cancel();
         RestoreActiveSession();
 
@@ -1229,13 +1228,15 @@ public sealed class AuthManager
         IReadOnlyList<Organization> orgs;
         try
         {
-            orgs = await _api.GetOrganizationsAsync(token).ConfigureAwait(true);
+            orgs = await _api.GetOrganizationsAsync(
+                sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
             EmitOrgDiscoveryStatus(200, "webview");
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception) when (token.IsCancellationRequested)
         {
             // Window closed / timed out / superseded mid-request: the teardown owns state. Do not
-            // fight it by re-driving login state here.
+            // fight it by re-driving login state here, even when a refusal or an outage arrived just
+            // before the close: the error card would be about a sign-in nobody is waiting for.
             // Filtered on OUR token: an HTTP request timeout (ClaudeApi's own 30s deadline) also
             // throws TaskCanceledException, but with this token un-cancelled and no teardown coming.
             // Swallowing that left the spinner up until the inactivity timer, the capture guard set,
@@ -1293,7 +1294,7 @@ public sealed class AuthManager
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
                 {
                     LoginState = LoginState.Picker;
-                    // Discovery already ran on the primed new-identity jar; the org picker is a user-paced
+                    // Discovery already ran for the new identity; the org picker is a user-paced
                     // wait. Restore the active account's cookies for its duration so its poll is undisturbed
                     // (the chosen account re-primes on commit via UpsertAccount/SwitchTo). On cancel/timeout
                     // the teardown paths restore again; on pick-cancel HandleOrgDiscoveryFailure does.

@@ -211,10 +211,12 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
         const string path = "/api/organizations";
-        var bytes = await SendRawAsync(path, throwOnAuth: true, cancellationToken).ConfigureAwait(false);
+        using var session = ForSession(sessionKey, cookieHeader, userAgent);
+        var bytes = await session.SendRawAsync(path, throwOnAuth: true, cancellationToken).ConfigureAwait(false);
 
         // A null/empty body means SendRawAsync saw a non-success, non-auth status (5xx, 429, a
         // non-403 Cloudflare challenge) or an empty 2xx - an outage, NOT "this login has no
@@ -296,10 +298,9 @@ public sealed class ClaudeApi : IClaudeApi, IDisposable
 
         try
         {
-            // A new transport, because an answer to the first request may have cleared the session
-            // cookie from its jar. A request without one is refused however well the session works.
-            using var session = ForSession(sessionKey, cookieHeader, userAgent);
-            await session.GetOrganizationsAsync(cancellationToken).ConfigureAwait(false);
+            // Not on the first request's transport, because its answer may have cleared the session
+            // cookie from that jar. A request without one is refused however well the session works.
+            await GetOrganizationsAsync(sessionKey, cookieHeader, userAgent, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

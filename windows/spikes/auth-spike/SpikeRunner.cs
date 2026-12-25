@@ -99,7 +99,8 @@ internal static class SpikeRunner
         {
             try
             {
-                var orgs = await api.GetOrganizationsAsync(CancellationToken.None);
+                var orgs = await api.GetOrganizationsAsync(
+                    sessionKey.Value, cookieHeader, userAgent, CancellationToken.None);
                 log($"[CLAUDEAPI] GET /api/organizations -> HTTP 2xx, {orgs.Count} org(s).");
                 orgId = orgs.FirstOrDefault()?.Uuid;
                 if (orgId is null)

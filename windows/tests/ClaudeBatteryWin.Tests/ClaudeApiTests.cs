@@ -97,7 +97,7 @@ public class ClaudeApiTests
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
-        var orgs = await api.GetOrganizationsAsync(CancellationToken.None);
+        var orgs = await api.GetOrganizationsAsync("sk", null, null, CancellationToken.None);
 
         Assert.Equal(new Uri(ExpectedBaseUrl + "/api/organizations"), handler.LastRequest!.Uri);
         Assert.Single(orgs);
@@ -137,7 +137,7 @@ public class ClaudeApiTests
         var api = new ClaudeApi(client, TestUserAgent);
 
         var ex = await Assert.ThrowsAsync<ClaudeAuthException>(
-            () => api.GetOrganizationsAsync(CancellationToken.None));
+            () => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
         Assert.Equal(403, ex.StatusCode);
     }
 
@@ -189,7 +189,7 @@ public class ClaudeApiTests
         var api = new ClaudeApi(client, TestUserAgent);
 
         var ex = await Assert.ThrowsAsync<HttpRequestException>(
-            () => api.GetOrganizationsAsync(CancellationToken.None));
+            () => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
         Assert.IsNotType<ClaudeAuthException>(ex);
         Assert.DoesNotContain("sk-ant-", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("sessionKey", ex.Message, StringComparison.OrdinalIgnoreCase);
@@ -202,7 +202,7 @@ public class ClaudeApiTests
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => api.GetOrganizationsAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<HttpRequestException>(() => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
     }
 
     [Fact]
@@ -213,7 +213,7 @@ public class ClaudeApiTests
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
-        var orgs = await api.GetOrganizationsAsync(CancellationToken.None);
+        var orgs = await api.GetOrganizationsAsync("sk", null, null, CancellationToken.None);
         Assert.Empty(orgs);
     }
 

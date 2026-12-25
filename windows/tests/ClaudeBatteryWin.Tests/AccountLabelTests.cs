@@ -124,24 +124,28 @@ public sealed class AccountLabelTests : IDisposable
     }
 
     [Theory]
-    [InlineData("switch", new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
-    [InlineData("remove", new[] { "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
-    public async Task ChangingAccountsWhileAWindowSignInIsChecked_StillStoresTheRightAddress(string change, string[] expected)
+    [InlineData("switch", "connecting", SignInRig.WindowUserAgent)]
+    [InlineData("switch", "answered", "UA/Cat")]
+    [InlineData("remove", "connecting", SignInRig.WindowUserAgent)]
+    [InlineData("remove", "answered", "UA/Cat")]
+    public async Task ChangingAccountsWhileAWindowSignInIsChecked_ChangesNothingAboutIt(
+        string change, string moment, string catsUserAgent)
     {
-        // Both accounts were captured in the same browser version, so the change keeps the transport.
-        // With another version it cuts the request off, and the user is asked to try again.
+        // The change puts Cat's cookies in the shared jar, and when she was captured in another browser
+        // version it replaces the shared transport as well.
         var store = NewStore();
         store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", SignInRig.WindowUserAgent));
-        store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-c", SignInRig.WindowUserAgent));
+        store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-c", catsUserAgent));
         var rig = new SignInRig(store, _jar);
         rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
         rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
-        rig.ChangeAccountsWhileChecking(change);
+        rig.ChangeAccountsWhileChecking(change, moment);
 
         await rig.SignInThroughTheWindowAsync("sk-BOB");
 
-        Assert.Equal(expected, rig.StoredEntries());
+        Assert.True(rig.SignedIn);
+        Assert.Equal(SignInRig.EntriesAfterBobSignedIn(change), rig.StoredEntries());
     }
 
     // --- What counts as a placeholder ----------------------------------------------------------

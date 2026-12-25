@@ -429,6 +429,24 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.Equal("sk-ALICE", Assert.Single(store.Accounts).SessionKey);
     }
 
+    [Theory]
+    [InlineData("401")]
+    [InlineData("500")]
+    public async Task ClosingTheWindowJustAsAFailureArrives_LeavesNoErrorBehind(string answer)
+    {
+        // The panel would show an error card for a sign-in the user has given up.
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.AnswersInstead = (_, _) =>
+        {
+            rig.Window.RaiseClosed();
+            return FakeClaudeServer.Answer(answer);
+        };
+
+        await rig.SignInThroughTheWindowAsync("sk-NEW");
+
+        Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
+    }
+
     // ---- save failure surfaces a visible error instead of a silently faulted task ---------------
 
     [Fact]

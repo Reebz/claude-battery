@@ -1045,6 +1045,39 @@ public class UsageServiceTests
     }
 
     [Fact]
+    public async Task BetweenAnAccountChangeAndTheSwitch_NothingIsPolled()
+    {
+        // The store moves to the new account at once, cookies included, and the app passes that on
+        // through the dispatcher a moment later. A finished sign-in resumes polling in between.
+        var clock = new FakeClock();
+        var net = new FakeNetwork { IsAvailable = true };
+        var generation = 1;
+        var asked = new List<string>();
+        var api = new FakeApi
+        {
+            UsageBehavior = org =>
+            {
+                asked.Add(org);
+                return new UsageApiResponse();
+            },
+        };
+        using var service = new UsageService(api, net, clock, () => generation);
+        service.StartPolling("org-before");
+        await service.SuspendPollingAsync();
+        generation = 2;
+
+        service.ResumePolling();
+        clock.Fire();
+        await service.WaitForRearmAfterFireAsync();
+        Assert.Empty(asked); // the old organization would be asked about with the new person's cookies
+
+        service.SwitchAccount("org-after");
+        clock.Fire();
+        await service.WaitForRearmAfterFireAsync();
+        Assert.Equal(new[] { "org-after" }, asked);
+    }
+
+    [Fact]
     public async Task APollSupersededByAnAccountSwitch_NeverPersistsItsMeasurement()
     {
         // The measurement used to be stored before the generation re-check, so a poll overtaken by a
@@ -1304,7 +1337,8 @@ internal sealed class FakeApi : IClaudeApi
         CancellationToken cancellationToken)
         => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
-    public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+    public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
         => Task.FromResult<IReadOnlyList<Organization>>(Array.Empty<Organization>());
 }
 

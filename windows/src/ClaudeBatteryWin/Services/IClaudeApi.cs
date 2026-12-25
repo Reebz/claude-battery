@@ -11,10 +11,11 @@ namespace ClaudeBatteryWin.Services;
 /// is in use.
 ///
 /// All methods are cancelable. The active account's cookies must already be primed into the
-/// shared cookie jar (via the AccountStore activation boundary) before these are called; the
-/// transport does not take a session key per call. The two exceptions are
-/// <see cref="GetSessionOwnerAsync"/> and <see cref="GetStoredSessionOwnerAsync"/>, which are told
-/// whose session to ask about. Mirrors the Mac <c>ClaudeAPI</c> request surface
+/// shared cookie jar (via the AccountStore activation boundary) before the two a poll sends,
+/// <see cref="GetUsageAsync"/> and <see cref="GetCreditsAsync"/>. The others are about one session and
+/// are told which: each goes out on a transport of its own, with only that session's cookies. The
+/// shared jar can change hands at any moment (an account switch, a removal, a second sign-in), and the
+/// answer would then be about somebody else. Mirrors the Mac <c>ClaudeAPI</c> request surface
 /// (Services/ClaudeAPI.swift): same endpoints, same header set.
 /// </summary>
 public interface IClaudeApi
@@ -44,10 +45,6 @@ public interface IClaudeApi
     /// Never throws except on the caller's own cancellation. What went wrong is part of the answer,
     /// because a sign-in may only write over a stored entry when it knows whose entry that is. Never
     /// called by the poll.
-    ///
-    /// The request goes out on a transport of its own, with only the given session's cookies. The
-    /// shared jar can change hands at any moment (an account switch, a removal, a second sign-in),
-    /// and the answer would then name somebody else.
     /// </summary>
     /// <param name="cookieHeader">The session's full cookie set, or null to send the session key alone.</param>
     /// <param name="userAgent">The browser the cookies were issued to, or null when that is not known,
@@ -72,9 +69,9 @@ public interface IClaudeApi
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Fetch and decode <c>GET /api/organizations</c> for org discovery (U7). Never returns the
-    /// first org as a default; the caller decides auto-select vs picker. An empty list means a 2xx
-    /// response whose body decoded to an empty array: no organizations were found (a Pro/Max plan
+    /// Fetch and decode <c>GET /api/organizations</c> for the session that is signing in (U7). Never
+    /// returns the first org as a default; the caller decides auto-select vs picker. An empty list means
+    /// a 2xx response whose body decoded to an empty array: no organizations were found (a Pro/Max plan
     /// may be required). A failed request is never reported as an empty list.
     /// </summary>
     /// <exception cref="ClaudeAuthException">Thrown on a 401/403.</exception>
@@ -82,7 +79,9 @@ public interface IClaudeApi
     /// non-2xx (5xx, 429, a non-403 Cloudflare challenge) or a 2xx with an empty body, so a transient
     /// outage reads as a connection error rather than "no organizations". The message is a constant
     /// with no body or header material (redaction gate).</exception>
-    Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken);
+    /// <remarks>The parameters are those of <see cref="GetSessionOwnerAsync"/>.</remarks>
+    Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken);
 }
 
 /// <summary>What claude.ai answered when asked whose session it was sent.</summary>

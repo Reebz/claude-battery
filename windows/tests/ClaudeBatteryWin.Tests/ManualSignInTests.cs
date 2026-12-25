@@ -64,9 +64,7 @@ public sealed class ManualSignInTests : IDisposable
         // a user cancel that lands during the lookup would surface.
         public CancellationTokenSource? CancelOnEmailLookup;
 
-        // When set, the sessionKey cookie present in this jar AT DISCOVERY TIME is recorded, so a
-        // test can assert which credential org discovery actually used (issue #13).
-        public CookieContainer? JarToObserve;
+        // The session org discovery asked about (issue #13).
         public string? SessionKeySeenAtDiscovery;
 
         // When set, every request completes on a thread-pool thread (like the real transport after a
@@ -97,13 +95,10 @@ public sealed class ManualSignInTests : IDisposable
             CancellationToken cancellationToken)
             => AnswerAsync(StoredPerson);
 
-        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
         {
-            if (JarToObserve is not null)
-            {
-                SessionKeySeenAtDiscovery =
-                    JarToObserve.GetCookies(new Uri("https://claude.ai"))["sessionKey"]?.Value;
-            }
+            SessionKeySeenAtDiscovery = sessionKey;
             if (AuthFailStatus is { } status)
             {
                 throw new ClaudeAuthException(status);
@@ -420,7 +415,7 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("sk-A", jar.GetCookies(new Uri("https://claude.ai"))["sessionKey"]!.Value);
 
         // Paste a DIFFERENT identity (B). Discovery must run with B's credential, not A's.
-        var api = new FakeApi { Orgs = new[] { Org("org-B") }, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-B") } };
         var manual = new ManualSignIn(api, store);
 
         var result = await manual.SignInAsync("sessionKey=sk-B; __cf_bm=cfB");
@@ -442,14 +437,14 @@ public sealed class ManualSignInTests : IDisposable
             AllCookieHeader = "sessionKey=sk-A; __cf_bm=cfA",
         });
 
-        // The pasted credential is tried (so it DID prime), but discovery 401s.
-        var api = new FakeApi { AuthFailStatus = 401, JarToObserve = jar };
+        // The pasted credential is tried, but discovery 401s.
+        var api = new FakeApi { AuthFailStatus = 401 };
         var manual = new ManualSignIn(api, store);
 
         var result = await manual.SignInAsync("sessionKey=sk-BAD; __cf_bm=cfBAD");
 
         Assert.Equal(ManualSignInResult.ResultKind.AuthFailed, result.Kind);
-        Assert.Equal("sk-BAD", api.SessionKeySeenAtDiscovery); // it primed + tried the pasted value
+        Assert.Equal("sk-BAD", api.SessionKeySeenAtDiscovery); // it tried the pasted value
         // ...but after the failure, account A's cookies are restored - not left as the bad paste.
         Assert.Equal("sk-A", jar.GetCookies(new Uri("https://claude.ai"))["sessionKey"]!.Value);
         Assert.Single(store.Accounts);
@@ -529,7 +524,7 @@ public sealed class ManualSignInTests : IDisposable
         var id = store.Accounts[0].Id;
 
         // Re-auth the same org by paste while A's blob is locked, so the re-auth's blob write fails.
-        var api = new FakeApi { Orgs = new[] { Org("org-A") }, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-A") } };
         var manual = new ManualSignIn(api, store);
         ManualSignInResult result;
         using (new FileStream(new SecretStore(_secretsDir).BlobPath(id), FileMode.Open, FileAccess.Read, FileShare.None))
@@ -647,11 +642,11 @@ public sealed class ManualSignInTests : IDisposable
         }
         Assert.Equal(AccountStore.MaxAccounts, store.Accounts.Count);
 
-        var api = new FakeApi { Orgs = new[] { Org("org-new") }, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-new") } };
         var result = await new ManualSignIn(api, store).SignInAsync("sessionKey=sk-PASTED; __cf_bm=cfP");
 
         Assert.Equal(ManualSignInResult.ResultKind.AccountLimitReached, result.Kind);
-        Assert.Equal("sk-PASTED", api.SessionKeySeenAtDiscovery); // the paste did prime the jar
+        Assert.Equal("sk-PASTED", api.SessionKeySeenAtDiscovery); // the paste did get that far
         Assert.Equal(AccountStore.MaxAccounts, store.Accounts.Count);
         Assert.Equal("org-A", store.ActiveAccount!.OrganizationId);
         Assert.Equal("sk-A", JarSessionKey(jar));
@@ -729,7 +724,7 @@ public sealed class ManualSignInTests : IDisposable
         store.UpsertAccount(ActiveA());
 
         using var cts = new CancellationTokenSource();
-        var api = new FakeApi { Orgs = new[] { Org("org-B") }, CancelOnEmailLookup = cts, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-B") }, CancelOnEmailLookup = cts };
         var manual = new ManualSignIn(api, store);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -743,28 +738,33 @@ public sealed class ManualSignInTests : IDisposable
     // ---- a paste asks about its own session, whatever else happens meanwhile ----
 
     [Theory]
-    [InlineData("switch", new[] { "org-a: alice@example.com with sk-ALICE", "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
-    [InlineData("remove", new[] { "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" })]
-    public async Task ChangingAccountsWhileAPasteIsChecked_StillStoresTheRightAddress(string change, string[] expected)
+    [InlineData("switch", "connecting", null)]
+    [InlineData("switch", "answered", "UA/Cat")]
+    [InlineData("remove", "connecting", null)]
+    [InlineData("remove", "answered", "UA/Cat")]
+    public async Task ChangingAccountsWhileAPasteIsChecked_ChangesNothingAboutIt(
+        string change, string moment, string? catsUserAgent)
     {
         var jar = new CookieContainer();
         var store = NewStore(jar);
         store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a"));
-        store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-c"));
+        store.UpsertAccount(SignInRig.Stored("cat@example.com", "sk-CAT", "org-c", catsUserAgent));
         var rig = new SignInRig(store, jar);
         rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
         rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
-        rig.ChangeAccountsWhileChecking(change);
+        rig.ChangeAccountsWhileChecking(change, moment);
 
         var result = await rig.Paste.SignInAsync("sessionKey=sk-BOB; __cf_bm=cf");
 
         Assert.Equal(ManualSignInResult.ResultKind.Success, result.Kind);
-        Assert.Equal(expected, rig.StoredEntries());
+        Assert.Equal(SignInRig.EntriesAfterBobSignedIn(change), rig.StoredEntries());
     }
 
-    [Fact]
-    public async Task APasteDuringSomeoneElsesWindowSignIn_StoresEachUnderTheirOwnAddress()
+    [Theory]
+    [InlineData("connecting")]
+    [InlineData("answered")]
+    public async Task APasteDuringSomeoneElsesWindowSignIn_StoresEachUnderTheirOwnAddress(string moment)
     {
         var jar = new CookieContainer();
         var store = NewStore(jar);
@@ -772,14 +772,19 @@ public sealed class ManualSignInTests : IDisposable
         rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
         rig.Server.Knows("sk-CAT", "cat@example.com", "org-c");
         Task<ManualSignInResult>? paste = null;
-        rig.Server.WhileAnswering = path =>
+        void PasteCats(string path)
         {
-            if (path == "/api/account")
-            {
-                rig.Server.WhileAnswering = null;
-                paste = rig.Paste.SignInAsync("sessionKey=sk-CAT; __cf_bm=cf");
-            }
-        };
+            rig.Server.WhileConnecting = rig.Server.WhileAnswering = null;
+            paste = rig.Paste.SignInAsync("sessionKey=sk-CAT; __cf_bm=cf");
+        }
+        if (moment == "connecting")
+        {
+            rig.Server.WhileConnecting = PasteCats;
+        }
+        else
+        {
+            rig.Server.WhileAnswering = PasteCats;
+        }
 
         await rig.SignInThroughTheWindowAsync("sk-BOB");
 
@@ -787,6 +792,30 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal(
             new[] { "org-b: bob@example.com with sk-BOB", "org-c: cat@example.com with sk-CAT" },
             rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task AnOlderPasteThatFinishesLast_LeavesTheChoiceToTheNewerOne()
+    {
+        // Settings can be closed and opened again while a paste is still being checked. The
+        // organizations on screen are then the newer paste's.
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b1", "org-b2");
+        rig.Server.Knows("sk-CAT", "cat@example.com", "org-c1", "org-c2");
+        Task<ManualSignInResult>? newer = null;
+        rig.Server.WhileAnswering = _ =>
+        {
+            rig.Server.WhileAnswering = null;
+            newer = rig.Paste.SignInAsync("sessionKey=sk-CAT; __cf_bm=cf");
+        };
+        await rig.Paste.SignInAsync("sessionKey=sk-BOB; __cf_bm=cf");
+        Assert.Equal(ManualSignInResult.ResultKind.NeedsOrgChoice, (await newer!).Kind);
+
+        rig.Paste.CompleteWithChosenOrg(Org("org-c1"));
+
+        Assert.Equal(new[] { "org-c1: cat@example.com with sk-CAT" }, rig.StoredEntries());
     }
 
     [Fact]

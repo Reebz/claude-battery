@@ -49,6 +49,10 @@ public sealed class ManualSignIn
     /// </summary>
     private (string SessionKey, string? CookieHeader, IReadOnlyList<Organization> Orgs, EntryOwnerCheck Check)? _pending;
 
+    /// Counts the pastes. Settings can be closed and opened again while one is being checked, and only the
+    /// newest may leave a choice behind: the organizations on screen are its own.
+    private int _latestPaste;
+
     public ManualSignIn(IClaudeApi api, AccountStore accountStore)
     {
         _api = api ?? throw new ArgumentNullException(nameof(api));
@@ -139,10 +143,10 @@ public sealed class ManualSignIn
     /// pending context and returns <see cref="ManualSignInResult.NeedsOrgChoiceResult"/> for the
     /// picker; <see cref="CompleteWithChosenOrg"/> finishes it.
     ///
-    /// Cookie-jar safety mirrors the Mac: discovery primes the shared jar with the PASTED credential
-    /// (issue #13), and every exit that does not end on a successful add/re-auth restores the active
-    /// account's cookies before the finally resumes polling, so a healthy active account is never
-    /// left polling with a failed or refused paste's cookies.
+    /// Cookie-jar safety mirrors the Mac: the shared jar holds the PASTED credential while it is checked,
+    /// and every exit that does not end on a successful add/re-auth restores the active account's cookies
+    /// before the finally resumes polling, so a healthy active account is never left polling with a
+    /// failed or refused paste's cookies.
     ///
     /// <b>Threading.</b> Must be awaited from the UI thread. The org fetch resumes on the caller's
     /// synchronization context (<c>ConfigureAwait(true)</c>, as <see cref="AuthManager"/> does) so
@@ -154,6 +158,7 @@ public sealed class ManualSignIn
     public async Task<ManualSignInResult> SignInAsync(string pasted, CancellationToken cancellationToken = default)
     {
         _pending = null;
+        var paste = ++_latestPaste;
 
         var parsed = ParsePastedCredentials(pasted);
         if (parsed is null)
@@ -169,7 +174,7 @@ public sealed class ManualSignIn
 
         try
         {
-            return await SignInCoreAsync(parsed, cancellationToken).ConfigureAwait(true);
+            return await SignInCoreAsync(parsed, paste, cancellationToken).ConfigureAwait(true);
         }
         finally
         {
@@ -178,14 +183,14 @@ public sealed class ManualSignIn
     }
 
     private async Task<ManualSignInResult> SignInCoreAsync(
-        ParsedCredentials parsed, CancellationToken cancellationToken)
+        ParsedCredentials parsed, int paste, CancellationToken cancellationToken)
     {
 
-        // Org discovery MUST run with the PASTED credential, not the active account's primed jar.
-        // Prime the shared jar with the pasted sessionKey/header first, so GetOrganizationsAsync
-        // resolves the PASTED identity's orgs and an invalid paste actually 401s (issue #13). Every
+        // The shared jar goes over to the pasted credential for as long as it is checked. Every
         // non-success path below restores the prior active account's cookies, so a failed paste
         // never leaves a healthy active session clobbered by the (possibly invalid) pasted value.
+        // The lookups below do not read this jar: they are told which session to ask about, so they
+        // list the PASTED identity's orgs, and an invalid paste actually 401s (issue #13).
         _accountStore.PrimeCookies(parsed.SessionKey, parsed.CookieHeader);
 
         IReadOnlyList<Organization> orgs;
@@ -193,7 +198,10 @@ public sealed class ManualSignIn
         {
             // ConfigureAwait(true): AccountStore is UI-thread-only, and everything after this await
             // commits into it. See the threading note on this method.
-            orgs = await _api.GetOrganizationsAsync(cancellationToken).ConfigureAwait(true);
+            //
+            // No User-Agent to give: the browser the header was copied from is not known here.
+            orgs = await _api.GetOrganizationsAsync(
+                parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken).ConfigureAwait(true);
             AuthManager.EmitOrgDiscoveryStatus(200, "manual");
         }
         catch (ClaudeAuthException authEx)
@@ -234,7 +242,6 @@ public sealed class ManualSignIn
         EntryOwnerCheck check;
         try
         {
-            // No User-Agent to give: the browser the header was copied from is not known here.
             check = await EntryOwnerCheck.RunAsync(
                 _api, _accountStore, orgs, parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken)
                 .ConfigureAwait(true);
@@ -266,7 +273,10 @@ public sealed class ManualSignIn
             // Stash the pasted credential for the pick and restore the active jar in the meantime, so
             // the active account's poll is undisturbed while the user chooses. CompleteWithChosenOrg
             // re-primes via UpsertAccount + SwitchTo once a choice is made.
-            _pending = (parsed.SessionKey, parsed.CookieHeader, orgs, check);
+            if (paste == _latestPaste)
+            {
+                _pending = (parsed.SessionKey, parsed.CookieHeader, orgs, check);
+            }
             _accountStore.RestoreActiveCookies();
             return ManualSignInResult.NeedsOrgChoice(
                 selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person));

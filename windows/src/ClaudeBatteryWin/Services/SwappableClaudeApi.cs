@@ -75,8 +75,9 @@ public sealed class SwappableClaudeApi : IClaudeApi, IDisposable
         => Current.GetStoredSessionOwnerAsync(
             sessionKey, cookieHeader, userAgent, accountEndpointRefusesEveryone, cancellationToken);
 
-    public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
-        => Current.GetOrganizationsAsync(cancellationToken);
+    public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
+        => Current.GetOrganizationsAsync(sessionKey, cookieHeader, userAgent, cancellationToken);
 
     public void Dispose()
     {
