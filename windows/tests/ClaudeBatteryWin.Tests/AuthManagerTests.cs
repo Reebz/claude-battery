@@ -404,6 +404,24 @@ public sealed class AuthManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task ABrowserThatStopsBehindACard_LeavesTheReasonUp_AndTryAgainOpensANewWindow()
+    {
+        var web = new FakeLoginWebView();
+        var factory = new FakeLoginWebViewFactory(web);
+        var api = new FakeClaudeApi { OrganizationsThrows = new ClaudeAuthException(403, AuthFailureKind.RegionUnavailable) };
+        var manager = new AuthManager(api, NewStore(), factory, new FakeOrgPicker());
+        manager.PresentLogin();
+        web.RaiseCookiesObserved(new[] { Cookie("sessionKey", "sk") });
+        await manager.LastDiscoveryTask!;
+
+        web.RaiseInitFailed("The sign-in browser stopped working. Please try again.");
+
+        Assert.Equal(LoginState.ErrorWith(AuthManager.RegionUnavailableMessage), manager.LoginState);
+        manager.RetryLogin();
+        Assert.Equal(2, factory.CreateCount);
+    }
+
+    [Fact]
     public void RetryLogin_WithNoLiveWindow_RePresents_InsteadOfSilentNoOp()
     {
         // "Try again" can arrive with no window alive (the user closed it: OnWindowClosed runs the

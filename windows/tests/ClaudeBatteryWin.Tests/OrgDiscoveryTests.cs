@@ -626,6 +626,24 @@ public sealed class OrgDiscoveryTests : IDisposable
         Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
     }
 
+    [Fact]
+    public async Task ABrowserThatStopsWhileItsSessionIsChecked_DoesNotEndTheSignIn()
+    {
+        // The session is already taken, and nothing after that needs the browser.
+        var rig = new SignInRig(NewStore(), _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Server.WhileAnswering = _ =>
+            rig.Window.RaiseInitFailed("The sign-in browser stopped working. Please try again.");
+        var states = new List<LoginStateKind>();
+        rig.Manager.LoginStateChanged += state => states.Add(state.Kind);
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.DoesNotContain(LoginStateKind.Error, states);
+        Assert.Equal(new[] { "org-b: bob@example.com with sk-BOB" }, rig.StoredEntries());
+        Assert.Equal("sessionKey=sk-BOB; cf_clearance=cl-sk-BOB", rig.Store.Accounts[0].AllCookieHeader);
+    }
+
     // ---- save failure surfaces a visible error instead of a silently faulted task ---------------
 
     [Fact]

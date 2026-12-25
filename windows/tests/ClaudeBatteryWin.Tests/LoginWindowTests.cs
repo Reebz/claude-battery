@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
@@ -90,6 +91,39 @@ public sealed class LoginWindowTests
             SendMessage(new WindowInteropHelper(window).Handle, WM_ACTIVATE, WA_ACTIVE, IntPtr.Zero);
 
             Assert.True(window.RetryButton.IsFocused);
+        }
+        finally
+        {
+            window.Dispose();
+            window.Close(); // Dispose closes only a window that has finished loading
+        }
+    }
+
+    [WpfFact]
+    public async Task ABrowserProcessThatEnds_IsReported_AndTheWindowCanStillShowTheCardAndClose()
+    {
+        // The only test here with a real browser. It opens no page, so it asks claude.ai nothing.
+        var window = new LoginWindow();
+        var reported = new TaskCompletionSource<string>();
+        window.InitFailed += message => reported.TrySetResult(message);
+        try
+        {
+            window.Show();
+            for (var i = 0; i < 300 && window.WebView.CoreWebView2 is null && !reported.Task.IsCompleted; i++)
+            {
+                await Task.Delay(100);
+            }
+            Assert.NotNull(window.WebView.CoreWebView2);
+
+            using (var browser = Process.GetProcessById((int)window.WebView.CoreWebView2.BrowserProcessId))
+            {
+                browser.Kill();
+            }
+
+            var message = await reported.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal("The sign-in browser stopped working. Please try again.", message);
+            window.ShowError(message);
+            Assert.Equal(Visibility.Visible, window.ErrorOverlay.Visibility);
         }
         finally
         {

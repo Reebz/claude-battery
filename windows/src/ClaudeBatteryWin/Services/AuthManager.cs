@@ -66,11 +66,11 @@ public sealed class AuthManager
     /// edge resets it; the capture funnel and every navigation/cookie trigger guard on it.
     private bool _hasCapturedSession;
 
-    // Latched when the login window's one-shot CoreWebView2 init fails (InitFailed). A dead-init
-    // window can never navigate - a Navigate would only feed its pending-navigation latch, which
-    // nothing will ever consume (the init success path already cannot run again) - so RetryLogin
-    // keys on this to tear down and re-present a FRESH window instead of re-driving the dead one
-    // (the blank-window trap). Reset when a new window is presented.
+    // Latched when the login window's one-shot CoreWebView2 init fails, or its browser process ends
+    // later (InitFailed). A dead window can never navigate - after a failed init a Navigate would only
+    // feed its pending-navigation latch, which nothing will ever consume (the init success path already
+    // cannot run again) - so RetryLogin keys on this to tear down and re-present a FRESH window instead
+    // of re-driving the dead one (the blank-window trap). Reset when a new window is presented.
     private bool _loginInitFailed;
 
     private string? _pendingSessionKey;
@@ -713,7 +713,8 @@ public sealed class AuthManager
         // (whose one-shot CoreWebView2 init runs again) is a real retry:
         // 1. The window's init FAILED: its core is permanently null, so Navigate would only latch
         //    the URL into the pending-navigation slot nothing will ever consume - the overlay hides
-        //    and the window sits blank at about:blank forever (the blank-window trap).
+        //    and the window sits blank at about:blank forever (the blank-window trap). When its browser
+        //    process ended after a good init, Navigate throws instead, and that would end the app.
         // 2. No window is alive (the user closed it): the old `_loginWebView?.Navigate` was a
         //    silent no-op, leaving "Try again" doing nothing.
         if (_loginInitFailed || _loginWebView is null)
@@ -1123,18 +1124,24 @@ public sealed class AuthManager
     }
 
     /// <summary>
-    /// The login WebView2 (or its OAuth popup) failed to initialize. Surface a visible error with a
-    /// retry instead of a silent blank window / dead button (U6/U8). Routes through the shared
-    /// failure handler so the capture guard is reset and the window stays open showing the error
-    /// (Try again / Sign in manually); it is not torn down here.
+    /// The login WebView2 (or its OAuth popup) failed to initialize, or its browser process ended.
+    /// Surface a visible error with a retry instead of a silent blank window / dead button (U6/U8).
+    /// Routes through the shared failure handler so the capture guard is reset and the window stays open
+    /// showing the error (Try again / Sign in manually); it is not torn down here.
     /// </summary>
     private void OnLoginInitFailed(string message)
     {
-        // Remember that THIS window's init is dead before surfacing the error: the window stays
+        // Remember that THIS window's browser is dead before surfacing the error: the window stays
         // open showing the error + retry (the HandleOrgDiscoveryFailure contract), but a retry must
         // re-present a fresh window rather than navigate this one (see RetryLogin).
         _loginInitFailed = true;
-        HandleOrgDiscoveryFailure(message);
+
+        // A session that was already taken is checked without the browser, so that goes on to its own
+        // end. A card that is up already says more about the sign-in than this message does.
+        if (LoginState.Kind == LoginStateKind.Idle)
+        {
+            HandleOrgDiscoveryFailure(message);
+        }
     }
 
     // ============================================================================================
@@ -1704,9 +1711,10 @@ public interface ILoginWebView : IDisposable
     event Func<string, NewWindowDecision> NewWindowRequested;
 
     /// <summary>
-    /// The WebView2 (or its OAuth popup) failed to initialize (runtime/profile error). Carries a
-    /// user-facing message. Without this the window stayed blank with no error and no retry while the
-    /// cookie poll spun (U6/U8). The host raises it once; the manager surfaces an error+retry surface.
+    /// The WebView2 (or its OAuth popup) failed to initialize (runtime/profile error), or its browser
+    /// process ended. Carries a user-facing message. Without this the window stayed blank with no error
+    /// and no retry while the cookie poll spun (U6/U8). The host raises it once; the manager surfaces an
+    /// error+retry surface.
     /// </summary>
     event Action<string> InitFailed;
 

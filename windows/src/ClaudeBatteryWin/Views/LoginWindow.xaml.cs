@@ -236,6 +236,7 @@ public partial class LoginWindow : Window, ILoginWebView
             core.NavigationCompleted += OnCoreNavigationCompleted;
             core.HistoryChanged += OnCoreHistoryChanged;
             core.NewWindowRequested += OnCoreNewWindowRequested;
+            core.ProcessFailed += OnCoreProcessFailed;
 
             // Replay any navigation requested before the core was ready - the PresentLogin initial load
             // (and any Retry issued during init). Routed through core.Navigate so it still passes the
@@ -259,8 +260,9 @@ public partial class LoginWindow : Window, ILoginWebView
     }
 
     /// <summary>
-    /// Raise <see cref="InitFailed"/> at most once. Both the WebView2 environment init failure and an
-    /// OAuth popup-host init failure (U8) route here, so a second failure cannot stack a second error.
+    /// Raise <see cref="InitFailed"/> at most once. The WebView2 environment init failure, an OAuth
+    /// popup-host init failure (U8) and a browser process that ended all route here, so a second failure
+    /// cannot stack a second error.
     /// </summary>
     private void RaiseInitFailed(string message)
     {
@@ -425,6 +427,21 @@ public partial class LoginWindow : Window, ILoginWebView
         {
             DebugLog($"HistoryChanged handler threw: {ex.GetType().Name}");
         }
+    }
+
+    private void OnCoreProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        // Every other process either comes back by itself or leaves a page that can be loaded again.
+        if (e.ProcessFailedKind != CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        {
+            return;
+        }
+
+        // This control cannot be used again: from now on, even asking for its CoreWebView2 throws. Only a
+        // new window with a new browser can go on, which is also what a browser that never started needs.
+        _cookiePollTimer.Stop();
+        ClosePopup(); // it was a page of the same browser, and it would lie blank over the card
+        RaiseInitFailed("The sign-in browser stopped working. Please try again.");
     }
 
     private void OnCoreNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
@@ -705,6 +722,7 @@ public partial class LoginWindow : Window, ILoginWebView
                 core.NavigationCompleted -= OnCoreNavigationCompleted;
                 core.HistoryChanged -= OnCoreHistoryChanged;
                 core.NewWindowRequested -= OnCoreNewWindowRequested;
+                core.ProcessFailed -= OnCoreProcessFailed;
             }
 
             WebView.Dispose();
