@@ -1145,6 +1145,98 @@ public sealed class UsageServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("no connection")]
+    public async Task ANetworkThatComesAndGoes_IsAskedAtOnceAndThenOnlyAFewTimes(string? answer)
+    {
+        // A bad cable or a weak Wi-Fi can do this for as long as it is in use.
+        var rig = Launch(Alice(Plan));
+        AnswerUsageWith(rig, answer);
+        await rig.LetPassAsync(TimeSpan.FromMinutes(1));
+        var asked = UsageRequests(rig);
+
+        rig.Network.IsAvailable = false;
+        rig.Network.IsAvailable = true;
+        await rig.LetPassAsync(TimeSpan.Zero);
+        Assert.Equal(asked + 1, UsageRequests(rig));
+
+        for (var second = 0; second < 600; second++)
+        {
+            rig.Network.IsAvailable = !rig.Network.IsAvailable;
+            await rig.LetPassAsync(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.InRange(UsageRequests(rig) - asked, 30, 41);
+    }
+
+    [Fact]
+    public async Task WithoutANetwork_NothingIsTriedSooner_SoThatTheLogDoesNotFill()
+    {
+        using var log = new RecordingLog();
+        var rig = Launch(Alice(Plan));
+        rig.Network.IsAvailable = false;
+        await rig.LetPassAsync(TimeSpan.FromMinutes(2));
+        Assert.Single(FailedPolls(log));
+
+        for (var second = 0; second < 600; second++)
+        {
+            Ask(rig, "opening the panel");
+            Ask(rig, "Retry Now");
+            Ask(rig, "an address change");
+            await rig.LetPassAsync(TimeSpan.FromSeconds(1));
+        }
+
+        Assert.Equal(6, FailedPolls(log).Length); // one every 2 minutes
+    }
+
+    [Theory]
+    [InlineData("opening the panel", -5, 0)]
+    [InlineData("opening the panel", 5, 0)]
+    [InlineData("Retry Now", -5, 0)]
+    [InlineData("Retry Now", 5, 0)]
+    [InlineData("an address change", -5, 5)]
+    [InlineData("an address change", 5, 5)]
+    public async Task AskingSooner_IsNotPutOffByAClockThatWasSet(string how, int hours, int next)
+    {
+        // Windows sets a wrong clock right as soon as it has a connection, so just when these happen.
+        var rig = Launch(Alice(Plan));
+        await FailAsync(rig, "500", failures: 3);
+        await rig.LetPassAsync(TimeSpan.FromSeconds(100));
+
+        rig.SetPcClock(TimeSpan.FromHours(hours));
+        Ask(rig, how);
+
+        Assert.Equal(TimeSpan.FromSeconds(next), rig.NextPollIn);
+    }
+
+    [Theory]
+    [InlineData("the timer was set again", 1)]
+    [InlineData("polling has stopped", 0)]
+    public async Task ATimerCallThatComesAfter_SendsNothing(string after, int requests)
+    {
+        // A real timer calls from another thread, and that call can be on its way by then.
+        var clock = new FakeClock();
+        var api = new FakeApi();
+        using var service = new UsageService(api, new FakeNetwork { IsAvailable = true }, clock);
+        service.StartPolling(Org);
+        var late = clock.Callback;
+
+        if (after == "the timer was set again")
+        {
+            service.HandleResume();
+        }
+        else
+        {
+            service.StopPolling();
+        }
+        late();
+        clock.Fire();
+        await service.WaitForRearmAfterFireAsync();
+
+        Assert.Equal(requests, api.UsageCallCount);
+    }
+
+    [Theory]
     [InlineData("opening the panel")]
     [InlineData("Retry Now")]
     [InlineData("an address change")]
@@ -2450,21 +2542,28 @@ internal sealed class FakeNetwork : INetworkAvailability
 
 internal sealed class FakeClock : ISchedulerClock
 {
-    private DateTimeOffset _now = new(2026, 6, 19, 12, 0, 0, TimeSpan.Zero);
+    private DateTimeOffset _started = new(2026, 6, 19, 12, 0, 0, TimeSpan.Zero);
     private Action? _pending;
 
-    public DateTimeOffset Now => _now;
+    public DateTimeOffset Now => _started + Uptime;
+    public TimeSpan Uptime { get; private set; } = TimeSpan.FromHours(1);
     public bool IsArmed => _pending is not null;
 
-    /// When the timer was last set for.
-    public DateTimeOffset Due { get; private set; }
+    /// What the timer will call.
+    public Action Callback => _pending ?? throw new InvalidOperationException("The timer is not set.");
 
-    public void Advance(TimeSpan by) => _now = _now.Add(by);
+    /// When the timer was last set for, by <see cref="Uptime"/>. A real timer does not go by the PC's clock.
+    public TimeSpan Due { get; private set; }
+
+    public void Advance(TimeSpan by) => Uptime += by;
+
+    /// Windows, or the user, sets the PC's clock. No time passes.
+    public void SetPcClock(TimeSpan by) => _started += by;
 
     public void Arm(TimeSpan delay, Action onFire)
     {
         _pending = onFire;
-        Due = _now + delay;
+        Due = Uptime + delay;
     }
 
     public void Disarm() => _pending = null;

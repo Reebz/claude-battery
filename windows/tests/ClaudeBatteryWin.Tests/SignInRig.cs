@@ -297,12 +297,15 @@ internal sealed class SignInRig
     public bool IsPollScheduled => _clock.IsArmed;
 
     /// How long until the poll the timer is set for.
-    public TimeSpan NextPollIn => _clock.Due - _clock.Now;
+    public TimeSpan NextPollIn => _clock.Due - _clock.Uptime;
+
+    /// Windows, or the user, sets the PC's clock. No time passes.
+    public void SetPcClock(TimeSpan by) => _clock.SetPcClock(by);
 
     /// Lets time pass, and runs every poll that comes due with everything it leads to.
     public async Task LetPassAsync(TimeSpan time)
     {
-        var end = _clock.Now + time;
+        var end = _clock.Uptime + time;
         while (_clock.IsArmed && _clock.Due <= end)
         {
             _clock.Advance(NextPollIn);
@@ -310,7 +313,7 @@ internal sealed class SignInRig
             await Usage.WaitForRearmAfterFireAsync();
             await _afterPoll;
         }
-        _clock.Advance(end - _clock.Now);
+        _clock.Advance(end - _clock.Uptime);
     }
 
     /// The poll the timer is set for, which sets it again unless polling stops, and everything it leads to.

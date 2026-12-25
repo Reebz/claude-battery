@@ -250,6 +250,8 @@ public class PollingSuspendTests
     {
         public DateTimeOffset Now { get; set; } = new(2026, 9, 14, 12, 0, 0, TimeSpan.Zero);
 
+        public TimeSpan Uptime => TimeSpan.Zero;
+
         public void Arm(TimeSpan delay, Action callback) { }
 
         public void Disarm() { }

@@ -78,12 +78,19 @@ public sealed class UsageService : IDisposable
     /// Polls in a row that were skipped because there was no network. Guarded by _gate.
     private int _skippedPolls;
 
-    /// When the timer will start the next poll. Null while it is not set: a poll is running, a sign-in
-    /// holds polling, the session has ended or there is no account. Guarded by _gate.
-    private DateTimeOffset? _nextPollAt;
+    /// When the timer will start the next poll, by <see cref="ISchedulerClock.Uptime"/>. Null while it is
+    /// not set: a poll is running, a sign-in holds polling, the session has ended or there is no account.
+    /// Guarded by _gate.
+    private TimeSpan? _nextPollAt;
 
-    /// When the last usage request went out. Guarded by _gate.
-    private DateTimeOffset _lastRequestAt;
+    /// Goes up whenever the timer is set or stopped. A real timer calls from another thread, so its call can
+    /// still come after that. It brings the number the timer was set under, and does nothing when that is an
+    /// old one. Guarded by _gate.
+    private int _timerNumber;
+
+    /// When the last usage request went out, by <see cref="ISchedulerClock.Uptime"/>. Null before the first.
+    /// Guarded by _gate.
+    private TimeSpan? _lastRequestAt;
 
     /// What claude.ai last answered about the prepaid balance of the account being polled. Guarded by _gate.
     private Credits? _balance;
@@ -465,7 +472,8 @@ public sealed class UsageService : IDisposable
     /// (the account-switch correctness model). The poll itself runs only through the scheduler
     /// (<see cref="OnTimerFired"/>), so there is no inline background poll racing an explicit one.
     /// </summary>
-    private void RestartPolling()
+    /// <param name="sinceLastRequest">How long after the last request this one may go out at the earliest.</param>
+    private void RestartPolling(TimeSpan sinceLastRequest = default)
     {
         lock (_gate)
         {
@@ -476,7 +484,7 @@ public sealed class UsageService : IDisposable
         }
         // Immediate first poll = a zero-delay scheduler fire (real timer fires near-instantly; the
         // test scheduler stores the callback for deterministic, explicit firing).
-        ArmFirst();
+        ArmFirst(sinceLastRequest);
     }
 
     private async Task ChainAsync(Task previous, CancellationToken token)
@@ -487,25 +495,35 @@ public sealed class UsageService : IDisposable
         await PollUsageAsync(token).ConfigureAwait(false);
     }
 
-    private void ArmFirst()
+    private void ArmFirst(TimeSpan sinceLastRequest)
     {
         lock (_gate)
         {
             if (_disposed) return;
-            SetTimer(TimeSpan.Zero);
+            SetTimer(WaitAfterLastRequest(sinceLastRequest));
         }
+    }
+
+    /// What is left until this much time has passed since the last request. MUST be called inside the _gate
+    /// lock.
+    private TimeSpan WaitAfterLastRequest(TimeSpan least)
+    {
+        var left = _lastRequestAt + least - _clock.Uptime;
+        return left > TimeSpan.Zero ? left.Value : TimeSpan.Zero;
     }
 
     /// Set the one timer, in place of whatever it was set for. MUST be called inside the _gate lock, like
     /// <see cref="ClearTimer"/>.
     private void SetTimer(TimeSpan delay)
     {
-        _nextPollAt = _clock.Now + delay;
-        _clock.Arm(delay, OnTimerFired);
+        var number = ++_timerNumber;
+        _nextPollAt = _clock.Uptime + delay;
+        _clock.Arm(delay, () => OnTimerFired(number));
     }
 
     private void ClearTimer()
     {
+        _timerNumber++;
         _nextPollAt = null;
         _clock.Disarm();
     }
@@ -528,13 +546,13 @@ public sealed class UsageService : IDisposable
         }
     }
 
-    private void OnTimerFired()
+    private void OnTimerFired(int number)
     {
         Task previous;
         CancellationToken token;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || number != _timerNumber) return;
             _nextPollAt = null;
             previous = _currentPoll;
             token = _pollCts?.Token ?? CancellationToken.None;
@@ -625,7 +643,7 @@ public sealed class UsageService : IDisposable
                 tolerateNoNetwork = _firstPollAfterResume;
                 _firstPollAfterResume = false;
                 _skippedPolls = 0;
-                _lastRequestAt = _clock.Now;
+                _lastRequestAt = _clock.Uptime;
                 IsRequestRunning = true;
                 retryIsOffered = IsFailing;
             }
@@ -1082,29 +1100,32 @@ public sealed class UsageService : IDisposable
     {
         // Asked before the lock is taken: a poll starts its request inside it, and that can take seconds
         // where Windows first looks for a proxy. The panel has to open meanwhile.
-        if (IsRequestRunning) return;
+        if (IsRequestRunning || !IsFailing) return;
+
+        // Without a network nothing would be sent, and each try would write the same line to the log again.
+        if (!_network.IsAvailable) return;
 
         lock (_gate)
         {
             if (!IsFailing || _nextPollAt is not { } planned) return;
 
-            var now = _clock.Now;
-            var due = now + delay;
-            if (due < _lastRequestAt + sinceLastRequest) due = _lastRequestAt + sinceLastRequest;
-            if (due < planned) SetTimer(due - now);
+            var wait = WaitAfterLastRequest(sinceLastRequest);
+            if (wait < delay) wait = delay;
+            if (_clock.Uptime + wait < planned) SetTimer(wait);
         }
     }
 
     private void OnNetworkAvailabilityChanged(object? sender, EventArgs e)
     {
         // Coming back online: re-poll immediately rather than waiting out a long backoff window
-        // accrued from (now-resolved) hard failures. Skip when idle or auth-failed.
+        // accrued from (now-resolved) hard failures. Skip when idle or auth-failed. A connection that keeps
+        // dropping must not send a request each time it is back, so not right behind the last one.
         bool available = _network.IsAvailable;
         lock (_gate)
         {
             if (!available || _organizationId is null || AuthFailed) return;
         }
-        RestartPolling();
+        RestartPolling(sinceLastRequest: TimeSpan.FromSeconds(15));
     }
 
     public void Dispose()
@@ -1177,7 +1198,11 @@ public sealed class SystemNetworkAvailability : INetworkAvailability, IDisposabl
 /// </summary>
 public interface ISchedulerClock
 {
+    /// What the PC's clock says. It jumps when Windows or the user sets it.
     DateTimeOffset Now { get; }
+
+    /// How long the PC has been on. Waits go by this, because it only ever moves on.
+    TimeSpan Uptime { get; }
 
     /// Arm a single fire after <paramref name="delay"/>. Replaces any prior pending fire.
     void Arm(TimeSpan delay, Action onFire);
@@ -1196,6 +1221,8 @@ public sealed class SystemSchedulerClock : ISchedulerClock, IDisposable
     private System.Threading.Timer? _timer;
 
     public DateTimeOffset Now => DateTimeOffset.UtcNow;
+
+    public TimeSpan Uptime => TimeSpan.FromMilliseconds(Environment.TickCount64);
 
     public void Arm(TimeSpan delay, Action onFire)
     {
