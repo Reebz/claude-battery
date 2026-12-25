@@ -47,7 +47,7 @@ public sealed class ManualSignIn
     /// (the Mac <c>pendingManualSignIn</c>). Cleared on every fresh <see cref="SignInAsync"/> so a
     /// stale credential is never retained.
     /// </summary>
-    private (string SessionKey, string? CookieHeader, string Email, IReadOnlyList<Organization> Orgs, string? ResolvedEmail)? _pending;
+    private (string SessionKey, string? CookieHeader, IReadOnlyList<Organization> Orgs, EntryOwnerCheck Check)? _pending;
 
     public ManualSignIn(IClaudeApi api, AccountStore accountStore)
     {
@@ -229,35 +229,36 @@ public sealed class ManualSignIn
         }
 
         // Who the pasted session belongs to, for the label and to tell two people in one organization
-        // apart. Never fails the paste (R19). It can still throw on the caller's own cancel, and the
-        // jar holds the pasted credential at that point, so restore the active account's cookies first
-        // like every other early exit.
-        string? person;
+        // apart, and which stored entries it may be written on. The jar holds the pasted credential at
+        // that point, so restore the active account's cookies first like every other early exit.
+        EntryOwnerCheck check;
         try
         {
             // No User-Agent to give: the browser the header was copied from is not known here.
-            person = (await _api.GetSessionOwnerAsync(
-                parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken)
-                .ConfigureAwait(true)).Email;
+            check = await EntryOwnerCheck.RunAsync(
+                _api, _accountStore, orgs, parsed.SessionKey, parsed.CookieHeader, userAgent: null, cancellationToken)
+                .ConfigureAwait(true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             _accountStore.RestoreActiveCookies();
             throw;
         }
-        // The organization's address can label a row, but it never says who signed in, and the store
-        // tells people apart by the address it is given.
-        var resolvedEmail = person ?? AuthManager.ExtractEmail(orgs);
-        var email = person ?? $"Account {_accountStore.Accounts.Count + 1}";
+        catch (AccountPersistenceException)
+        {
+            _accountStore.RestoreActiveCookies();
+            DebugLog("Manual sign-in could not save whose entry an account is");
+            return ManualSignInResult.SaveFailed;
+        }
 
         // ONE org-selection rule, shared with the WebView path (AuthManager.SelectOrg); never blindly
-        // orgs[0]. The manual path ignores the carried account id and resolves the account by org id.
-        var selection = AuthManager.SelectOrg(orgs, _accountStore.Accounts);
+        // orgs[0].
+        var selection = AuthManager.SelectOrg(orgs, _accountStore.Accounts, check.Person);
 
         if (selection.Kind == OrgSelectionKind.AllAlreadyAdded)
         {
             // Nothing new to add: this paste is a repair of everything it can reach (R16).
-            return RepairAllStoredOrganizations(selection.Orgs!, parsed.SessionKey, parsed.CookieHeader, resolvedEmail);
+            return RepairAllStoredOrganizations(check, selection.Orgs!, parsed.SessionKey, parsed.CookieHeader);
         }
 
         if (selection.Kind == OrgSelectionKind.NeedsChoice)
@@ -265,16 +266,16 @@ public sealed class ManualSignIn
             // Stash the pasted credential for the pick and restore the active jar in the meantime, so
             // the active account's poll is undisturbed while the user chooses. CompleteWithChosenOrg
             // re-primes via UpsertAccount + SwitchTo once a choice is made.
-            _pending = (parsed.SessionKey, parsed.CookieHeader, email, orgs, resolvedEmail);
+            _pending = (parsed.SessionKey, parsed.CookieHeader, orgs, check);
             _accountStore.RestoreActiveCookies();
             return ManualSignInResult.NeedsOrgChoice(
-                selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, person));
+                selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person));
         }
 
         // Single organization: AddOrReactivate re-primes the jar to the chosen account on success,
         // and restores the active account's cookies itself on every failure (limit reached, save
         // failed), so there is nothing to restore here.
-        return AddOrReactivate(selection.Org!, parsed.SessionKey, parsed.CookieHeader, email, orgs, resolvedEmail);
+        return AddOrReactivate(check, selection.Org!, parsed.SessionKey, parsed.CookieHeader, orgs);
     }
 
     /// <summary>
@@ -290,11 +291,12 @@ public sealed class ManualSignIn
         }
 
         _pending = null;
-        return AddOrReactivate(org, ctx.SessionKey, ctx.CookieHeader, ctx.Email, ctx.Orgs, ctx.ResolvedEmail);
+        return AddOrReactivate(ctx.Check, org, ctx.SessionKey, ctx.CookieHeader, ctx.Orgs);
     }
 
     /// <summary>
-    /// Repairs every stored organization this paste can reach, when it offered nothing new to add.
+    /// Repairs every stored organization of this person the paste can reach, when it offered nothing new
+    /// to add.
     ///
     /// The active account is deliberately left where it is. A paste is a repair, not a request to
     /// move: the user is looking at one account and must not find themselves on another because they
@@ -308,13 +310,14 @@ public sealed class ManualSignIn
     /// on the viewed account's own cookies and never on the pasted ones (R22, R24).
     /// </summary>
     private ManualSignInResult RepairAllStoredOrganizations(
-        IReadOnlyList<Organization> orgs, string sessionKey, string? cookieHeader, string? resolvedEmail)
+        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, string sessionKey, string? cookieHeader)
     {
-        var toRefresh = AuthManager.MatchedAccounts(orgs, _accountStore.Accounts);
+        var toRefresh = check.EntriesToRepair();
         if (toRefresh.Count == 0)
         {
+            // Nobody can say whose any of them is.
             _accountStore.RestoreActiveCookies();
-            return ManualSignInResult.AccountLimitReached;
+            return ManualSignInResult.ConnectionError;
         }
 
         var refreshedIds = new List<Guid>();
@@ -325,7 +328,7 @@ public sealed class ManualSignIn
                 // No UA (userAgent: null): a pasted header comes from the user's own browser, whose UA
                 // this app never sees, and a new pasted account stores none either. Null keeps the
                 // stored UA rather than wiping it.
-                _accountStore.RepairFromSignIn(account, orgs, sessionKey, cookieHeader, userAgent: null, resolvedEmail);
+                _accountStore.RepairFromSignIn(account, orgs, sessionKey, cookieHeader, userAgent: null, check.Person);
                 refreshedIds.Add(account.Id);
             }
         }
@@ -347,8 +350,8 @@ public sealed class ManualSignIn
     }
 
     private ManualSignInResult AddOrReactivate(
-        Organization org, string sessionKey, string? cookieHeader, string email,
-        IReadOnlyList<Organization> orgs, string? resolvedEmail)
+        EntryOwnerCheck check, Organization org, string sessionKey, string? cookieHeader,
+        IReadOnlyList<Organization> orgs)
     {
         // UpsertAccount adds a new account OR updates this person's entry in place (the corrected Mac
         // re-auth path); it primes the jar + bumps the generation when the account becomes/stays
@@ -356,7 +359,9 @@ public sealed class ManualSignIn
         // changed).
         var account = new Account
         {
-            Email = email,
+            // Only the person's own address: the store tells people apart by it. The organization's is the
+            // same for everybody in it.
+            Email = check.Person ?? $"Account {_accountStore.Accounts.Count + 1}",
             SessionKey = sessionKey,
             OrganizationId = org.Uuid,
             OrganizationName = org.DisplayName,
@@ -373,7 +378,7 @@ public sealed class ManualSignIn
         var repaired = 0;
         try
         {
-            var saved = _accountStore.UpsertAccount(account);
+            var saved = check.Save(account);
             if (saved.Outcome is UpsertOutcome.LimitReached or UpsertOutcome.CannotChoose)
             {
                 // Nothing was stored, but the jar may still hold the pasted credential from discovery
@@ -397,16 +402,13 @@ public sealed class ManualSignIn
             // Refresh the stored plan from this paste's organizations response, the same way the
             // sign-in window does (R9, R56).
             _accountStore.UpdatePlan(resolved.Id, org.RateLimitTier, org.Capabilities, org.BillingType);
-            AuthManager.RepairPlaceholderEmail(_accountStore, resolved, resolvedEmail);
 
-            // The same credentials revive every other stored organization they can reach, before the
-            // switch below, so the switch stays the last thing to touch the jar (R16).
-            foreach (var sibling in AuthManager.MatchedAccounts(orgs, _accountStore.Accounts)
-                         .Where(a => a.OrganizationId != org.Uuid)
-                         .ToList())
+            // The same credentials revive every other stored organization of this person they can reach,
+            // before the switch below, so the switch stays the last thing to touch the jar (R16).
+            foreach (var sibling in check.EntriesToRepair().Where(a => a.Id != resolved.Id))
             {
                 // No UA for a paste, as in RepairAllStoredOrganizations: the stored one is kept.
-                _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, cookieHeader, userAgent: null, resolvedEmail);
+                _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, cookieHeader, userAgent: null, check.Person);
                 repaired++;
             }
 
@@ -429,9 +431,6 @@ public sealed class ManualSignIn
         DebugLog("Manual sign-in added/reactivated an account");
         return ManualSignInResult.Success(resolved.DisplayName, repaired);
     }
-
-    // Email extraction is the shared AuthManager.ExtractEmail (called above); the previously
-    // duplicated copy here was removed (R9) so the WebView and manual-paste paths cannot diverge.
 
     [Conditional("DEBUG")]
     private static void DebugLog(string message) => Debug.WriteLine($"[ManualSignIn] {message}");

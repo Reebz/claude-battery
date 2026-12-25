@@ -1018,14 +1018,16 @@ public class UsageServiceTests
         Assert.Empty(persisted);
     }
 
-    [Fact]
-    public async Task SwitchAccount_PairsTheNewOrgWithTheNewAccount()
+    [Theory]
+    [InlineData("org-456")]
+    [InlineData(Org)] // two people can be stored in one organization, and its id is the same for both
+    public async Task SwitchAccount_PairsTheNewOrgWithTheNewAccount(string newOrg)
     {
         var clock = new FakeClock();
         var net = new FakeNetwork { IsAvailable = true };
         var api = new FakeApi();
         var first = AccountFor(Org);
-        var second = AccountFor("org-456");
+        var second = AccountFor(newOrg);
         var active = first;
         var persisted = new List<(Guid Id, RatioMeasurement Measurement)>();
 

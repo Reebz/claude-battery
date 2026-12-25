@@ -195,6 +195,58 @@ public sealed class AccountStoreTests : IDisposable
         Assert.Equal(10, Directory.GetFiles(_secretsDir).Length);
     }
 
+    // ---- claude.ai has said whose session an entry holds ----
+
+    [Fact]
+    public void NameSessionOwner_WritesTheAddressOnEveryEntryThatHoldsTheSession()
+    {
+        var store = NewStore(new CookieContainer());
+        store.UpsertAccount(EntryOf("Account 1", "org-A", "sk-1"));
+        store.UpsertAccount(EntryOf("wrong@example.com", "org-B", "sk-1"));
+        store.UpsertAccount(EntryOf("Account 3", "org-C", "sk-2"));
+
+        store.NameSessionOwner("sk-1", "alice@example.com");
+
+        var expected = new[]
+        {
+            "org-A: alice@example.com with sk-1", "org-B: alice@example.com with sk-1", "org-C: Account 3 with sk-2",
+        };
+        Assert.Equal(expected, Entries(store));
+        Assert.Equal(expected, Entries(NewStore(new CookieContainer()))); // and after a restart
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NameSessionOwner_WhenThePersonHasAnEntryThereAlready_LeavesThatOneWithTheCheckedSession(
+        bool duplicateIsActive)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(EntryOf("cat@example.com", "org-A", "sk-CAT"));
+        var own = store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-UNCHECKED") with { UserAgent = "UA/Old" }).EntryId;
+        var duplicate = store.UpsertAccount(
+            EntryOf("wrong@example.com", "org-A", "sk-CHECKED") with { UserAgent = "UA/New", Nickname = "Work" }).EntryId;
+        store.SwitchTo(duplicateIsActive ? duplicate : own);
+        var changes = 0;
+        store.ActiveAccountChanged += () => changes++;
+
+        store.NameSessionOwner("sk-CHECKED", "alice@example.com");
+
+        var expected = new[] { "org-A: cat@example.com with sk-CAT", "org-A: alice@example.com with sk-CHECKED" };
+        Assert.Equal(expected, Entries(store));
+        var entry = store.Accounts[1];
+        Assert.Equal((own, "Work", "UA/New"), (entry.Id, entry.Nickname, entry.UserAgent));
+
+        // The user stays on that account, and polling goes on with the session just checked.
+        Assert.Equal(own, store.ActiveAccountId);
+        Assert.Equal(1, changes);
+        Assert.Equal("cl-sk-CHECKED", jar.GetCookies(ClaudeUri)["cf_clearance"]!.Value);
+
+        Assert.False(File.Exists(new SecretStore(_secretsDir).BlobPath(duplicate)));
+        Assert.Equal(expected, Entries(NewStore(new CookieContainer()))); // and after a restart
+    }
+
     // ---- a bare-key paste keeps the stored cookie header (R18) ----
 
     [Theory]
@@ -204,6 +256,8 @@ public sealed class AccountStoreTests : IDisposable
     [InlineData("__cf_bm=cf;sessionKey=old", "new", "__cf_bm=cf; sessionKey=new")]
     [InlineData("sessionKeyBackup=keepme; sessionKey=old", "new", "sessionKeyBackup=keepme; sessionKey=new")]
     [InlineData("sessionKey=old==; __cf_bm=a=b", "new==", "sessionKey=new==; __cf_bm=a=b")]
+    [InlineData("sessionKeyV3=old; sessionKey=old; sessionKeyV2=old; sessionKeyV3LC=1; cf_clearance=cl", "new",
+                "sessionKey=new; sessionKeyV3LC=1; cf_clearance=cl")]
     public void HeaderReplacingSessionKey_SwapsTheKeyAndKeepsEverythingElse(string header, string key, string expected) =>
         Assert.Equal(expected, AccountStore.HeaderReplacingSessionKey(header, key));
 

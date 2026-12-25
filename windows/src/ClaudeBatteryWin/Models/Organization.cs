@@ -8,9 +8,10 @@ namespace ClaudeBatteryWin.Models;
 /// hardcode <c>orgs[0]</c> (the Mac multi-org 100%/100% bug): one org auto-selects, multiple
 /// present a picker.
 ///
-/// The JSON uses snake_case for <c>billing_type</c>, <c>email_address</c> and
-/// <c>rate_limit_tier</c>; the transport (U7) maps those, so the property names here are the C#
-/// canonical form.
+/// The JSON uses snake_case for <c>billing_type</c> and <c>rate_limit_tier</c>; the transport (U7) maps
+/// those, so the property names here are the C# canonical form. It also has an <c>email_address</c>,
+/// which is left out on purpose: everybody in the organization shares it, so it says nothing about who
+/// signed in.
 ///
 /// Every optional field is read through <see cref="TolerantJsonConverter{T}"/>: a field that arrives
 /// in an unexpected shape reads as absent instead of failing the whole response and turning a
@@ -28,10 +29,6 @@ public sealed record Organization
     /// JSON key <c>billing_type</c>.
     [JsonConverter(typeof(TolerantJsonConverter<string>))]
     public string? BillingType { get; init; }
-
-    /// JSON key <c>email_address</c>.
-    [JsonConverter(typeof(TolerantJsonConverter<string>))]
-    public string? EmailAddress { get; init; }
 
     /// <summary>
     /// JSON key <c>rate_limit_tier</c>. Which plan this organization is on, which is what makes the

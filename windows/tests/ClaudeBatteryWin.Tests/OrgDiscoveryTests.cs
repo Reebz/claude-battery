@@ -53,8 +53,7 @@ public sealed class OrgDiscoveryTests : IDisposable
         return (manager, web, picker, store);
     }
 
-    private static Organization Org(string uuid, string? name = null, string? email = null) =>
-        new() { Uuid = uuid, Name = name, EmailAddress = email };
+    private static Organization Org(string uuid, string? name = null) => new() { Uuid = uuid, Name = name };
 
     private static CapturedCookie[] SessionCookies() => new[]
     {
@@ -67,7 +66,7 @@ public sealed class OrgDiscoveryTests : IDisposable
     [Fact]
     public void SelectOrg_SingleOrg_TakesIt()
     {
-        var result = AuthManager.SelectOrg(new[] { Org("only") }, Array.Empty<Account>());
+        var result = AuthManager.SelectOrg(new[] { Org("only") }, Array.Empty<Account>(), person: null);
         Assert.Equal(OrgSelectionKind.Single, result.Kind);
         Assert.Equal("only", result.Org!.Uuid);
     }
@@ -75,7 +74,7 @@ public sealed class OrgDiscoveryTests : IDisposable
     [Fact]
     public void SelectOrg_MultiOrg_NoExistingMatch_NeedsChoice()
     {
-        var result = AuthManager.SelectOrg(new[] { Org("a"), Org("b") }, Array.Empty<Account>());
+        var result = AuthManager.SelectOrg(new[] { Org("a"), Org("b") }, Array.Empty<Account>(), person: null);
         Assert.Equal(OrgSelectionKind.NeedsChoice, result.Kind);
         Assert.Equal(2, result.Orgs!.Count);
     }
@@ -86,7 +85,7 @@ public sealed class OrgDiscoveryTests : IDisposable
         // Covers R17: silently reusing the stored organization is exactly what made a second
         // organization of the same login impossible to add.
         var existing = new Account { Email = "e@x.com", SessionKey = "old", OrganizationId = "b" };
-        var result = AuthManager.SelectOrg(new[] { Org("a"), Org("b") }, new[] { existing });
+        var result = AuthManager.SelectOrg(new[] { Org("a"), Org("b") }, new[] { existing }, person: null);
 
         Assert.Equal(OrgSelectionKind.NeedsChoice, result.Kind);
         Assert.Equal(new[] { "a", "b" }, result.Orgs!.Select(o => o.Uuid).ToArray());
@@ -101,7 +100,7 @@ public sealed class OrgDiscoveryTests : IDisposable
             new Account { Email = "e@x.com", SessionKey = "old", OrganizationId = "b" },
         };
 
-        var result = AuthManager.SelectOrg(new[] { Org("a"), Org("b") }, accounts);
+        var result = AuthManager.SelectOrg(new[] { Org("a"), Org("b") }, accounts, person: null);
 
         Assert.Equal(OrgSelectionKind.AllAlreadyAdded, result.Kind);
         Assert.Equal(new[] { "a", "b" }, result.Orgs!.Select(o => o.Uuid).ToArray()); // order preserved
@@ -112,7 +111,11 @@ public sealed class OrgDiscoveryTests : IDisposable
     [Fact]
     public async Task SingleOrg_AutoSelects_NoPicker()
     {
-        var api = new FakeClaudeApi { Orgs = new[] { Org("solo", email: "user@x.com") } };
+        var api = new FakeClaudeApi
+        {
+            Orgs = new[] { Org("solo") },
+            Person = new SessionOwner(SessionOwnerKind.Named, "user@x.com"),
+        };
         var (manager, web, picker, store) = NewManager(api);
 
         manager.PresentLogin();
@@ -170,7 +173,7 @@ public sealed class OrgDiscoveryTests : IDisposable
     public async Task ReAuth_ForExistingOrg_UpdatesInPlace_NoDuplicate()
     {
         // Seed an existing account for org "team" via a first login.
-        var api = new FakeClaudeApi { Orgs = new[] { Org("team", email: "old@x.com") } };
+        var api = new FakeClaudeApi { Orgs = new[] { Org("team") } };
         var (manager, web, _, store) = NewManager(api);
         manager.PresentLogin();
         web.RaiseCookiesObserved(new[]
@@ -435,7 +438,7 @@ public sealed class OrgDiscoveryTests : IDisposable
         // Before the commit tail was guarded, this faulted the un-awaited discovery task and left
         // the signing-in overlay up until the inactivity timeout with no error at all.
         File.WriteAllText(Path.Combine(_root, "secrets"), "not a directory");
-        var api = new FakeClaudeApi { Orgs = new[] { Org("solo", email: "user@x.com") } };
+        var api = new FakeClaudeApi { Orgs = new[] { Org("solo") } };
         var (manager, web, _, store) = NewManager(api);
 
         manager.PresentLogin();

@@ -22,8 +22,10 @@ public enum UpsertOutcome
     /// A new entry would exceed <see cref="AccountStore.MaxAccounts"/>. Nothing was written.
     LimitReached,
 
-    /// Nobody was named and several people are stored in the organization. Nothing was written,
-    /// because picking one of them could end somebody else's session here.
+    /// It is not known whose entry this would change: nobody was named and several people are stored in
+    /// the organization, or claude.ai did not say whose the entry there is
+    /// (<see cref="EntryOwnerCheck"/>). Nothing was written, because it could end somebody else's
+    /// session here.
     CannotChoose,
 }
 
@@ -414,6 +416,7 @@ public sealed class AccountStore
     /// name from this response's entry for it (R9, R20), and a real address in place of an "Account N"
     /// placeholder (R21). The one repair write shared by the sign-in window's repair-all and sibling
     /// paths and the manual paste's; the callers differ only in the cookie header and UA they pass.
+    /// Which accounts may be written is for <see cref="EntryOwnerCheck.EntriesToRepair"/> to say.
     /// </summary>
     /// <param name="orgs">The organizations response; the account's own entry is looked up by id.</param>
     /// <param name="userAgent">
@@ -447,6 +450,9 @@ public sealed class AccountStore
     /// Pairs are split on a bare semicolon, since a semicolon with no trailing space is valid and
     /// must not swallow the pair after it, and a value containing "=" is never re-split. A header
     /// with no session key at all gets one appended.
+    ///
+    /// <c>sessionKeyV2</c> and <c>sessionKeyV3</c> hold the old key too, so they are dropped. Kept,
+    /// they would ask claude.ai for the old session beside the new one.
     /// </summary>
     internal static string HeaderReplacingSessionKey(string header, string sessionKey)
     {
@@ -455,7 +461,9 @@ public sealed class AccountStore
         var pairs = header
             .Split(';')
             .Select(p => p.Trim())
-            .Where(p => p.Length > 0)
+            .Where(p => p.Length > 0
+                && !p.StartsWith("sessionKeyV2=", StringComparison.Ordinal)
+                && !p.StartsWith("sessionKeyV3=", StringComparison.Ordinal))
             .ToList();
 
         var replaced = false;
@@ -493,6 +501,42 @@ public sealed class AccountStore
 
         _accounts[index] = _accounts[index] with { Email = email };
         PersistMetadata();
+    }
+
+    /// <summary>
+    /// Writes the address claude.ai gave for a session on every entry that holds it, whatever the label
+    /// said before. An entry that was given another session since claude.ai was asked no longer holds
+    /// this one, so a late answer cannot rename it.
+    ///
+    /// A person has one entry for each organization. When they have one there already, it takes over the
+    /// session just checked and the duplicate is removed.
+    /// </summary>
+    /// <exception cref="AccountPersistenceException">The session could not be saved on the entry that
+    /// takes it over. Both entries are as they were.</exception>
+    public void NameSessionOwner(string sessionKey, string email)
+    {
+        var misnamed = _accounts
+            .Where(a => a.SessionKey == sessionKey && AccountOwner.Compare(a, email) != OwnerMatch.Same)
+            .ToList();
+        foreach (var entry in misnamed)
+        {
+            var own = _accounts.FirstOrDefault(a => a.OrganizationId == entry.OrganizationId
+                && AccountOwner.Compare(a, email) == OwnerMatch.Same);
+            if (own is null)
+            {
+                UpdateEmail(entry.Id, email);
+                continue;
+            }
+
+            UpdateSession(own.Id, entry.SessionKey, entry.AllCookieHeader, entry.UserAgent);
+            var index = _accounts.FindIndex(a => a.Id == own.Id);
+            _accounts[index] = CarryOver(from: entry, onto: _accounts[index]);
+            if (_activeAccountId == entry.Id)
+            {
+                SwitchTo(own.Id); // the user stays on this account, not on the first one in the list
+            }
+            RemoveAccount(entry.Id);
+        }
     }
 
     /// <summary>

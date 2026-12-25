@@ -311,21 +311,6 @@ public sealed class AuthManagerTests : IDisposable
         Assert.False(AuthManager.ShouldAllow("https://evil-claude.ai/"));
     }
 
-    [Fact]
-    public void ExtractEmail_PrefersFirstNonEmptyOrgEmail_SharedByBothPaths()
-    {
-        // R9: the WebView and manual-paste paths share AuthManager.ExtractEmail (no duplicate). It
-        // returns the first non-empty org email, or null when none carries one.
-        Assert.Equal("b@x.com", AuthManager.ExtractEmail(new[]
-        {
-            Org("org-1", email: null),
-            Org("org-2", email: "b@x.com"),
-            Org("org-3", email: "c@x.com"),
-        }));
-        Assert.Null(AuthManager.ExtractEmail(new[] { Org("o1", email: null), Org("o2", email: "") }));
-        Assert.Null(AuthManager.ExtractEmail(Array.Empty<Organization>()));
-    }
-
     // ---- localized Google accounts host match parity (U7 / R13) --------------------------------
 
     [Fact]
@@ -545,8 +530,7 @@ public sealed class AuthManagerTests : IDisposable
             IsHttpOnly = isHttpOnly,
         };
 
-    internal static Organization Org(string uuid, string? name = null, string? email = null) =>
-        new() { Uuid = uuid, Name = name, EmailAddress = email };
+    internal static Organization Org(string uuid, string? name = null) => new() { Uuid = uuid, Name = name };
 }
 
 // ================================================================================================
@@ -750,8 +734,17 @@ internal sealed class FakeClaudeApi : IClaudeApi
         return Task.FromResult(Person);
     }
 
-    /// Every stored session has ended, which is what lets a sign-in repair its entry.
+    /// Every stored session has ended, which is what lets a sign-in repair its entry. A test that holds
+    /// the answers back replaces this.
+    public Task<SessionOwner> StoredSession { get; set; } = Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+
+    public List<string> StoredSessionsAsked { get; } = new();
+
     public Task<SessionOwner> GetStoredSessionOwnerAsync(
         string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
-        CancellationToken cancellationToken) => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+        CancellationToken cancellationToken)
+    {
+        StoredSessionsAsked.Add(sessionKey);
+        return StoredSession;
+    }
 }

@@ -384,20 +384,25 @@ public sealed class AuthManager
 
     /// <summary>
     /// Pure org-selection rule (pattern #6: never blindly take <c>orgs[0]</c>) shared by the WebView
-    /// and manual-paste paths. Single org → take it; else if an existing account's org is in the list
-    /// → auto-select that match (re-auth in place); else the caller must show a picker. Ported from
+    /// and manual-paste paths. Single org → take it; else if every org in the list is already stored
+    /// for <paramref name="person"/> → repair them all; else the caller must show a picker. Ported from
     /// the Mac <c>selectOrg</c>.
     /// </summary>
-    public static OrgSelection SelectOrg(IReadOnlyList<Organization> orgs, IReadOnlyList<Account> accounts)
+    /// <param name="person">The address of the person signing in, or null when nobody was named.</param>
+    public static OrgSelection SelectOrg(
+        IReadOnlyList<Organization> orgs, IReadOnlyList<Account> accounts, string? person)
     {
         if (orgs.Count == 1)
         {
             return OrgSelection.Single(orgs[0]);
         }
 
-        var unadded = orgs.Where(o => accounts.All(a => a.OrganizationId != o.Uuid)).ToList();
+        // One that only somebody else is stored in is not added yet: this person gets their own entry.
+        var unadded = orgs
+            .Where(o => AccountOwner.FindEntry(accounts, o.Uuid, person, out var cannotChoose) is null && !cannotChoose)
+            .ToList();
 
-        // Nothing left to choose: every organization in the response is already stored, so this
+        // Nothing left to choose: this person has every organization in the response already, so this
         // sign-in is a repair of all of them.
         if (unadded.Count == 0)
         {
@@ -439,10 +444,6 @@ public sealed class AuthManager
     /// added it first. Overwriting a real address on a later sign-in would rename someone else's
     /// row out from under them. A user-chosen nickname is untouched either way.
     /// </summary>
-    private void RepairPlaceholderEmail(Account account, string? email) =>
-        RepairPlaceholderEmail(_accountStore, account, email);
-
-    /// <inheritdoc cref="RepairPlaceholderEmail(Account, string?)"/>
     public static void RepairPlaceholderEmail(AccountStore store, Account account, string? email)
     {
         if (email is null || IsPlaceholderEmail(email) || !IsPlaceholderEmail(account.Email))
@@ -454,21 +455,21 @@ public sealed class AuthManager
     }
 
     /// <summary>
-    /// Revive every other stored organization that this login can reach, and return how many were
-    /// touched (R16). The organization just signed in to is written by the caller, so it is excluded.
+    /// Revive every other stored organization of this person that this login can reach, and return how
+    /// many were touched (R16). The entry just signed in to is written by the caller, so it is excluded.
     /// </summary>
     private int RefreshSiblings(
-        IReadOnlyList<Organization> orgs, string chosenOrgId, string sessionKey, string? resolvedEmail)
+        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, Guid savedEntryId, string sessionKey)
     {
-        var siblings = MatchedAccounts(orgs, _accountStore.Accounts)
-            .Where(a => a.OrganizationId != chosenOrgId)
+        var siblings = check.EntriesToRepair()
+            .Where(a => a.Id != savedEntryId)
             .ToList();
 
         foreach (var sibling in siblings)
         {
             // The captured WebView2 UA rides with the fresh cookies it was issued under, so the next
             // launch or switch to this sibling does not poll them with a stale UA (U1/U2).
-            _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, resolvedEmail);
+            _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, check.Person);
         }
 
         return siblings.Count;
@@ -480,22 +481,27 @@ public sealed class AuthManager
     /// live cookie jar.
     /// </summary>
     private void RepairAllStoredOrganizations(
-        IReadOnlyList<Organization> orgs, string sessionKey, string? resolvedEmail)
+        EntryOwnerCheck check, IReadOnlyList<Organization> orgs, string sessionKey)
     {
-        var target = MatchedAccount(orgs);
+        var repaired = check.EntriesToRepair();
+
+        // Which of them to end up on. The active account wins when it is one of them: only its write
+        // re-primes the live cookie jar, so switching anywhere else would leave the session that is
+        // actually polling on stale cookies.
+        var target = repaired.FirstOrDefault(a => a.Id == _accountStore.ActiveAccountId) ?? repaired.FirstOrDefault();
         if (target is null)
         {
-            HandleOrgDiscoveryFailure("Account limit reached.");
+            // Nobody can say whose any of them is.
+            HandleOrgDiscoveryFailure("Connection error. Please try again.");
             return;
         }
 
-        var repaired = MatchedAccounts(orgs, _accountStore.Accounts);
         foreach (var account in repaired)
         {
             // Persist the captured WebView2 UA with the fresh cookies (U1/U2). OnAuthSuccess swaps it
             // into the live transport, but the activation re-seed and every later launch read the
             // STORED UA: leaving it stale polled the new cf_clearance under the old UA and got a 403.
-            _accountStore.RepairFromSignIn(account, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, resolvedEmail);
+            _accountStore.RepairFromSignIn(account, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, check.Person);
         }
 
         if (target.Id != _accountStore.ActiveAccountId)
@@ -526,33 +532,6 @@ public sealed class AuthManager
 
         var count = siblingsRepaired + (signedInOrgRepaired ? 1 : 0);
         OnSignInConfirmation?.Invoke(RepairConfirmation(count, viewedAccountRepaired: true));
-    }
-
-    /// <summary>
-    /// Every stored account whose organization appears in this response, in stored order. This is
-    /// the repair set: one sign-in refreshes all of them (R16).
-    /// </summary>
-    public static IReadOnlyList<Account> MatchedAccounts(
-        IReadOnlyList<Organization> orgs, IReadOnlyList<Account> accounts)
-    {
-        var ids = orgs.Select(o => o.Uuid).ToHashSet(StringComparer.Ordinal);
-        return accounts.Where(a => ids.Contains(a.OrganizationId)).ToList();
-    }
-
-    /// <summary>
-    /// Which of the repaired accounts to end up on. The active account wins when its organization is
-    /// in the response: only the active account's write re-primes the live cookie jar, so switching
-    /// anywhere else would leave the session that is actually polling on stale cookies.
-    /// </summary>
-    private Account? MatchedAccount(IReadOnlyList<Organization> orgs)
-    {
-        var ids = orgs.Select(o => o.Uuid).ToHashSet(StringComparer.Ordinal);
-        var active = _accountStore.ActiveAccount;
-        if (active is not null && ids.Contains(active.OrganizationId))
-        {
-            return active;
-        }
-        return _accountStore.Accounts.FirstOrDefault(a => ids.Contains(a.OrganizationId));
     }
 
     /// <summary>
@@ -1294,27 +1273,21 @@ public sealed class AuthManager
             }
 
             // Asked once, for every outcome below, and before the picker: that can stay open for minutes
-            // while the session just accepted grows old.
-            var person = (await _api.GetSessionOwnerAsync(
-                sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true)).Email;
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
-            // The organization's address can label a row, but it never says who signed in.
-            var resolvedEmail = person ?? ExtractEmail(orgs);
+            // while the session just accepted grows old, and its marks depend on the answers.
+            var check = await EntryOwnerCheck.RunAsync(
+                _api, _accountStore, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
 
             Organization chosenOrg;
-            switch (SelectOrg(orgs, _accountStore.Accounts))
+            switch (SelectOrg(orgs, _accountStore.Accounts, check.Person))
             {
                 case { Kind: OrgSelectionKind.Single } single:
                     chosenOrg = single.Org!;
                     break;
 
                 case { Kind: OrgSelectionKind.AllAlreadyAdded } all:
-                    // Every organization in the response is already stored, so there is nothing to
+                    // This person already has every organization in the response, so there is nothing to
                     // choose: this sign-in repairs all of them at once (R16, F2).
-                    RepairAllStoredOrganizations(all.Orgs!, sessionKey, resolvedEmail);
+                    RepairAllStoredOrganizations(check, all.Orgs!, sessionKey);
                     return;
 
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
@@ -1333,7 +1306,7 @@ public sealed class AuthManager
                     {
                         picked = await _orgPicker.PickAsync(
                             choice.Orgs!,
-                            AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, person),
+                            AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person),
                             token).ConfigureAwait(true);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -1372,8 +1345,9 @@ public sealed class AuthManager
 
             var account = new Account
             {
-                // Only the person's own address: the store tells people apart by it.
-                Email = person ?? $"Account {_accountStore.Accounts.Count + 1}",
+                // Only the person's own address: the store tells people apart by it. The organization's is
+                // the same for everybody in it.
+                Email = check.Person ?? $"Account {_accountStore.Accounts.Count + 1}",
                 SessionKey = sessionKey,
                 OrganizationId = chosenOrg.Uuid,
                 // Kept so two organizations of one login can be told apart in every list (R20).
@@ -1396,10 +1370,11 @@ public sealed class AuthManager
             // succeeds (R58).
             // A secret-blob write failure throws AccountPersistenceException (caught below) with
             // nothing changed in the store.
-            var saved = _accountStore.UpsertAccount(account);
+            var saved = check.Save(account);
             if (saved.Outcome == UpsertOutcome.LimitReached)
             {
-                HandleOrgDiscoveryFailure("Account limit reached.");
+                HandleOrgDiscoveryFailure(
+                    $"You can have up to {AccountStore.MaxAccounts} accounts. Remove one first in Settings, then try again.");
                 return;
             }
             if (saved.Outcome == UpsertOutcome.CannotChoose)
@@ -1425,14 +1400,7 @@ public sealed class AuthManager
 
             // Every OTHER stored organization under this login is revived by the same credentials.
             // Done before the switch below, so the switch stays the last thing to touch the jar.
-            var siblings = RefreshSiblings(orgs, chosenOrg.Uuid, sessionKey, resolvedEmail);
-
-            // A row still carrying "Account N" gets the real address; a row that already has one
-            // keeps it (R21).
-            if (owning is not null)
-            {
-                RepairPlaceholderEmail(owning, resolvedEmail);
-            }
+            var siblings = RefreshSiblings(check, orgs, saved.EntryId, sessionKey);
 
             if (owning is not null && owning.Id != _accountStore.ActiveAccountId)
             {
@@ -1484,25 +1452,6 @@ public sealed class AuthManager
         LoginState = LoginState.ErrorWith(message);
     }
 
-    /// <summary>
-    /// Prefer the enriched org's <c>email_address</c>; fall back to the first non-empty one. Mirrors
-    /// the Mac <c>extractEmail</c> first pass (the raw-JSON fallback is unnecessary here since the
-    /// decoder already surfaces <c>EmailAddress</c>). Shared by the WebView (here) and manual-paste
-    /// (<see cref="ManualSignIn"/>) paths so the two cannot diverge again (they did once, issue #16).
-    /// </summary>
-    internal static string? ExtractEmail(IReadOnlyList<Organization> orgs)
-    {
-        foreach (var org in orgs)
-        {
-            if (!string.IsNullOrEmpty(org.EmailAddress))
-            {
-                return org.EmailAddress;
-            }
-        }
-
-        return null;
-    }
-
     [Conditional("DEBUG")]
     private static void DebugLog(string message) => Debug.WriteLine($"[AuthManager] {message}");
 }
@@ -1520,8 +1469,8 @@ public enum OrgSelectionKind
 {
     Single,
 
-    /// <summary>Every organization in the response already has a stored account: there is nothing to
-    /// choose, only accounts to repair.</summary>
+    /// <summary>This person already has an account for every organization in the response: there is
+    /// nothing to choose, only accounts to repair.</summary>
     AllAlreadyAdded,
 
     NeedsChoice

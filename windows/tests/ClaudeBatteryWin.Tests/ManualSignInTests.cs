@@ -56,6 +56,8 @@ public sealed class ManualSignInTests : IDisposable
         public IReadOnlyList<Organization> Orgs = Array.Empty<Organization>();
         public int? AuthFailStatus; // when set, GetOrganizationsAsync throws ClaudeAuthException
         public bool Throw;          // when set, GetOrganizationsAsync throws a transport error
+        public SessionOwner Person = new(SessionOwnerKind.Refused); // whose session was pasted
+        public SessionOwner StoredPerson = new(SessionOwnerKind.Refused); // whose session every stored entry holds
         public Exception? OrganizationsThrows; // when set, GetOrganizationsAsync throws exactly this
 
         // When set, the account-email lookup cancels this source and then honours the token, the way
@@ -67,7 +69,7 @@ public sealed class ManualSignInTests : IDisposable
         public CookieContainer? JarToObserve;
         public string? SessionKeySeenAtDiscovery;
 
-        // When set, the org fetch completes on a thread-pool thread (like the real transport after a
+        // When set, every request completes on a thread-pool thread (like the real transport after a
         // network round trip) instead of synchronously via Task.FromResult, so a test can prove where
         // SignInAsync's continuation lands. A synchronously-completed fake never yields, so it cannot
         // tell ConfigureAwait(true) from ConfigureAwait(false).
@@ -87,13 +89,13 @@ public sealed class ManualSignInTests : IDisposable
                 CancelOnEmailLookup.Cancel();
                 cancellationToken.ThrowIfCancellationRequested();
             }
-            return Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+            return AnswerAsync(Person);
         }
 
         public Task<SessionOwner> GetStoredSessionOwnerAsync(
             string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
             CancellationToken cancellationToken)
-            => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+            => AnswerAsync(StoredPerson);
 
         public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
         {
@@ -114,19 +116,18 @@ public sealed class ManualSignInTests : IDisposable
             {
                 throw OrganizationsThrows;
             }
-            if (CompleteOffThread)
-            {
-                return CompleteOffThreadAsync();
-            }
-            return Task.FromResult(Orgs);
+            return AnswerAsync(Orgs);
         }
 
-        private async Task<IReadOnlyList<Organization>> CompleteOffThreadAsync()
+        private async Task<T> AnswerAsync<T>(T answer)
         {
-            // Task.Delay always goes async (timer), and ConfigureAwait(false) keeps the completion on
-            // the timer's pool thread rather than posting back to the test's context.
-            await Task.Delay(10).ConfigureAwait(false);
-            return Orgs;
+            if (CompleteOffThread)
+            {
+                // Task.Delay always goes async (timer), and ConfigureAwait(false) keeps the completion on
+                // the timer's pool thread rather than posting back to the test's context.
+                await Task.Delay(10).ConfigureAwait(false);
+            }
+            return answer;
         }
     }
 
@@ -170,8 +171,7 @@ public sealed class ManualSignInTests : IDisposable
         public void Dispose() => _queue.CompleteAdding();
     }
 
-    private static Organization Org(string uuid, string? name = null, string? email = null)
-        => new() { Uuid = uuid, Name = name, EmailAddress = email };
+    private static Organization Org(string uuid, string? name = null) => new() { Uuid = uuid, Name = name };
 
     // ---- pure parse / sanitize ----
 
@@ -248,7 +248,7 @@ public sealed class ManualSignInTests : IDisposable
     [Fact]
     public void SelectOrg_SingleOrg_TakesIt()
     {
-        var selection = AuthManager.SelectOrg(new[] { Org("o1") }, Array.Empty<Account>());
+        var selection = AuthManager.SelectOrg(new[] { Org("o1") }, Array.Empty<Account>(), person: null);
         Assert.Equal(OrgSelectionKind.Single, selection.Kind);
         Assert.Equal("o1", selection.Org!.Uuid);
     }
@@ -256,7 +256,7 @@ public sealed class ManualSignInTests : IDisposable
     [Fact]
     public void SelectOrg_MultiOrg_NoExistingMatch_NeedsChoice()
     {
-        var selection = AuthManager.SelectOrg(new[] { Org("o1"), Org("o2") }, Array.Empty<Account>());
+        var selection = AuthManager.SelectOrg(new[] { Org("o1"), Org("o2") }, Array.Empty<Account>(), person: null);
         Assert.Equal(OrgSelectionKind.NeedsChoice, selection.Kind);
         Assert.Equal(2, selection.Orgs!.Count);
     }
@@ -265,7 +265,7 @@ public sealed class ManualSignInTests : IDisposable
     public void SelectOrg_MultiOrg_OneStoredOneNot_StillNeedsChoice()
     {
         var existing = new Account { Email = "u@e.com", SessionKey = "sk", OrganizationId = "o2" };
-        var selection = AuthManager.SelectOrg(new[] { Org("o1"), Org("o2") }, new[] { existing });
+        var selection = AuthManager.SelectOrg(new[] { Org("o1"), Org("o2") }, new[] { existing }, person: null);
 
         // Never blindly orgs[0], and never a silent reuse of the one already stored (R17).
         Assert.Equal(OrgSelectionKind.NeedsChoice, selection.Kind);
@@ -290,7 +290,11 @@ public sealed class ManualSignInTests : IDisposable
     [Fact]
     public async Task SignIn_SingleOrg_AddsAccount_AndActivates()
     {
-        var api = new FakeApi { Orgs = new[] { Org("o1", name: "Acme", email: "u@acme.com") } };
+        var api = new FakeApi
+        {
+            Orgs = new[] { Org("o1", name: "Acme") },
+            Person = new SessionOwner(SessionOwnerKind.Named, "u@acme.com"),
+        };
         var jar = new CookieContainer();
         var store = NewStore(jar);
         var manual = new ManualSignIn(api, store);
@@ -389,7 +393,7 @@ public sealed class ManualSignInTests : IDisposable
         store.UpsertAccount(new Account { Email = "old@e.com", SessionKey = "sk-old", OrganizationId = "o1" });
         var originalId = store.Accounts[0].Id;
 
-        var api = new FakeApi { Orgs = new[] { Org("o1", "Acme", "new@acme.com") } };
+        var api = new FakeApi { Orgs = new[] { Org("o1", "Acme") } };
         var manual = new ManualSignIn(api, store);
 
         var result = await manual.SignInAsync("sessionKey=sk-new; __cf_bm=cf-new");
@@ -416,7 +420,7 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("sk-A", jar.GetCookies(new Uri("https://claude.ai"))["sessionKey"]!.Value);
 
         // Paste a DIFFERENT identity (B). Discovery must run with B's credential, not A's.
-        var api = new FakeApi { Orgs = new[] { Org("org-B", email: "b@x.com") }, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-B") }, JarToObserve = jar };
         var manual = new ManualSignIn(api, store);
 
         var result = await manual.SignInAsync("sessionKey=sk-B; __cf_bm=cfB");
@@ -467,7 +471,7 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Empty(store.Accounts);
 
         // A fresh sign-in for a single-org identity succeeds; the prior pending pick is not consulted.
-        api.Orgs = new[] { Org("solo", email: "u@solo.com") };
+        api.Orgs = new[] { Org("solo") };
         var second = await manual.SignInAsync("sessionKey=sk-2; __cf_bm=cf2");
         Assert.Equal(ManualSignInResult.ResultKind.Success, second.Kind);
         Assert.Single(store.Accounts);
@@ -497,7 +501,7 @@ public sealed class ManualSignInTests : IDisposable
     {
         // Occupy the secrets directory path with a FILE so the blob can never be written.
         File.WriteAllText(_secretsDir, "not a directory");
-        var api = new FakeApi { Orgs = new[] { Org("o1", email: "u@acme.com") } };
+        var api = new FakeApi { Orgs = new[] { Org("o1") } };
         var jar = new CookieContainer();
         var store = NewStore(jar);
         var manual = new ManualSignIn(api, store);
@@ -525,7 +529,7 @@ public sealed class ManualSignInTests : IDisposable
         var id = store.Accounts[0].Id;
 
         // Re-auth the same org by paste while A's blob is locked, so the re-auth's blob write fails.
-        var api = new FakeApi { Orgs = new[] { Org("org-A", email: "a@x.com") }, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-A") }, JarToObserve = jar };
         var manual = new ManualSignIn(api, store);
         ManualSignInResult result;
         using (new FileStream(new SecretStore(_secretsDir).BlobPath(id), FileMode.Open, FileAccess.Read, FileShare.None))
@@ -542,17 +546,50 @@ public sealed class ManualSignInTests : IDisposable
         Assert.Equal("cfA", jar.GetCookies(new Uri("https://claude.ai"))["__cf_bm"]!.Value);
     }
 
+    [Fact]
+    public async Task ASaveFailureWhileCheckingWhoseEntryItIs_ReturnsSaveFailed_RestoresActiveAccountJar()
+    {
+        // Claude says that "Account 2" is Alice's, who has an entry there already. The two become one,
+        // and that cannot be written.
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        SignInRig.StoreTogether(store, "org-1", ("alice@example.com", "sk-ALICE"), ("Account 2", "sk-ALICE-2"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-ALICE-2", "alice@example.com", "org-1");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+
+        // A folder where the new secret file has to be written first.
+        Directory.CreateDirectory(new SecretStore(_secretsDir).BlobPath(store.Accounts[0].Id) + ".tmp");
+
+        await rig.SignInAsync("paste", "sk-BOB");
+
+        Assert.Equal(ManualSignInResult.SaveFailed, rig.PasteResult);
+        Assert.Equal(
+            new[] { "org-1: Account 2 with sk-ALICE-2", "org-1: alice@example.com with sk-ALICE" }, rig.StoredEntries());
+        Assert.Equal("sk-ALICE", JarSessionKey(jar));
+    }
+
     // ---- thread affinity: the commit runs on the caller's context, not the transport's thread ----
 
     [Fact]
     public async Task SignIn_CommitsOnCallerSynchronizationContext_NotOnTransportThread()
     {
-        var api = new FakeApi { Orgs = new[] { Org("o1", email: "u@acme.com") }, CompleteOffThread = true };
+        // Two writes: claude.ai says that "Account 2" is Alice's, so it joins the entry she already has,
+        // and then Bob's own entry is added.
+        var api = new FakeApi
+        {
+            Orgs = new[] { Org("o1") },
+            Person = new SessionOwner(SessionOwnerKind.Named, "bob@example.com"),
+            StoredPerson = new SessionOwner(SessionOwnerKind.Named, "alice@example.com"),
+            CompleteOffThread = true,
+        };
         var store = NewStore(new CookieContainer());
+        SignInRig.StoreTogether(store, "o1", ("alice@example.com", "sk-ALICE"), ("Account 2", "sk-ALICE-2"));
+        store.SwitchTo(store.Accounts[1].Id);
         var manual = new ManualSignIn(api, store);
 
-        var commitThreadId = -1;
-        store.ActiveAccountChanged += () => commitThreadId = Environment.CurrentManagedThreadId;
+        var commitThreadIds = new List<int>();
+        store.ActiveAccountChanged += () => commitThreadIds.Add(Environment.CurrentManagedThreadId);
 
         using var uiContext = new SingleThreadSyncContext();
         var previous = SynchronizationContext.Current;
@@ -575,8 +612,8 @@ public sealed class ManualSignInTests : IDisposable
 
         Assert.Equal(ManualSignInResult.ResultKind.Success, result.Kind);
         Assert.True(uiContext.PostCount >= 1);                // the continuation was posted back...
-        Assert.Equal(uiContext.ThreadId, commitThreadId);      // ...and the store mutated on that thread
-        Assert.Single(store.Accounts);
+        Assert.Equal(new[] { uiContext.ThreadId, uiContext.ThreadId }, commitThreadIds); // ...and the store mutated on that thread
+        Assert.Equal(new[] { "alice@example.com", "bob@example.com" }, store.Accounts.Select(a => a.Email));
     }
 
     // ---- every early exit after the jar is primed restores the active account's cookies ----
@@ -610,7 +647,7 @@ public sealed class ManualSignInTests : IDisposable
         }
         Assert.Equal(AccountStore.MaxAccounts, store.Accounts.Count);
 
-        var api = new FakeApi { Orgs = new[] { Org("org-new", email: "new@x.com") }, JarToObserve = jar };
+        var api = new FakeApi { Orgs = new[] { Org("org-new") }, JarToObserve = jar };
         var result = await new ManualSignIn(api, store).SignInAsync("sessionKey=sk-PASTED; __cf_bm=cfP");
 
         Assert.Equal(ManualSignInResult.ResultKind.AccountLimitReached, result.Kind);
@@ -785,11 +822,32 @@ public sealed class ManualSignInTests : IDisposable
             Email = "a@x.com", SessionKey = "sk-old", OrganizationId = "o1", OrganizationName = "Old Name",
         });
 
-        var api = new FakeApi { Orgs = new[] { Org("o1", name: "New Name", email: "a@x.com") } };
+        var api = new FakeApi { Orgs = new[] { Org("o1", name: "New Name") } };
         var result = await new ManualSignIn(api, store).SignInAsync("sessionKey=sk-new; __cf_bm=cf-new");
 
         Assert.Equal(ManualSignInResult.ResultKind.Success, result.Kind);
         Assert.Equal("New Name", Assert.Single(store.Accounts).OrganizationName);
+    }
+
+    [Fact]
+    public async Task ABareKeyRepair_LeavesNoTraceOfTheOldKeyInTheJar()
+    {
+        // claude.ai keeps the same key under more than one name. An old one left beside the new one
+        // asks for two sessions at once.
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(new Account
+        {
+            Email = "a@x.com", SessionKey = "sk-old", OrganizationId = "o1",
+            AllCookieHeader = "sessionKey=sk-old; sessionKeyV2=sk-old; sessionKeyV3=sk-old; cf_clearance=cl; sessionKeyBackup=keep",
+        });
+
+        var result = await new ManualSignIn(new FakeApi { Orgs = new[] { Org("o1") } }, store).SignInAsync("sk-new");
+
+        Assert.Equal(ManualSignInResult.ResultKind.Success, result.Kind);
+        Assert.Equal(
+            new[] { "cf_clearance=cl", "sessionKey=sk-new", "sessionKeyBackup=keep" },
+            jar.GetCookies(new Uri("https://claude.ai")).Select(c => $"{c.Name}={c.Value}").Order(StringComparer.Ordinal));
     }
 
     [Fact]

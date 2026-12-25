@@ -29,6 +29,10 @@ internal sealed class FakeClaudeServer
     /// </summary>
     public Func<string, string?, HttpResponseMessage?>? AnswersInstead { get; set; }
 
+    /// When set, Cloudflare stops every request that does not carry this cf_clearance cookie, or that
+    /// carries a __cf_bm.
+    public string? OnlyClearance { get; set; }
+
     /// <summary>What claude.ai, or the way to it, can answer besides the usual reply.</summary>
     public static HttpResponseMessage Answer(string name) => name switch
     {
@@ -64,7 +68,9 @@ internal sealed class FakeClaudeServer
 
         return Json(HttpStatusCode.OK, path == "/api/account"
             ? JsonSerializer.Serialize(new { email_address = person.Email })
-            : JsonSerializer.Serialize(person.Organizations.Select(o => new { uuid = o, name = o })));
+            // An organization has an address too, and gives the same one to everybody in it.
+            : JsonSerializer.Serialize(person.Organizations.Select(
+                o => new { uuid = o, name = o, email_address = "billing@example.com" })));
     }
 
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
@@ -90,11 +96,16 @@ internal sealed class FakeClaudeServer
                 throw new TaskCanceledException();
             }
 
-            var answer = server.AnswersInstead?.Invoke(path, sessionKey) ?? server.UsualAnswer(path, sessionKey);
+            var cookies = jar.GetCookies(request.RequestUri);
+            var stopped = server.OnlyClearance is { } clearance
+                && (cookies["cf_clearance"]?.Value != clearance || cookies["__cf_bm"] is not null);
+            var answer = stopped
+                ? Answer("Cloudflare check")
+                : server.AnswersInstead?.Invoke(path, sessionKey) ?? server.UsualAnswer(path, sessionKey);
             // What an answer sets or clears is in the jar for the next request, as on a real connection.
-            if (answer.Headers.TryGetValues("Set-Cookie", out var cookies))
+            if (answer.Headers.TryGetValues("Set-Cookie", out var newCookies))
             {
-                foreach (var cookie in cookies)
+                foreach (var cookie in newCookies)
                 {
                     jar.SetCookies(request.RequestUri, cookie);
                 }
@@ -128,6 +139,15 @@ internal sealed class SignInRig
     public AuthManager Manager { get; }
     public ManualSignIn Paste { get; }
 
+    /// What the window said about a sign-in that repaired stored entries.
+    public List<string> Confirmations { get; } = new();
+
+    /// The organizations the last sign-in marked as already added when it asked which one to use.
+    public IEnumerable<string>? MarkedOrganizations { get; private set; }
+
+    /// What the last paste answered. Null when the last sign-in went through the window.
+    public ManualSignInResult? PasteResult { get; private set; }
+
     /// The session and User-Agent polling would go out with, each time it was resumed.
     public List<(string? SessionKey, string UserAgent)> Resumes { get; } = new();
 
@@ -153,9 +173,43 @@ internal sealed class SignInRig
         {
             OnTransportUserAgent = ua => UseUserAgent(ua ?? App.ResolveSeedUserAgent(store.ActiveAccount)),
             OnResumePolling = Resumed,
+            OnSignInConfirmation = Confirmations.Add,
         };
         Manager.OnAuthSuccess = () => UseUserAgent(Manager.CapturedUserAgent ?? _transportUserAgent);
         Paste = new ManualSignIn(api, store) { OnResumePolling = Resumed };
+    }
+
+    public bool SignedIn => PasteResult is { } paste
+        ? paste.Kind is ManualSignInResult.ResultKind.Success or ManualSignInResult.ResultKind.AlreadySignedInAllOrgs
+        : Manager.LoginState.Kind == LoginStateKind.Active;
+
+    /// Settings has its own words for a paste, and they are the same.
+    public bool AskedToTryAgain => PasteResult is { } paste
+        ? paste.Kind == ManualSignInResult.ResultKind.ConnectionError
+        : Manager.LoginState == LoginState.ErrorWith("Connection error. Please try again.");
+
+    /// <summary>
+    /// Signs in as the holder of <paramref name="sessionKey"/>, through the "window" or by "paste". When
+    /// asked which organization to use, chooses <paramref name="choice"/>.
+    /// </summary>
+    public async Task SignInAsync(string route, string sessionKey, string? choice = null)
+    {
+        var chosen = choice is null ? null : new Organization { Uuid = choice };
+        PasteResult = null;
+        if (route == "window")
+        {
+            Picker.Choice = chosen;
+            await SignInThroughTheWindowAsync(sessionKey);
+            MarkedOrganizations = Picker.MarkedOrgIds;
+            return;
+        }
+
+        PasteResult = await Paste.SignInAsync($"sessionKey={sessionKey}; cf_clearance=cl-{sessionKey}");
+        MarkedOrganizations = PasteResult.StoredOrgIds;
+        if (chosen is not null && PasteResult.Kind == ManualSignInResult.ResultKind.NeedsOrgChoice)
+        {
+            PasteResult = Paste.CompleteWithChosenOrg(chosen);
+        }
     }
 
     /// Opens the sign-in window and finishes signing in as the holder of <paramref name="sessionKey"/>.
@@ -202,6 +256,22 @@ internal sealed class SignInRig
         AllCookieHeader = $"sessionKey={sessionKey}; cf_clearance=cl-{sessionKey}",
         UserAgent = userAgent,
     };
+
+    /// <summary>
+    /// Stores entries beside each other in one organization, whatever their labels. A save joins an
+    /// entry nobody is named on, so each gets a name of its own first.
+    /// </summary>
+    public static void StoreTogether(
+        AccountStore store, string organization, params (string Label, string SessionKey)[] entries)
+    {
+        var ids = entries
+            .Select(e => store.UpsertAccount(Stored(e.SessionKey + "@example.com", e.SessionKey, organization)).EntryId)
+            .ToList();
+        foreach (var (id, entry) in ids.Zip(entries))
+        {
+            store.UpdateEmail(id, entry.Label);
+        }
+    }
 
     /// The session a jar would send to claude.ai.
     public static string? SessionKeyIn(CookieContainer jar) =>

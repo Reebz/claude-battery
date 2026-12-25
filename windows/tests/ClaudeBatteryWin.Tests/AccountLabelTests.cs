@@ -11,8 +11,8 @@ namespace ClaudeBatteryWin.Tests;
 /// (R20), and no later sign-in renames a row someone else set up (R21).
 ///
 /// Every account currently reads "Account 1", "Account 2" and so on, which is useless the moment
-/// there is more than one. The address comes from the account endpoint first and the organizations
-/// response second, and nothing about that lookup is allowed to fail a sign-in that otherwise worked.
+/// there is more than one. The address comes from the account endpoint and from nowhere else, and
+/// nothing about that lookup is allowed to fail a sign-in that adds an account.
 /// </summary>
 public sealed class AccountLabelTests : IDisposable
 {
@@ -42,8 +42,7 @@ public sealed class AccountLabelTests : IDisposable
     private AccountStore NewStore() =>
         new(_jar, new SecretStore(Path.Combine(_root, "secrets")), Path.Combine(_root, "accounts.json"));
 
-    private static Organization Org(string uuid, string? name = null, string? email = null) =>
-        new() { Uuid = uuid, Name = name, EmailAddress = email };
+    private static Organization Org(string uuid, string? name = null) => new() { Uuid = uuid, Name = name };
 
     private static CapturedCookie[] FreshCookies() => new[]
     {
@@ -63,7 +62,7 @@ public sealed class AccountLabelTests : IDisposable
     // --- Which label an account gets ------------------------------------------------------------
 
     [Fact]
-    public async Task NoAddressInTheOrganisations_TakesTheOneFromTheAccountEndpoint()
+    public async Task TheLabelIsTheAddressFromTheAccountEndpoint()
     {
         var api = new FakeClaudeApi
         {
@@ -80,58 +79,27 @@ public sealed class AccountLabelTests : IDisposable
         Assert.Equal(1, api.PersonLookups); // once per sign-in, never on a poll
     }
 
-    [Fact]
-    public async Task AccountEndpointSilent_FallsBackToTheOrganisationsAddress()
-    {
-        var api = new FakeClaudeApi
-        {
-            Orgs = new[] { Org("org-1", email: "from-org@example.com") },
-            Person = new SessionOwner(SessionOwnerKind.Unnamed),
-        };
-        var (manager, web, store) = NewManager(api);
-
-        manager.PresentLogin();
-        web.RaiseCookiesObserved(FreshCookies());
-        await manager.LastDiscoveryTask!;
-
-        Assert.Equal("from-org@example.com", Assert.Single(store.Accounts).Email);
-    }
-
-    [Fact]
-    public async Task NeitherSourceHasAnAddress_UsesAPlaceholderThatCanBeRepairedLater()
-    {
-        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") } };
-        var (manager, web, store) = NewManager(api);
-
-        manager.PresentLogin();
-        web.RaiseCookiesObserved(FreshCookies());
-        await manager.LastDiscoveryTask!;
-
-        var account = Assert.Single(store.Accounts);
-        Assert.Equal("Account 1", account.Email);
-        Assert.True(AuthManager.IsPlaceholderEmail(account.Email));
-    }
-
     [Theory]
-    [InlineData(nameof(SessionOwnerKind.Refused))]
-    [InlineData(nameof(SessionOwnerKind.CannotTell))]
-    public async Task AccountEndpointBlocked_CompletesTheSignInAnyway(string answer)
+    [InlineData("window", "200 without an address")]
+    [InlineData("window", "403")]
+    [InlineData("window", "timeout")]
+    [InlineData("paste", "200 without an address")]
+    [InlineData("paste", "403")]
+    [InlineData("paste", "timeout")]
+    public async Task WhenClaudeNamesNobody_ANewAccountGetsAPlaceholder_NeverTheOrganizationsAddress(
+        string route, string answer)
     {
-        // A blocked cosmetic lookup must never turn a working sign-in into a failure, and must never
-        // be counted as a Cloudflare block against the poll path.
-        var api = new FakeClaudeApi
-        {
-            Orgs = new[] { Org("org-1", email: "from-org@example.com") },
-            Person = new SessionOwner(Enum.Parse<SessionOwnerKind>(answer)),
-        };
-        var (manager, web, store) = NewManager(api);
+        // Everybody in an organization shares its address, so as a label it would pass one person off
+        // as another. A placeholder can be replaced later.
+        var store = NewStore();
+        var rig = new SignInRig(store, _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-1");
+        rig.Server.AnswersInstead = (path, _) => path == "/api/account" ? FakeClaudeServer.Answer(answer) : null;
 
-        manager.PresentLogin();
-        web.RaiseCookiesObserved(FreshCookies());
-        await manager.LastDiscoveryTask!;
+        await rig.SignInAsync(route, "sk-BOB");
 
-        Assert.Equal(LoginStateKind.Active, manager.LoginState.Kind);
-        Assert.Equal("from-org@example.com", Assert.Single(store.Accounts).Email);
+        Assert.True(rig.SignedIn);
+        Assert.Equal("Account 1", Assert.Single(store.Accounts).Email);
     }
 
     [Theory]
@@ -193,32 +161,6 @@ public sealed class AccountLabelTests : IDisposable
         Assert.Equal(expected, AuthManager.IsPlaceholderEmail(email));
 
     // --- Never relabel a real address -----------------------------------------------------------
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("billing@example.com")]
-    public async Task ReAuthWhenNobodyIsNamed_RepairsTheOnlyEntryAndKeepsItsAddress(string? organizationsAddress)
-    {
-        var store = NewStore();
-        store.UpsertAccount(new Account
-        {
-            Email = "first-owner@example.com",
-            SessionKey = "sk-old",
-            OrganizationId = "org-1",
-        });
-
-        // The organization's own address is not a second person, so it must not add a second entry.
-        var api = new FakeClaudeApi { Orgs = new[] { Org("org-1", email: organizationsAddress) } };
-        var (manager, web, _) = NewManager(api, store);
-
-        manager.PresentLogin();
-        web.RaiseCookiesObserved(FreshCookies());
-        await manager.LastDiscoveryTask!;
-
-        var account = Assert.Single(store.Accounts);
-        Assert.Equal("first-owner@example.com", account.Email);
-        Assert.Equal("sk-fresh", account.SessionKey);
-    }
 
     [Fact]
     public async Task ReAuthOverAPlaceholder_PutsTheRealAddressIn()
