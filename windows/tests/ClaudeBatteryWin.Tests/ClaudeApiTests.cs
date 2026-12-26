@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -97,7 +98,7 @@ public class ClaudeApiTests
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
-        var orgs = await api.GetOrganizationsAsync(CancellationToken.None);
+        var orgs = await api.GetOrganizationsAsync("sk", null, null, CancellationToken.None);
 
         Assert.Equal(new Uri(ExpectedBaseUrl + "/api/organizations"), handler.LastRequest!.Uri);
         Assert.Single(orgs);
@@ -137,7 +138,7 @@ public class ClaudeApiTests
         var api = new ClaudeApi(client, TestUserAgent);
 
         var ex = await Assert.ThrowsAsync<ClaudeAuthException>(
-            () => api.GetOrganizationsAsync(CancellationToken.None));
+            () => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
         Assert.Equal(403, ex.StatusCode);
     }
 
@@ -169,6 +170,25 @@ public class ClaudeApiTests
         var ex = await Assert.ThrowsAsync<HttpRequestException>(
             () => api.GetUsageAsync("org-1", CancellationToken.None));
         Assert.IsNotType<ClaudeAuthException>(ex);
+        Assert.Equal(HttpStatusCode.InternalServerError, ex.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("application/json", "")]
+    [InlineData("application/json", "{\"five_hour\":")]
+    [InlineData("application/json", "[]")] // an empty object would say that the account has no limits
+    [InlineData("application/json", "null")]
+    [InlineData("text/html", "<html>sk-ant-LEAK</html>")]
+    public async Task GetUsageAsync_OnA200ItCannotRead_SaysThatClaudeAnswered(string contentType, string body)
+    {
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.OK, contentType: contentType, body: body));
+        using var client = new HttpClient(handler);
+        var api = new ClaudeApi(client, TestUserAgent);
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.OK, ex.StatusCode);
+        Assert.DoesNotContain("sk-ant-", ex.ToString(), StringComparison.OrdinalIgnoreCase);
     }
 
     // --- Organizations: an outage is not "no organizations" (B2) -------------------------------
@@ -177,6 +197,7 @@ public class ClaudeApiTests
     [InlineData(HttpStatusCode.ServiceUnavailable)]
     [InlineData(HttpStatusCode.InternalServerError)]
     [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.NotFound)]
     public async Task GetOrganizationsAsync_OnNonAuthNonSuccess_ThrowsTransportError_NotEmptyList(HttpStatusCode status)
     {
         // The old mapping turned any non-2xx other than 401/403 into an empty list, so a transient
@@ -189,8 +210,9 @@ public class ClaudeApiTests
         var api = new ClaudeApi(client, TestUserAgent);
 
         var ex = await Assert.ThrowsAsync<HttpRequestException>(
-            () => api.GetOrganizationsAsync(CancellationToken.None));
+            () => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
         Assert.IsNotType<ClaudeAuthException>(ex);
+        Assert.Equal(status, ex.StatusCode);
         Assert.DoesNotContain("sk-ant-", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("sessionKey", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
@@ -202,7 +224,7 @@ public class ClaudeApiTests
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => api.GetOrganizationsAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<HttpRequestException>(() => api.GetOrganizationsAsync("sk", null, null, CancellationToken.None));
     }
 
     [Fact]
@@ -213,7 +235,7 @@ public class ClaudeApiTests
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
-        var orgs = await api.GetOrganizationsAsync(CancellationToken.None);
+        var orgs = await api.GetOrganizationsAsync("sk", null, null, CancellationToken.None);
         Assert.Empty(orgs);
     }
 
@@ -260,11 +282,18 @@ public class ClaudeApiTests
         Assert.Equal(AuthFailureKind.CloudflareBlock, ex.Kind); // the documented cf-mitigated: challenge tell
     }
 
-    [Fact]
-    public async Task AuthException_403WithHtmlNoCfMitigated_FlagsCloudflareBlock()
+    [Theory]
+    [InlineData("text/html", "<html></html>")]
+    [InlineData("text/plain; charset=UTF-8", "error code: 1020")]
+    [InlineData("text/markdown", "# Access denied")]
+    [InlineData("application/problem+json", "{\"status\":403,\"error_code\":1020}")] // Cloudflare's own JSON type
+    [InlineData("text/html", "")]
+    [InlineData(null, "")]
+    [InlineData(null, "{\"error\":{\"details\":{\"error_code\":\"account_session_invalid\"}}}")]
+    public async Task AuthException_403ThatIsNotJson_NeverCameFromClaude(string? contentType, string body)
     {
-        // Belt for edge configs that omit cf-mitigated: a 403 with text/html still reads as a block.
-        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: "text/html"));
+        // Without cf-mitigated, which only a challenge page has.
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: contentType, body: body));
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
@@ -272,12 +301,15 @@ public class ClaudeApiTests
         Assert.Equal(AuthFailureKind.CloudflareBlock, ex.Kind);
     }
 
-    [Fact]
-    public async Task AuthException_403JsonNoCfMitigated_IsGenuineAuth_NotCloudflare()
+    [Theory]
+    [InlineData("application/json", "")]
+    [InlineData("application/json", "{}")]
+    [InlineData("Application/JSON; charset=utf-8", "{}")]
+    public async Task AuthException_403JsonNoCfMitigated_IsGenuineAuth_NotCloudflare(string contentType, string body)
     {
         // The key safety residual: a genuine auth 403 (application/json, no cf-mitigated) must NOT be
         // flagged a Cloudflare block, so U4 still hard-stops and prompts re-auth.
-        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: "application/json"));
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Forbidden, contentType: contentType, body: body));
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
@@ -308,7 +340,8 @@ public class ClaudeApiTests
     [Fact]
     public async Task AuthException_401_IsNeverCloudflareBlock()
     {
-        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Unauthorized, contentType: "application/json"));
+        // Not even with Cloudflare's own header on it.
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.Unauthorized, cfMitigated: "challenge", contentType: "text/html"));
         using var client = new HttpClient(handler);
         var api = new ClaudeApi(client, TestUserAgent);
 
@@ -348,6 +381,33 @@ public class ClaudeApiTests
 
         var ex = await Assert.ThrowsAsync<ClaudeAuthException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
         Assert.NotEqual(AuthFailureKind.RegionUnavailable, ex.Kind);
+    }
+
+    [Fact]
+    public async Task GetUsageAsync_On404NotFoundError_SaysTheOrganizationCannotBeSeen()
+    {
+        using var client = new HttpClient(new CapturingHandler(_ => FakeClaudeServer.Answer("404 not_found_error")));
+        var api = new ClaudeApi(client, TestUserAgent);
+
+        var ex = await Assert.ThrowsAsync<ClaudeAuthException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
+
+        Assert.Equal((404, AuthFailureKind.OrganizationNotVisible), (ex.StatusCode, ex.Kind));
+        Assert.DoesNotContain("Not found", ex.Message, StringComparison.OrdinalIgnoreCase); // body not echoed
+    }
+
+    [Theory]
+    [InlineData("application/json", "{}")]
+    [InlineData("application/json", "{\"error\":{\"type\":\"permission_error\"}}")]
+    [InlineData("text/html", "<html></html>")]
+    public async Task GetUsageAsync_OnAnyOther404_IsAnOrdinaryFailure(string contentType, string body)
+    {
+        var handler = new CapturingHandler(_ => AuthResponse(HttpStatusCode.NotFound, contentType: contentType, body: body));
+        using var client = new HttpClient(handler);
+        var api = new ClaudeApi(client, TestUserAgent);
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetUsageAsync("org-1", CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.NotFound, ex.StatusCode);
     }
 
     [Fact]
@@ -620,6 +680,33 @@ public class ClaudeApiTests
     // --- Cancellation honored ------------------------------------------------------------------
 
     [Fact]
+    public async Task AnAnswerThatComesAfterACancel_IsDisposed()
+    {
+        // Windows can still be looking for a proxy when the user closes the window. A cancel does not end that
+        // search, and the request goes on after it.
+        var searching = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var found = new ManualResetEventSlim();
+        using var body = new MemoryStream(Encoding.UTF8.GetBytes("{}"));
+        using var client = new HttpClient(new CapturingHandler(_ =>
+        {
+            searching.SetResult();
+            found.Wait(TimeSpan.FromSeconds(5));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) };
+        }));
+        var api = new ClaudeApi(client, TestUserAgent);
+        using var cts = new CancellationTokenSource();
+
+        var call = api.GetUsageAsync("org-1", cts.Token);
+        await searching.Task;
+        cts.Cancel();
+        Assert.False(call.IsCompleted);
+        found.Set();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.False(body.CanRead);
+    }
+
+    [Fact]
     public async Task GetUsageAsync_CanceledToken_ThrowsOperationCanceled()
     {
         var handler = new CapturingHandler(_ => JsonResponse(HttpStatusCode.OK, "{}"));
@@ -645,7 +732,7 @@ public class ClaudeApiTests
     public void ResolveSeedUserAgent_StoredUa_IsUsed()
     {
         var account = new Account { Email = "a@x.com", SessionKey = "sk", OrganizationId = "o", UserAgent = "UA/Stored" };
-        Assert.Equal("UA/Stored", ClaudeBatteryWin.App.ResolveSeedUserAgent(account));
+        Assert.Equal("UA/Stored", ClaudeApi.ResolveSeedUserAgent(account));
     }
 
     [Fact]
@@ -653,14 +740,14 @@ public class ClaudeApiTests
     {
         // A null account (nothing restored) and a pre-fix account with a null/empty UA both fall back
         // to the same frozen default - and it must be non-empty so the ClaudeApi ctor cannot throw.
-        var fallback = ClaudeBatteryWin.App.ResolveSeedUserAgent(null);
+        var fallback = ClaudeApi.ResolveSeedUserAgent(null);
         Assert.False(string.IsNullOrEmpty(fallback));
 
         var emptyUa = new Account { Email = "a@x.com", SessionKey = "sk", OrganizationId = "o", UserAgent = "" };
-        Assert.Equal(fallback, ClaudeBatteryWin.App.ResolveSeedUserAgent(emptyUa));
+        Assert.Equal(fallback, ClaudeApi.ResolveSeedUserAgent(emptyUa));
 
         var nullUa = new Account { Email = "a@x.com", SessionKey = "sk", OrganizationId = "o", UserAgent = null };
-        Assert.Equal(fallback, ClaudeBatteryWin.App.ResolveSeedUserAgent(nullUa));
+        Assert.Equal(fallback, ClaudeApi.ResolveSeedUserAgent(nullUa));
 
         // The fallback is a valid ClaudeApi UA (the ctor accepts it - proves the coalesce is load-bearing).
         using var api = new ClaudeApi(new CookieContainer(), fallback);
@@ -691,9 +778,10 @@ public class ClaudeApiTests
     /// <summary>
     /// Build an auth-status response with a controllable <c>cf-mitigated</c> header and content type,
     /// so the U3 Cloudflare-block discriminator can be asserted across crafted responses (header-only).
+    /// A null content type leaves the header out.
     /// </summary>
     private static HttpResponseMessage AuthResponse(
-        HttpStatusCode status, string? cfMitigated = null, string contentType = "application/json", string body = "")
+        HttpStatusCode status, string? cfMitigated = null, string? contentType = "application/json", string body = "")
     {
         var resp = new HttpResponseMessage(status);
         if (cfMitigated is not null)
@@ -701,7 +789,8 @@ public class ClaudeApiTests
             resp.Headers.TryAddWithoutValidation("cf-mitigated", cfMitigated);
         }
         resp.Content = new StringContent(body, Encoding.UTF8);
-        resp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        resp.Content.Headers.ContentType =
+            contentType is null ? null : System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
         return resp;
     }
 

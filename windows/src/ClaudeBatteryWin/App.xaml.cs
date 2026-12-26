@@ -58,9 +58,14 @@ public partial class App : Application
     // frees it on process exit even after a crash, so the relaunched instance always becomes primary.
     private DiagnosticsLogger? _diagnostics;
     private FileStream? _singleInstanceLock;
+
+    // Never read: holding these open is what keeps a temp-file cleaner from deleting them.
+    private List<FileStream>? _extractedNativeFiles;
+
     private EventWaitHandle? _showFlyoutEvent;
     private RegisteredWaitHandle? _showFlyoutWaitRegistration;
     private TaskbarIcon? _trayIcon;
+    private TrayIconRegistration? _trayRegistration;
 
     // --- Object graph (constructed in OnStartup once we are the primary instance) --------------
     private CookieContainer? _cookieJar;
@@ -82,6 +87,7 @@ public partial class App : Application
     private UpdateService? _updateService;
     private AutostartService? _autostart;
     private ManualSignIn? _manualSignIn;
+    private LaunchOwnerCheck? _launchOwnerCheck;
 
     private FlyoutWindow? _flyout;
     private FlyoutViewModel? _flyoutViewModel;
@@ -107,12 +113,6 @@ public partial class App : Application
     // not decrypt (profile copy / SID change). AccountStore.DroppedAccountIds is cleared on each Load,
     // so the fact is captured here and fed into the flyout's distinct re-auth surface (U6/R4).
     private bool _securityDataUnreadable;
-
-    // Mirrors "the polling transport currently runs the frozen DefaultUserAgent" (no persisted
-    // per-account UA). Read live by the UsageService CF-block escalation (review F1); written only
-    // at the initial seed and in RebuildApiWithUserAgent. UI-thread writes, poll-thread reads - a
-    // stale read is benign (one extra backoff round before escalation).
-    private bool _transportUaIsFallback;
 
     // The User-Agent the current inner transport was built with. RebuildApiWithUserAgent skips the
     // swap when the next UA is the same string, so an account change that keeps the UA does not
@@ -166,7 +166,11 @@ public partial class App : Application
         if (_singleInstanceLock is null)
         {
             // Another instance is already running. Signal it to surface the flyout, then exit
-            // WITHOUT showing a tray icon (so a double-launch never yields two icons).
+            // WITHOUT showing a tray icon (so a double-launch never yields two icons). Windows lets
+            // only the process the user just started come to the front, and that is this one. Pass
+            // the right on before signalling, or the panel can open without the keyboard and then
+            // ignores Escape and a click elsewhere.
+            AllowSetForegroundWindow(ASFW_ANY);
             _showFlyoutEvent.Set();
             // Release our (non-owning) handles before bailing; we never acquired the lock.
             _showFlyoutEvent.Dispose();
@@ -200,11 +204,7 @@ public partial class App : Application
 #endif
 
         BuildObjectGraph();
-        if (!AcquireTrayIcon())
-        {
-            return; // Shutdown() already requested; OnExit runs the ordered teardown.
-        }
-        ShowFirstRunTrayNoticeIfDue();
+        AcquireTrayIcon();
         SubscribeSystemEvents();
         StartTimers();
 
@@ -293,19 +293,14 @@ public partial class App : Application
         _accountStore = new AccountStore(_cookieJar, _secretStore);
 
         // The outbound UA must equal the WebView2 session UA verbatim (necessary, not sufficient,
-        // for Cloudflare). It is captured after the first login NavigationCompleted (U6) and swapped
-        // in via RebuildApiWithUserAgent. The transport is wrapped in a SwappableClaudeApi so the
-        // UsageService/ManualSignIn can hold ONE reference while the inner transport is replaced on
-        // login (without modifying those units). Until a login happens this session, the inner is a
-        // ClaudeApi seeded with a plausible fallback Chromium-Edge UA so a restored-account first
-        // poll works (the U2 spike resolves whether this clears Cloudflare; if not, an in-WebView2
-        // IClaudeApi is substituted via Swap).
+        // for Cloudflare). It is read as soon as the sign-in window's browser is up, stored with the
+        // account, and swapped in when that account is opened. The transport is wrapped in a
+        // SwappableClaudeApi so the UsageService/ManualSignIn can hold ONE reference while the inner
+        // transport is replaced.
         // Seed the inner transport with the RESTORED account's captured UA (U2) so a cold-start poll
         // carries the same UA the login session used (a Cloudflare necessity), not the frozen
-        // DefaultUserAgent. The SwappableClaudeApi wrapper is unchanged - a live login still swaps the
-        // freshest UA in via OnAuthSuccess; this only fixes the no-login-this-session restore path.
-        var seedUserAgent = ResolveSeedUserAgent(_accountStore.ActiveAccount);
-        _transportUaIsFallback = seedUserAgent == DefaultUserAgent;
+        // default one.
+        var seedUserAgent = ClaudeApi.ResolveSeedUserAgent(_accountStore.ActiveAccount);
         _api = new SwappableClaudeApi(new ClaudeApi(_cookieJar, seedUserAgent));
         _transportUserAgent = seedUserAgent;
         PublishPolledAccount();
@@ -318,10 +313,6 @@ public partial class App : Application
         // lock, so a stale value only ever looks superseded.
         _usageService = new UsageService(_api, _network, _clock,
             () => _accountStore?.CurrentGeneration ?? 0,
-            // Live fallback-UA signal for the CF-block escalation (review F1): true only while the
-            // transport runs the frozen DefaultUserAgent. Updated on every re-seed in
-            // RebuildApiWithUserAgent, so a login swap or activation re-seed retires it.
-            () => _transportUaIsFallback,
             // The account being polled, so a reading carries the conversion for the plan that
             // actually produced it (KTD9). UsageService reads it on the UI thread when polling starts
             // or switches and pairs it with the org; the read is the UI-published snapshot, never
@@ -359,6 +350,7 @@ public partial class App : Application
         // that are not constructor-injected (U2).
         _diagnostics = new DiagnosticsLogger(_settings);
         DiagnosticsLogger.SetShared(_diagnostics);
+        _extractedNativeFiles = ExtractedNativeFiles.Hold(); // after the log, which it writes to
 
         // Notifier: weekly-low toasts, gated on the global enable flag (read live), latch on the
         // AccountStore, delivery through the WinRT sink (or a no-op sink off-Windows / in author build).
@@ -375,11 +367,7 @@ public partial class App : Application
         // attempt; the AuthManager state machine consumes it. The org picker hosts OrgPickerView
         // over the open login window.
         _loginWebViewFactory = new LoginWebViewFactory(WireLoginWindow);
-        var orgPicker = new OrgPicker(
-            () => _loginWebViewFactory.CurrentWindow,
-            // Marks the organizations that already have an account, so the one being added stands
-            // out from the ones being repaired (R25).
-            () => _accountStore?.Accounts.Select(a => a.OrganizationId).ToList() ?? new List<string>());
+        var orgPicker = new OrgPicker(() => _loginWebViewFactory.CurrentWindow);
         _authManager = new AuthManager(_api, _accountStore, _loginWebViewFactory, orgPicker);
         _authManager.OnAuthSuccess = OnAuthSuccess;
         _authManager.OnManualSignInRequested = OpenSettingsAtManualSignIn;
@@ -397,14 +385,24 @@ public partial class App : Application
         _updateService = new UpdateService(_velopackUpdater, new AppUpdateTeardown(this));
 
         _autostart = new AutostartService();
+        _autostart.RefreshPath();
         _manualSignIn = new ManualSignIn(_api, _accountStore);
 
-        // Nothing polls while a sign-in is rewriting the shared cookie jar, or a poll answered on
-        // half-written credentials marks a healthy account expired and stops (R22).
+        // Nothing polls while a sign-in is checked and stored: a late answer to a poll could write the
+        // previous account's cookies over the new ones in the shared jar.
         _authManager.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _authManager.OnResumePolling = () => _usageService?.ResumePolling();
         _manualSignIn.OnSuspendPolling = () => _usageService?.SuspendPollingAsync() ?? Task.CompletedTask;
         _manualSignIn.OnResumePolling = () => _usageService?.ResumePolling();
+
+        _launchOwnerCheck = new LaunchOwnerCheck(_api, _accountStore, _usageService, _authManager)
+        {
+            OnCorrected = () =>
+            {
+                SyncViewModelFromServices();
+                _settingsWindow?.RefreshAccounts();
+            },
+        };
 
         // The flyout view-model is the single state machine the borderless window binds against.
         _flyoutViewModel = new FlyoutViewModel();
@@ -412,6 +410,8 @@ public partial class App : Application
         _flyoutViewModel.SwitchAccountRequested += id => _accountStore?.SwitchTo(id);
         // Renaming from the panel writes through the same store call Settings uses (R36).
         _flyoutViewModel.RenameAccountRequested += (id, name) => _accountStore?.UpdateNickname(id, name);
+        _flyoutViewModel.RetryRequested += () => _usageService?.RetryNow();
+        _flyoutViewModel.SignInRequested += BeginLogin;
     }
 
     /// <summary>
@@ -419,8 +419,9 @@ public partial class App : Application
     /// the login session UA verbatim. The <see cref="SwappableClaudeApi"/> replaces its inner
     /// transport in place and disposes the prior one, so the <see cref="UsageService"/>,
     /// <see cref="ManualSignIn"/>, and <see cref="AuthManager"/> keep their single reference. Called
-    /// from <see cref="OnAuthSuccess"/> after capture, when the AuthManager has a non-null UA. A
-    /// re-seed with the UA the transport already runs keeps the current transport (review F2).
+    /// only when an account becomes active or its session changes (<see cref="OnActiveAccountChanged"/>),
+    /// which is also when the store puts that account's cookies in the shared jar. A re-seed with the UA
+    /// the transport already runs keeps the current transport (review F2).
     /// </summary>
     private void RebuildApiWithUserAgent(string userAgent)
     {
@@ -439,11 +440,6 @@ public partial class App : Application
             _api.Swap(new ClaudeApi(_cookieJar, userAgent));
             _transportUserAgent = userAgent;
         }
-
-        // Single invariant for the CF-block escalation: the flag mirrors "the transport UA is the
-        // frozen fallback" and is maintained ONLY here and at the initial seed - every re-seed
-        // (login swap with a captured UA, activation re-seed from a persisted UA) passes through.
-        _transportUaIsFallback = userAgent == DefaultUserAgent;
     }
 
     /// <summary>
@@ -503,17 +499,6 @@ public partial class App : Application
         });
 
     /// <summary>
-    /// The User-Agent to seed the cold-start polling transport with: the restored account's captured
-    /// session UA when present (U1/U2), else the frozen <see cref="DefaultUserAgent"/>. Coalesces a
-    /// null/empty stored UA to the default because the <see cref="ClaudeApi"/> ctor rejects an empty
-    /// UA; a pre-fix account (no persisted UA) therefore behaves exactly as today until its next login
-    /// captures a real one (KTD2 - no live-UA harvest at startup). Pure + internal so it is unit-tested
-    /// directly.
-    /// </summary>
-    internal static string ResolveSeedUserAgent(Account? account)
-        => account?.UserAgent is { Length: > 0 } ua ? ua : DefaultUserAgent;
-
-    /// <summary>
     /// Whether the startup "re-sign-in required (security data could not be read)" surface should be
     /// flagged: at least one account was dropped at load because its DPAPI blob would not decrypt AND
     /// there is no active account (a surviving account that loaded fine means the user is signed in,
@@ -530,7 +515,7 @@ public partial class App : Application
     /// deliberate sign-out must NOT resurface the "security data could not be read" copy (false in,
     /// false out). Pure + internal so the promise the inline comment in
     /// <see cref="SyncViewModelFromServices"/> makes is unit-tested directly (U6/R4), matching the
-    /// <see cref="ResolveSeedUserAgent"/> / <see cref="ShouldFlagSecurityDataUnreadable"/> pattern.
+    /// <see cref="ClaudeApi.ResolveSeedUserAgent"/> / <see cref="ShouldFlagSecurityDataUnreadable"/> pattern.
     /// </summary>
     internal static bool RetireSecurityDataUnreadable(bool latched, bool isAuthenticated)
         => !isAuthenticated && latched;
@@ -551,56 +536,101 @@ public partial class App : Application
     // ============================================================================================
 
     /// <summary>
-    /// Resolve the App.xaml tray icon, give it its identity, and register it with the shell. Returns
-    /// false when the icon could not be created even after a fresh-GUID retry; the app has then
-    /// already requested <see cref="Application.Shutdown()"/> and the caller must stop.
+    /// Resolve the App.xaml tray icon, wire it, and start putting it on the taskbar. When the taskbar
+    /// cannot take it yet, <see cref="TrayIconRegistration"/> keeps trying while the rest of startup
+    /// carries on: polling runs, and starting the exe again still opens the panel.
+    /// </summary>
+    private void AcquireTrayIcon()
+    {
+        var tray = (TaskbarIcon)FindResource("TrayIcon");
+        _trayIcon = tray;
+
+        // Left-click toggles the flyout. Wired in code (App.xaml declares no LeftClickCommand binding,
+        // since the resource has no DataContext) so the shell is self-consistent.
+        tray.TrayLeftMouseUp += (_, _) => ShowFlyout(fromTrayClick: true);
+
+        tray.ContextMenu = BuildTrayContextMenu();
+
+        // Explorer restarted, or the main display changed scale. The library adds the icon again by
+        // itself (its handler runs before this one), but with the last image the taskbar took, which
+        // may be out of date or already disposed. Draw and send a new one.
+        tray.TrayIcon.MessageWindow.TaskbarCreated += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _renderer?.ResetSignature();
+            RefreshIcon();
+        }));
+
+        _trayRegistration = new TrayIconRegistration(
+            tryRegister: () => TryRegisterTrayIcon(tray),
+            onRegistered: ShowFirstRunTrayNoticeIfDue,
+            onGaveUp: QuitWithoutATrayIcon,
+            new DispatcherDelayedAction(Dispatcher));
+        _trayRegistration.Start();
+    }
+
+    /// <summary>
+    /// One try at putting the icon on the taskbar: why it failed, or null when the icon is there.
     ///
     /// The Id is path-derived (<see cref="TrayIconIdentity"/>) rather than a fixed literal: Windows
     /// binds an unsigned exe's tray GUID to the path that first registered it, so a fixed GUID makes
     /// <c>Shell_NotifyIcon(NIM_ADD)</c> fail the moment the same exe runs from another path (a move,
     /// a rename, a re-download saved as "ClaudeBatteryWin (1).exe"). That failure surfaces here as an
     /// <see cref="InvalidOperationException"/> from <c>ForceCreate</c>; a stale registration for
-    /// the same path can still trip it, so one retry with a throwaway GUID (pinning lost, icon
-    /// present) precedes giving up. The flyout's <c>Shell_NotifyIconGetRect</c> keys on whichever Id
-    /// finally registered, so <see cref="FlyoutWindow.TrayIconGuid"/> is read back AFTER creation.
+    /// the same path can still trip it, so each try falls back to a throwaway GUID (pinning lost, icon
+    /// present). The flyout's <c>Shell_NotifyIconGetRect</c> keys on whichever Id finally registered,
+    /// so <see cref="FlyoutWindow.TrayIconGuid"/> is read back AFTER creation.
     /// </summary>
-    private bool AcquireTrayIcon()
+    private static Exception? TryRegisterTrayIcon(TaskbarIcon tray)
     {
-        _trayIcon = (TaskbarIcon)FindResource("TrayIcon");
-        _trayIcon.Id = TrayIconIdentity.Current;
+        Exception? failure = null;
 
-        // Left-click toggles the flyout. Wired in code (App.xaml declares no LeftClickCommand binding,
-        // since the resource has no DataContext) so the shell is self-consistent.
-        _trayIcon.TrayLeftMouseUp += (_, _) => ShowFlyout(fromTrayClick: true);
+        // The library may have added the icon since the last try, when Explorer announced itself.
+        if (!tray.TrayIcon.IsCreated)
+        {
+            failure = TryCreateTrayIcon(tray, TrayIconIdentity.Current) is null
+                ? null
+                : TryCreateTrayIcon(tray, FallbackTrayId);
+            if (failure is not null)
+            {
+                // Neither was taken, so the taskbar is not answering. Put the real Id back for the
+                // library's own try when Explorer announces itself, so a pinned icon stays pinned.
+                tray.Id = TrayIconIdentity.Current;
+            }
+        }
 
-        _trayIcon.ContextMenu = BuildTrayContextMenu();
+        FlyoutWindow.TrayIconGuid = tray.Id;
+        return failure;
+    }
 
-        // ForceCreate ensures the Win32 icon exists immediately at startup, with no taskbar window
-        // present (R1). registerAlsoInWow64 = false: this is a 64-bit (win-x64) build.
+    /// <summary>
+    /// The throwaway tray GUID, which no path can be bound to. One per run, not one per try: the
+    /// library first deletes any icon that already has the Id it is adding, so a try that got half way
+    /// leaves nothing behind for the next one to double.
+    /// </summary>
+    private static readonly Guid FallbackTrayId = Guid.NewGuid();
+
+    private static InvalidOperationException? TryCreateTrayIcon(TaskbarIcon tray, Guid id)
+    {
         try
         {
-            _trayIcon.ForceCreate(enablesEfficiencyMode: false);
+            tray.Id = id;
+            // ForceCreate adds the Win32 icon at once, although the app has no window.
+            tray.ForceCreate(enablesEfficiencyMode: false);
+            return null;
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex)
         {
-            // Drop any half-registered icon, then retry once under a GUID no path can be bound to.
-            _trayIcon.TrayIcon.TryRemove();
-            _trayIcon.Id = Guid.NewGuid();
-            try
-            {
-                _trayIcon.ForceCreate(enablesEfficiencyMode: false);
-            }
-            catch (InvalidOperationException ex)
-            {
-                WriteCrashLog("tray-icon", new InvalidOperationException("tray icon could not be created", ex));
-                MessageBox.Show($"Claude Battery could not add its tray icon: {ex.Message}", "Claude Battery");
-                Shutdown();
-                return false;
-            }
+            return ex;
         }
+    }
 
-        FlyoutWindow.TrayIconGuid = _trayIcon.Id;
-        return true;
+    /// <summary>The taskbar never took the icon. Without one the app cannot be reached, so say so and
+    /// quit.</summary>
+    private void QuitWithoutATrayIcon(Exception reason)
+    {
+        WriteCrashLog("tray-icon", new InvalidOperationException("tray icon could not be created", reason));
+        MessageBox.Show($"Claude Battery could not add its tray icon: {reason.Message}", "Claude Battery");
+        Shutdown();
     }
 
     /// <summary>What to do about the first-run tray notice (R44, KTD13).</summary>
@@ -720,7 +750,7 @@ public partial class App : Application
             {
                 // Raw exe (not a Velopack install): a check would no-op, so hand the user the
                 // download page instead, matching the Settings update row.
-                OpenReleasesPage();
+                OpenDownloadPage();
                 return;
             }
 
@@ -802,7 +832,36 @@ public partial class App : Application
         }
 
         var size = Math.Max(16, GetSystemMetrics(SM_CXSMICON));
-        var bitmap = _renderer.Render(state, theme, countdown, size);
+        var tray = _trayIcon;
+        DrawIcon(_renderer, state, theme, countdown, size, icon =>
+        {
+            // Setting Icon does not say whether the shell took it, but only a taken one reaches TrayIcon.
+            tray.Icon = icon;
+            return tray.TrayIcon.Icon == icon.Handle;
+        });
+
+        // The icon was on the taskbar and is gone: Explorer restarted, and the library tries only once
+        // to add it again. Without this the app would run on with no icon until it was restarted. This
+        // comes last so that the icon is added with the image set above. The library keeps the last image
+        // the old Explorer took, and if that Explorer refused a newer one, the kept one is disposed.
+        if (_trayRegistration is { IsRegistered: true } && !tray.TrayIcon.IsCreated)
+        {
+            TryRegisterTrayIcon(tray);
+        }
+    }
+
+    /// <summary>
+    /// Draw the icon and hand it to <paramref name="send"/>, unless nothing about it changed. Explorer
+    /// can refuse it while it restarts or hangs, and <paramref name="send"/> then returns false. The
+    /// renderer has already noted the drawing as shown by that time, so a refusal makes it forget: the
+    /// next refresh draws and sends the icon again instead of keeping an old battery on the taskbar.
+    /// Internal so that this is tested without a taskbar.
+    /// </summary>
+    internal static void DrawIcon(
+        TrayIconRendererHost renderer, TrayRenderState state, ThemeBucket theme, string countdown, int size,
+        Func<Icon, bool> send)
+    {
+        var bitmap = renderer.Render(state, theme, countdown, size);
         if (bitmap is null)
         {
             return; // signature matched; keep the current icon
@@ -817,7 +876,10 @@ public partial class App : Application
             try
             {
                 using var icon = Icon.FromHandle(hicon);
-                _trayIcon.Icon = (Icon)icon.Clone();
+                if (!send((Icon)icon.Clone()))
+                {
+                    renderer.ResetSignature();
+                }
             }
             finally
             {
@@ -827,9 +889,9 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// The tray tooltip: the app name alone when there is no usage snapshot, else the two remaining
-    /// percentages and, when the countdown toggle yields a value, the session reset countdown that
-    /// the square icon no longer draws. Stays well under the shell's 127-character tooltip limit.
+    /// The tray tooltip: the app name alone when there is no usage snapshot, else what is left of each
+    /// limit Claude reported and, when the countdown toggle yields a value, the session reset countdown
+    /// that the square icon no longer draws. Stays well under the shell's 127-character tooltip limit.
     /// Pure + internal so it is unit-tested directly.
     /// </summary>
     internal static string BuildTooltip(UsageReading? reading, string countdown)
@@ -839,19 +901,27 @@ public partial class App : Application
             return "Claude Battery";
         }
 
+        if (!reading.Snapshot.HasPlanLimits)
+        {
+            return "Claude Battery - No usage limits reported";
+        }
+
         // The session figure is the display value, the same one the icon draws and the panel shows.
         var session = Math.Round(reading.SessionDisplayRemaining);
         var weekly = Math.Round(reading.Snapshot.WeeklyRemaining);
-        var text = $"Claude Battery - Session {session}% - Weekly {weekly}%";
+        var text = reading.Snapshot.HasSessionLimit
+            ? $"Claude Battery - Session {session}% - Weekly {weekly}%"
+            : $"Claude Battery - Weekly {weekly}%";
         return countdown.Length > 0 ? $"{text} - resets in {countdown}" : text;
     }
 
     /// <summary>
     /// Map the polling/auth state to the tray render branch. The branch logic lives in the pure,
-    /// unit-tested <see cref="TrayRenderState.Resolve"/>: auth-failed -> faded "!"; an account with a
-    /// usable snapshot -> the battery (even when stale, matching the flyout, issue #9); no account ->
-    /// the hollow outline; with no snapshot, repeated hard failures -> "!", a sustained stale window
-    /// -> "...", an in-flight first poll -> a solid "...".
+    /// unit-tested <see cref="TrayRenderState.Resolve"/>: a refusal the user has to act on -> faded "!";
+    /// an account with a usable snapshot -> the battery, or "-" when Claude reported no limits (even when
+    /// old, matching the flyout, issue #9);
+    /// no account -> the hollow outline; with no snapshot, a failure -> "!", an in-flight first poll ->
+    /// a solid "...".
     /// </summary>
     private TrayRenderState ResolveTrayState()
     {
@@ -861,10 +931,9 @@ public partial class App : Application
         return TrayRenderState.Resolve(
             isAuthenticated: store?.IsAuthenticated ?? false,
             serviceReady: svc is not null,
-            authFailed: svc?.AuthFailed ?? false,
+            refusal: svc?.Refusal,
             latestUsage: svc?.LatestReading,
-            consecutiveFailures: svc?.ConsecutiveFailures ?? 0,
-            isStale: svc?.IsStale ?? true);
+            isFailing: svc?.IsFailing ?? false);
     }
 
     // ============================================================================================
@@ -895,6 +964,9 @@ public partial class App : Application
             _flyout = new FlyoutWindow { DataContext = _flyoutViewModel };
             _flyout.ApplyTheme(_themeWatcher?.CurrentAppBucket ?? ThemeBucket.Light);
             WireFlyoutInteractions(_flyout);
+            // Alt+F4 closes the panel for good, and WPF cannot show a closed window again. Forget it,
+            // so the next click builds a new one.
+            _flyout.Closed += (_, _) => _flyout = null;
         }
 
         if (fromTrayClick && _flyout.IsVisible && !_flyoutViewModel.SuppressDismissOnDeactivate)
@@ -908,6 +980,7 @@ public partial class App : Application
             return; // the click that just dismissed the flyout; not a request to reopen it
         }
 
+        _usageService?.RetryIfFailing();
         SyncViewModelFromServices();
         _flyout.ApplyTheme(_themeWatcher?.CurrentAppBucket ?? ThemeBucket.Light);
         _flyout.ShowAtTray();
@@ -916,22 +989,22 @@ public partial class App : Application
     /// <summary>
     /// Wire the flyout's interactive affordances (the integration glue the view-model deliberately
     /// does not own). The U10 XAML declares named buttons but no <c>Click</c> handlers; the
-    /// composition root attaches them here, routing into the live services. Account switching and
-    /// account management are owned by the Settings window (the flyout account rows are display-only
-    /// in v1), so they are not wired from the flyout.
+    /// composition root attaches them here, routing into the live services. The account rows and the
+    /// failure card's buttons have commands of the view-model instead.
     /// </summary>
     private void WireFlyoutInteractions(FlyoutWindow flyout)
     {
         HookButton(flyout, "SignInButton", BeginLogin);
-        HookButton(flyout, "ReauthButton", BeginLogin);
         HookButton(flyout, "ReauthSecurityButton", BeginLogin);
         HookButton(flyout, "AddAccountLinkButton", BeginLogin);
+        HookButton(flyout, "AddAccountRowButton", BeginLogin);
         HookButton(flyout, "LoginErrorTryAgainButton", () => _authManager?.RetryLogin());
         HookButton(flyout, "UpdateLinkButton", () => _ = ApplyUpdateAsync());
-        // Error panel: sign in again, or retry now. HandleResume restarts polling with the one-shot
-        // no-network grace and is a no-op when auth has failed or nothing is being polled.
-        HookButton(flyout, "ErrorSignInButton", BeginLogin);
-        HookButton(flyout, "ErrorRetryButton", () => _usageService?.HandleResume());
+        HookButton(flyout, "SettingsButton", () =>
+        {
+            flyout.Hide(); // it is above every other window, and would cover Settings
+            OpenSettings();
+        });
     }
 
     /// <summary>
@@ -984,8 +1057,10 @@ public partial class App : Application
             if (svc is not null)
             {
                 _flyoutViewModel.LatestReading = svc.LatestReading;
-                _flyoutViewModel.AuthFailed = svc.AuthFailed;
-                _flyoutViewModel.ConsecutiveFailures = svc.ConsecutiveFailures;
+                _flyoutViewModel.Refusal = svc.Refusal;
+                _flyoutViewModel.IsFailing = svc.IsFailing;
+                _flyoutViewModel.NoAnswerCame = svc.NoAnswerCame;
+                _flyoutViewModel.IsRequestRunning = svc.IsRequestRunning;
                 _flyoutViewModel.LastSuccessfulFetch = svc.LastSuccessfulFetch;
             }
 
@@ -1085,20 +1160,8 @@ public partial class App : Application
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            // Repoint the transport at the WebView2-captured UA (necessary for Cloudflare), then
-            // poll the newly active account and refresh the UI.
-            if (_authManager?.CapturedUserAgent is { Length: > 0 } ua)
-            {
-                RebuildApiWithUserAgent(ua);
-            }
-
-            // The sign-in may have written the plan fields; publish before the first poll reads them.
-            PublishPolledAccount();
-            if (_accountStore?.ActiveAccount is { } active)
-            {
-                _usageService?.StartPolling(active.OrganizationId);
-            }
-
+            // Polling is not started here. Every sign-in that works has changed the active account or its
+            // session, so OnActiveAccountChanged has done that already, with that account's User-Agent.
             SyncViewModelFromServices();
             RefreshIcon();
             // An open Settings window shows the new account without a reopen.
@@ -1143,6 +1206,10 @@ public partial class App : Application
         }
 
         _settingsWindow.Show();
+        if (_settingsWindow.WindowState == WindowState.Minimized)
+        {
+            _settingsWindow.WindowState = WindowState.Normal; // neither Show nor Activate restores it
+        }
         _settingsWindow.Activate();
 
         // When invoked from the login error surface's "Sign in manually" affordance, land the user
@@ -1183,15 +1250,15 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Open the GitHub Releases page in the default browser: the raw-exe build cannot self-update,
-    /// so "Check for Updates" hands the user the download page instead. A missing browser handler
+    /// Open the download page in the default browser: the raw-exe build cannot self-update, so "Check for
+    /// Updates" hands the user that page instead. A missing browser handler
     /// (<see cref="Win32Exception"/>) is ignored; there is no surface on the tray menu to report it.
     /// </summary>
-    private static void OpenReleasesPage()
+    private static void OpenDownloadPage()
     {
         try
         {
-            Process.Start(new ProcessStartInfo(ReleasesPageUrl) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(UpdateService.DownloadPageUrl) { UseShellExecute = true });
         }
         catch (Win32Exception)
         {
@@ -1241,12 +1308,12 @@ public partial class App : Application
                 && svc.LastSuccessfulFetch is { } fetched && fetched != _lastNotifiedFetch)
             {
                 _lastNotifiedFetch = fetched;
-                // Pass the session reset so the Notifier can clear its latch on a window rollover (U13).
-                _notifier?.Evaluate(active, usage.WeeklyRemaining, usage.SessionResetDate);
+                _notifier?.Evaluate(active, usage);
             }
 
             RefreshIcon();
             SyncViewModelFromServices();
+            _ = _launchOwnerCheck?.RunAsync();
         }));
     }
 
@@ -1263,6 +1330,11 @@ public partial class App : Application
 
     private void OnActiveAccountChanged()
     {
+        // At once, not with the rest: the shared jar gets the new account's cookies next. A poll of
+        // the old organization must not go out with them, and an answer still on its way must not put the
+        // old account's session back in the jar, where the new account would go on polling with it.
+        _usageService?.StopPolling();
+
         Dispatcher.BeginInvoke(new Action(() =>
         {
             // Publish the new active account before SwitchAccount arms the next poll (review F1).
@@ -1272,9 +1344,8 @@ public partial class App : Application
                 // Re-seed the transport with the activated account's persisted UA (review F2): the
                 // U2 cold-start seed alone left an in-session switch polling the target account's
                 // cookies under the PREVIOUS account's UA (a Cloudflare mismatch when their captured
-                // UAs differ). Same swap plumbing as the login path; also keeps the fallback-UA
-                // escalation flag honest for accounts with no persisted UA.
-                RebuildApiWithUserAgent(ResolveSeedUserAgent(active));
+                // UAs differ). Same swap plumbing as the login path.
+                RebuildApiWithUserAgent(ClaudeApi.ResolveSeedUserAgent(active));
                 _usageService?.SwitchAccount(active.OrganizationId);
             }
             else
@@ -1351,7 +1422,7 @@ public partial class App : Application
         _countdownTimer.Tick += (_, _) =>
         {
             RefreshIcon();
-            // The flyout's "Updated N minutes ago" + countdowns also drift with wall-clock time.
+            // The flyout's "Usage updated N minutes ago" + countdowns also drift with wall-clock time.
             if (_flyout is { IsVisible: true })
             {
                 _flyoutViewModel?.Refresh();
@@ -1425,6 +1496,9 @@ public partial class App : Application
 
         _updateSchedule?.Dispose();
         _updateSchedule = null;
+
+        _trayRegistration?.Dispose();
+        _trayRegistration = null;
 
         // Stop the single theme-debounce timer so no post-shutdown tick fires (U11).
         _themeDebounceTimer?.Stop();
@@ -1518,20 +1592,6 @@ public partial class App : Application
     // ============================================================================================
     // Constants + interop
     // ============================================================================================
-
-    /// <summary>
-    /// The fallback outbound User-Agent used only before a WebView2 login captures the real session
-    /// UA this run. It matches a current Chromium-Edge WebView2 UA shape so a restored-account first
-    /// poll is plausible; the captured UA replaces it on the first successful login
-    /// (<see cref="RebuildApiWithUserAgent"/>). UA match is necessary, not sufficient, for Cloudflare
-    /// (the U2 spike resolves whether the SocketsHttpHandler poll clears it at all).
-    /// </summary>
-    private const string DefaultUserAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-        + "Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
-
-    /// The GitHub Releases page the raw-exe build points at, since it cannot self-update.
-    private const string ReleasesPageUrl = "https://github.com/Reebz/claude-battery/releases";
 
     /// <summary>
     /// The shipped version for the crash log header. Assembly version, not Assembly.Location /
@@ -1782,6 +1842,13 @@ public partial class App : Application
     // The shell's small-icon cell size (GetSystemMetrics(SM_CXSMICON)): 16 at 100% scaling, 24 at
     // 150%, 32 at 200%. Rendering at this size keeps the tray icon crisp instead of shell-upscaled.
     private const int SM_CXSMICON = 49;
+
+    // AllowSetForegroundWindow: any process may come to the front.
+    private const int ASFW_ANY = -1;
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(int processId);
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);

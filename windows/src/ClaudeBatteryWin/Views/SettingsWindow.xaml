@@ -28,6 +28,12 @@
         <SolidColorBrush x:Key="SettingsErrorTextBrush" Color="#FFE74C3C" />
         <SolidColorBrush x:Key="SettingsSuccessTextBrush" Color="#FF4CAF50" />
 
+        <!-- The Windows theme gives a check box its own text colour, black, which wins over the
+             Foreground the window hands down and cannot be read on this background. -->
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="{DynamicResource SettingsForegroundBrush}" />
+        </Style>
+
         <Style x:Key="SectionHeader" TargetType="TextBlock">
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="FontSize" Value="13" />
@@ -58,6 +64,15 @@
                       Checked="OnLaunchAtLoginToggled"
                       Unchecked="OnLaunchAtLoginToggled"
                       AutomationProperties.Name="Launch at login" />
+            <!-- Why the setting went back to off. The keyboard focus stays on the setting, so a screen
+                 reader reads this line only because it is a live region. -->
+            <TextBlock x:Name="LaunchAtLoginStatus"
+                       Style="{StaticResource Caption}"
+                       Margin="24,4,0,0"
+                       Foreground="{DynamicResource SettingsErrorTextBrush}"
+                       Visibility="Collapsed"
+                       AutomationProperties.LiveSetting="Polite"
+                       Text="This copy is temporary. Quit it, extract the zip, then start the app from there." />
 
             <CheckBox x:Name="NotificationsToggle"
                       Content="Low usage notifications"
@@ -114,7 +129,7 @@
                       AutomationProperties.Name="Tray icon style" />
             <TextBlock Style="{StaticResource Caption}"
                        Margin="0,2,0,0"
-                       Text="Stacked Bars draws two thin bars, session above weekly. Dual Arc Gauge draws two rings, matching the dials in the panel." />
+                       Text="Stacked Bars draws two thin bars, session above weekly. Dual Arc Gauge draws two rings, weekly outside and session inside." />
 
             <!-- R44: the first-run notice shows once. A user who dismissed it, or who never saw it
                  because Windows dropped the toast, can read the same instructions here. -->
@@ -185,7 +200,6 @@
                     <!-- Org picker, shown only when a paste resolves to multiple orgs (no match). -->
                     <StackPanel x:Name="OrgPickerPanel" Margin="0,10,0,0" Visibility="Collapsed">
                         <ComboBox x:Name="OrgPicker"
-                                  DisplayMemberPath="DisplayName"
                                   AutomationProperties.Name="Choose an organization" />
                         <Button x:Name="UseOrgButton"
                                 Content="Use this organization"
@@ -203,7 +217,7 @@
             <Border Style="{StaticResource Card}">
                 <StackPanel>
                     <TextBlock Style="{StaticResource Caption}"
-                               Text="Records sign-in events, which plan your account is on, and how much of your session and weekly limits is left, to help diagnose problems. Hosts the sign-in window blocked, including a company identity provider, are recorded by name. No passwords, tokens, emails, or account names are saved." />
+                               Text="Records sign-in events, why a usage check or a sign-in page failed, which plan your account is on, and how much of your session and weekly limits is left, to help diagnose problems. Hosts the sign-in window blocked, including a company identity provider, are recorded by name. No passwords, tokens, emails, or account names are saved." />
 
                     <CheckBox x:Name="DiagnosticsToggle"
                               Content="Enable diagnostic logging"
@@ -236,7 +250,7 @@
             </Border>
 
             <!-- Version / update row (bound to the U12 UpdateService). On a build the updater
-                 cannot manage (the raw exe) the row says so and the button opens the releases page. -->
+                 cannot manage (the raw exe) the row says so and the button opens the download page. -->
             <TextBlock Style="{StaticResource SectionHeader}" Text="ABOUT" />
             <Border Style="{StaticResource Card}">
                 <Grid>

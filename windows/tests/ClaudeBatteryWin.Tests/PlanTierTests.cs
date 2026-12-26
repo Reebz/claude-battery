@@ -91,7 +91,6 @@ public sealed class PlanTierTests : IDisposable
         Assert.Equal("default_claude_max_5x", org.RateLimitTier);
         Assert.Equal(new[] { "claude_max", "chat" }, org.Capabilities);
         Assert.Equal("stripe_subscription", org.BillingType);
-        Assert.Equal("user@acme.com", org.EmailAddress);
     }
 
     [Fact]
@@ -119,7 +118,6 @@ public sealed class PlanTierTests : IDisposable
     [InlineData("\"capabilities\":\"claude_max\"")]
     [InlineData("\"name\":42")]
     [InlineData("\"billing_type\":true")]
-    [InlineData("\"email_address\":[]")]
     public void WrongTypedOptionalField_ReadsAsAbsentAndTheRestOfTheResponseSurvives(string malformed)
     {
         // Covers R15: the whole sign-in used to fail as a connection error over a field the app only
@@ -263,7 +261,6 @@ public sealed class PlanTierTests : IDisposable
                 new Organization
                 {
                     Uuid = "org-1",
-                    EmailAddress = "user@acme.com",
                     RateLimitTier = "default_claude_max_5x",
                     Capabilities = new List<string> { "claude_max" },
                     BillingType = "stripe_subscription",

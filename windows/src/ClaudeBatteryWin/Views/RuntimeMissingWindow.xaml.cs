@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Controls;
 using ClaudeBatteryWin.Services;
 
 namespace ClaudeBatteryWin.Views;
@@ -26,6 +27,7 @@ public partial class RuntimeMissingWindow : Window
 
     private readonly WebView2Runtime _runtime;
     private bool _installing;
+    private bool _closed;
 
     /// <summary>
     /// True once a runtime is available (already installed when the window opened, or installed
@@ -37,6 +39,7 @@ public partial class RuntimeMissingWindow : Window
     {
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         InitializeComponent();
+        Closed += (_, _) => _closed = true;
 
         // Defensive: if the runtime appeared between the gate check and this window opening
         // (a concurrent install, say), do not make the user click Install for nothing. The close
@@ -51,6 +54,17 @@ public partial class RuntimeMissingWindow : Window
                 Close();
             };
         }
+        else
+        {
+            // "Not now" leaves an install running. Show that one, instead of offering another.
+            Loaded += async (_, _) =>
+            {
+                if (_runtime.IsInstalling)
+                {
+                    await RunBootstrapAsync();
+                }
+            };
+        }
     }
 
     private async void OnInstallClicked(object sender, RoutedEventArgs e)
@@ -60,14 +74,8 @@ public partial class RuntimeMissingWindow : Window
 
     private void OnCancelClicked(object sender, RoutedEventArgs e)
     {
-        if (_installing)
-        {
-            // An install is in flight; a re-click of the now-"Not now" cancel is ignored so we do
-            // not tear the window down from under the running bootstrapper. The process keeps
-            // going; the user can reopen via the tray to see the result.
-            return;
-        }
-
+        // Also closes the window during an install, which carries on without it. The next sign-in
+        // looks for the runtime again, and its window joins an install that still runs.
         RuntimeReady = _runtime.IsAvailable();
         DialogResult = RuntimeReady;
         Close();
@@ -98,6 +106,13 @@ public partial class RuntimeMissingWindow : Window
             // EnsureRuntimeAsync already swallows install failures into Failed; this catch is a
             // belt-and-suspenders guard so an unexpected throw never crashes the window.
             SetFailedState(InstallFailedText);
+            return;
+        }
+
+        // The window can be closed while the install runs. There is then nobody to tell, and setting
+        // DialogResult on a closed dialog throws, which would end the app.
+        if (_closed)
+        {
             return;
         }
 
@@ -143,6 +158,8 @@ public partial class RuntimeMissingWindow : Window
         CancelButton.Content = "Not now";
         GetFromMicrosoftButton.Visibility = Visibility.Collapsed;
         StatusText.Text = "Downloading and installing the WebView2 runtime...";
+        // A failed attempt before this one left the line in the error colour.
+        StatusText.SetResourceReference(TextBlock.ForegroundProperty, "RuntimeMissingMutedBrush");
         StatusText.Visibility = Visibility.Visible;
         InstallProgress.Visibility = Visibility.Visible;
     }

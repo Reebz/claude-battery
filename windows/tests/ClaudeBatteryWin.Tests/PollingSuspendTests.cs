@@ -1,3 +1,5 @@
+using System.IO;
+using System.Net;
 using ClaudeBatteryWin.Models;
 using ClaudeBatteryWin.Services;
 using Xunit;
@@ -5,16 +7,15 @@ using Xunit;
 namespace ClaudeBatteryWin.Tests;
 
 /// <summary>
-/// U9: nothing polls while a sign-in is rewriting the shared cookie jar (R22, KTD3).
+/// Nothing polls while a sign-in is checked and stored.
 ///
-/// The bug this closes: a poll already in flight reads the jar the sign-in is rewriting, gets a 401
-/// back because the credentials are half-written or belong to another account, and marks a perfectly
-/// healthy account expired - with polling stopped and nothing left to restart it. The account looks
-/// signed out to the user, and cancelling the sign-in does not bring it back.
+/// What this closes: the cookies that come with the answer to a poll go into the same jar as those of
+/// the account just signed in to, so a late answer could put the previous account's session over the new
+/// one. The answer can also be about the very session the sign-in replaces, and a 401 would then mark an
+/// account expired just as it is repaired.
 ///
 /// Cancelling the poll is not enough on its own. The suspend waits for the in-flight poll to finish,
-/// and a response that lands after that is discarded the same way one from a superseded account
-/// switch is.
+/// and what that poll found out is discarded the same way as from a superseded account switch.
 /// </summary>
 public class PollingSuspendTests
 {
@@ -74,7 +75,7 @@ public class PollingSuspendTests
         var poll = service.PollUsageAsync(CancellationToken.None);
         var suspend = service.SuspendPollingAsync();
 
-        // Nothing may claim the jar is free while a request is still reading it.
+        // Nothing may be stored while a request can still write its cookies.
         Assert.False(suspend.IsCompleted);
 
         gate.SetResult(Response());
@@ -137,6 +138,89 @@ public class PollingSuspendTests
         Assert.Equal(1, api.UsageCalls);
     }
 
+    // --- The sign-in's side of it ---------------------------------------------------------------
+
+    [Theory]
+    [InlineData("window")]
+    [InlineData("paste")]
+    public async Task ALateAnswerToAPoll_NeverPutsItsSessionOverTheOneJustSignedInTo(string route)
+    {
+        // This is why a sign-in waits for the running poll. The cookies of its answer go into the shared jar,
+        // a new session key too. Coming in after Bob's cookies, Alice's would replace his, and his entry
+        // would show her usage.
+        using var files = new TempFolder();
+        var jar = new CookieContainer();
+        var store = files.NewStore(jar);
+        // Both from the same browser: an account from another one replaces the transport the poll is on.
+        store.UpsertAccount(SignInRig.Stored(
+            "alice@example.com", "sk-ALICE", "org-a", userAgent: route == "window" ? SignInRig.WindowUserAgent : null));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-ALICE", "alice@example.com", "org-a");
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Server.AnswersInstead = (path, _) =>
+        {
+            if (path != "/api/organizations/org-a/usage")
+            {
+                return null;
+            }
+            var answer = FakeClaudeServer.Answer("200 without an address");
+            answer.Headers.Add("Set-Cookie", "sessionKey=sk-ALICE-2; Domain=.claude.ai; Path=/; Secure");
+            return answer;
+        };
+        var arrives = new TaskCompletionSource();
+        rig.Server.Holds = ("/api/organizations/org-a/usage", arrives.Task);
+        var poll = rig.StartPollAsync();
+
+        var signIn = rig.SignInAsync(route, "sk-BOB");
+        await Task.WhenAny(signIn, Task.Delay(300)); // long enough for a sign-in that does not wait
+        arrives.SetResult();
+        await poll;
+        await signIn;
+
+        Assert.Equal("bob@example.com", store.ActiveAccount!.Email);
+        Assert.Equal("sk-BOB", SignInRig.SessionKeyIn(jar));
+    }
+
+    [Fact]
+    public async Task ClosingTheWindowWhileTheLastPollFinishes_LeavesTheActiveAccountsCookiesInTheJar()
+    {
+        using var files = new TempFolder();
+        var jar = new CookieContainer();
+        var store = files.NewStore(jar);
+        store.UpsertAccount(SignInRig.Stored("alice@example.com", "sk-ALICE", "org-a", userAgent: "UA/Alice"));
+        var rig = new SignInRig(store, jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        rig.Manager.OnSuspendPolling = () =>
+        {
+            rig.Window.RaiseClosed();
+            return Task.CompletedTask;
+        };
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+
+        Assert.Empty(rig.Server.Requests); // the closed sign-in asked claude.ai nothing
+        Assert.Equal(("sk-ALICE", "UA/Alice"), Assert.Single(rig.Resumes));
+    }
+
+    private sealed class TempFolder : IDisposable
+    {
+        private readonly string _root = Path.Combine(Path.GetTempPath(), "cbw-suspend-tests", Guid.NewGuid().ToString("N"));
+
+        public AccountStore NewStore(CookieContainer jar) =>
+            new(jar, new SecretStore(Path.Combine(_root, "secrets")), Path.Combine(_root, "accounts.json"));
+
+        public void Dispose()
+        {
+            try
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
     // --- Fakes ---------------------------------------------------------------------------------
 
     private sealed class FakeApi : IClaudeApi
@@ -153,10 +237,17 @@ public class PollingSuspendTests
         public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken)
             => Task.FromResult<Credits?>(null);
 
-        public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
-            => Task.FromResult<string?>(null);
+        public Task<SessionOwner> GetSessionOwnerAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
+            => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
 
-        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+        public Task<SessionOwner> GetStoredSessionOwnerAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+            CancellationToken cancellationToken)
+            => Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+
+        public Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+            string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
             => Task.FromResult<IReadOnlyList<Organization>>(Array.Empty<Organization>());
     }
 
@@ -164,6 +255,7 @@ public class PollingSuspendTests
     {
         public bool IsAvailable => true;
         public event EventHandler? AvailabilityChanged { add { } remove { } }
+        public event EventHandler? AddressChanged { add { } remove { } }
     }
 
     /// <summary>A scheduler that stores the callback instead of firing it, so a test drives polls
@@ -171,6 +263,8 @@ public class PollingSuspendTests
     private sealed class TestSchedulerClock : ISchedulerClock
     {
         public DateTimeOffset Now { get; set; } = new(2026, 9, 14, 12, 0, 0, TimeSpan.Zero);
+
+        public TimeSpan Uptime => TimeSpan.Zero;
 
         public void Arm(TimeSpan delay, Action callback) { }
 

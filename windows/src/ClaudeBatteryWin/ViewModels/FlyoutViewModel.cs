@@ -5,33 +5,29 @@ using System.Runtime.CompilerServices;
 using System.Windows.Input;
 using ClaudeBatteryWin.Icons;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 
 namespace ClaudeBatteryWin.ViewModels;
 
 /// <summary>
-/// The eight popover content states, in the exact selection order of the Mac
+/// The popover content states, in the selection order of the Mac
 /// <c>UsagePopoverView.body</c> (Views/UsagePopoverView.swift). The view-model resolves one of
 /// these from its inputs every time a source changes; the XAML shows the matching panel. The
 /// FlyoutStateTests assert this resolution (a state-machine table test), never the rendered pixels.
 ///
-/// Order is load-bearing, mirroring the Mac if/else cascade exactly:
+/// Order is load-bearing, mirroring the Mac if/else cascade:
 /// <list type="number">
 ///   <item><see cref="SigningIn"/> -- login state is signing-in.</item>
 ///   <item><see cref="LoginError"/> -- login state is an error (carries <see cref="FlyoutViewModel.LoginErrorMessage"/>).</item>
-///   <item><see cref="Unauthenticated"/> -- no active account.</item>
 ///   <item><see cref="ReauthRequired"/> -- no active account AND a saved account's security data
 ///   (DPAPI blob) could not be read (profile copy / SID change); distinct from a plain signed-out
 ///   user so the flyout can say WHY (U6/R4). A Windows-only addition with no Mac analog.</item>
+///   <item><see cref="Unauthenticated"/> -- no active account.</item>
 ///   <item><see cref="Authenticated"/> -- a usable usage snapshot exists.</item>
-///   <item><see cref="AuthFailed"/> -- 401/403 surfaced (session expired).</item>
-///   <item><see cref="Error"/> -- >= 10 consecutive hard failures with no snapshot.</item>
+///   <item><see cref="Failed"/> -- polling failed and there is no snapshot: the
+///   <see cref="FailureCard"/> on its own. The Mac has a branch for each reason here.</item>
 ///   <item><see cref="Loading"/> -- a poll is in flight, no prior snapshot.</item>
 /// </list>
-/// The Mac also distinguishes the login-error card from the failure-error card; that is the
-/// <see cref="LoginError"/> vs <see cref="Error"/> split here. The cascade names the seven Mac
-/// branches (signing-in, login-error, unauthenticated, authenticated, auth-failed, failure-error,
-/// loading -- the "error" the plan lists twice is login-error and failure-error) plus the
-/// Windows-only <see cref="ReauthRequired"/> DPAPI-drop branch.
 /// </summary>
 public enum FlyoutContentState
 {
@@ -40,9 +36,68 @@ public enum FlyoutContentState
     Unauthenticated,
     ReauthRequired,
     Authenticated,
-    AuthFailed,
-    Error,
+    Failed,
     Loading
+}
+
+/// <summary>
+/// Why there is no fresh usage, and what the user can do about it. It stands above the numbers while the
+/// last ones are kept, and alone when there are none.
+/// </summary>
+/// <param name="Icon">One character that Segoe Fluent Icons and Segoe MDL2 Assets both have. The card is
+/// drawn with these fonts only, and any other character comes out as an empty box.</param>
+/// <param name="CanRetry">Whether asking again now can help.</param>
+/// <param name="CanSignIn">Whether signing in again can help.</param>
+public sealed record FailureCard(string Icon, string Title, string Message, bool CanRetry, bool CanSignIn)
+{
+    /// <summary>
+    /// False while a request is out already. Pressing the button again would then do nothing, and look as
+    /// if the app had not noticed.
+    /// </summary>
+    public bool IsRetryEnabled { get; init; } = true;
+
+    /// <summary>
+    /// The card for what the last poll came to, or null when there is nothing the user can do: an ordinary
+    /// failure passes by itself, so while there are numbers they are enough.
+    /// </summary>
+    /// <param name="refusal">Why claude.ai refuses, or null when it does not.</param>
+    /// <param name="hasReading">Whether there are numbers to show.</param>
+    /// <param name="noAnswerCame">Whether the user's own connection can be the reason.</param>
+    public static FailureCard? For(AuthFailureKind? refusal, bool hasReading, bool noAnswerCame) => refusal switch
+    {
+        AuthFailureKind.RegionUnavailable => new(
+            "\uF384", // NetworkOffline
+            "Claude isn't available in your region",
+            "Check your VPN. Retrying automatically.",
+            CanRetry: !refusal.NeedsUser(), CanSignIn: false),
+        AuthFailureKind.CloudflareBlock => new(
+            "\uE7BA", // Warning
+            "Claude is blocking this connection",
+            "This can happen on a VPN or shared network.",
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
+        AuthFailureKind.NoPlanUsage => new(
+            "\uE8D7", // Permissions, a key
+            "This organization has no plan usage",
+            "It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings.",
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
+        AuthFailureKind.OrganizationNotVisible => new(
+            "\uE8D7", // Permissions, a key
+            "This sign-in can no longer see this organization",
+            "Sign in again if you still belong to it, or remove this account in Settings.",
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
+        AuthFailureKind.Session => new(
+            "\uE8D7", // Permissions, a key
+            "Session expired",
+            "Please sign in again to continue.",
+            CanRetry: !refusal.NeedsUser(), CanSignIn: true),
+        _ => hasReading ? null : new(
+            "\uE7BA", // Warning
+            "Unable to reach Claude",
+            noAnswerCame
+                ? "Check your connection. Retrying automatically."
+                : "Claude did not answer as expected. Retrying automatically.",
+            CanRetry: true, CanSignIn: false),
+    };
 }
 
 /// <summary>
@@ -132,6 +187,9 @@ public sealed record GaugeCard
     /// </summary>
     public bool IsWeeklyLimited { get; init; }
 
+    /// <summary>True when the card has the whole row, which puts its lines beside the dial.</summary>
+    public bool IsWide { get; init; }
+
     /// <summary>
     /// The whole dial as one spoken sentence (R37). A screen reader announces each dial once instead
     /// of reading four disconnected fragments, which is why the lines themselves are hidden from it.
@@ -156,6 +214,9 @@ public sealed record ModelBarRow
     public required UsageColor Color { get; init; }
 
     public string PercentLabel => $"{(int)Math.Round(RemainingPercent)}%";
+
+    /// Windows names a row of a list by this for a screen reader.
+    public override string ToString() => $"{Name} {PercentLabel}";
 }
 
 /// <summary>
@@ -208,6 +269,9 @@ public sealed record AccountRow
     public bool IsEditing { get; init; }
 
     public bool IsNotEditing => !IsEditing;
+
+    /// Windows names a row of a list by this for a screen reader.
+    public override string ToString() => DisplayName;
 }
 
 /// <summary>
@@ -270,8 +334,10 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     private bool _securityDataUnreadable;
     private UsageReading? _latestReading;
     private string _signInConfirmation = string.Empty;
-    private bool _authFailed;
-    private int _consecutiveFailures;
+    private AuthFailureKind? _refusal;
+    private bool _isFailing;
+    private bool _noAnswerCame;
+    private bool _isRequestRunning;
     private DateTimeOffset? _lastSuccessfulFetch;
     private IReadOnlyList<Account> _accounts = Array.Empty<Account>();
     private Guid? _activeAccountId;
@@ -285,6 +351,18 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         {
             if (p is Guid id)
             {
+                // The account that is open already. A switch would take its numbers away and drop a request
+                // that is out, so its row asks again when something failed and does nothing otherwise. Only
+                // an ended session is opened again: its polling has stopped, so there is nothing to retry.
+                if (id == _activeAccountId && _refusal != AuthFailureKind.Session)
+                {
+                    if (_isFailing)
+                    {
+                        RetryRequested?.Invoke();
+                    }
+                    return;
+                }
+
                 // A switch from the panel is the user moving on from the sign-in the confirmation
                 // described. Cleared here, not in the ActiveAccountId setter: the sign-in's own switch
                 // reaches that setter on a later dispatcher turn than the confirmation, and would wipe
@@ -301,7 +379,23 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
                 BeginRename(id);
             }
         });
+
+        RetryCommand = new RelayCommand(_ => RetryRequested?.Invoke());
+        SignInCommand = new RelayCommand(_ => SignInRequested?.Invoke());
     }
+
+    // MARK: - The failure card's buttons
+
+    /// <summary>Raised by Retry Now, and by a click on the open account's row while it is failing. The panel
+    /// owns neither the poller nor the sign-in.</summary>
+    public event Action? RetryRequested;
+
+    /// <summary>Raised by Sign In Again.</summary>
+    public event Action? SignInRequested;
+
+    public ICommand RetryCommand { get; }
+
+    public ICommand SignInCommand { get; }
 
     // MARK: - Renaming from the panel (R36)
 
@@ -473,7 +567,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     // MARK: - Account switching (U15)
 
     /// <summary>
-    /// Raised when an account row is activated from the flyout, carrying the row's account id. The
+    /// Raised when an account row is to be opened from the flyout, carrying the row's account id. The
     /// integration layer subscribes and calls <c>AccountStore.SwitchTo</c> (the flyout VM never owns
     /// the store). Mirrors the Mac account list switching on tap (issue #15).
     /// </summary>
@@ -565,16 +659,32 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// <summary>The raw numbers from the latest reading, for the surfaces that need them unconverted.</summary>
     public UsageSnapshot? LatestUsage => _latestReading?.Snapshot;
 
-    public bool AuthFailed
+    /// <inheritdoc cref="UsageService.Refusal"/>
+    public AuthFailureKind? Refusal
     {
-        get => _authFailed;
-        set { if (_authFailed != value) { _authFailed = value; MaybeRefresh(); } }
+        get => _refusal;
+        set { if (_refusal != value) { _refusal = value; MaybeRefresh(); } }
     }
 
-    public int ConsecutiveFailures
+    /// <inheritdoc cref="UsageService.IsFailing"/>
+    public bool IsFailing
     {
-        get => _consecutiveFailures;
-        set { if (_consecutiveFailures != value) { _consecutiveFailures = value; MaybeRefresh(); } }
+        get => _isFailing;
+        set { if (_isFailing != value) { _isFailing = value; MaybeRefresh(); } }
+    }
+
+    /// <inheritdoc cref="UsageService.NoAnswerCame"/>
+    public bool NoAnswerCame
+    {
+        get => _noAnswerCame;
+        set { if (_noAnswerCame != value) { _noAnswerCame = value; MaybeRefresh(); } }
+    }
+
+    /// <inheritdoc cref="UsageService.IsRequestRunning"/>
+    public bool IsRequestRunning
+    {
+        get => _isRequestRunning;
+        set { if (_isRequestRunning != value) { _isRequestRunning = value; MaybeRefresh(); } }
     }
 
     public DateTimeOffset? LastSuccessfulFetch
@@ -657,10 +767,27 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// </summary>
     public bool SuppressDismissOnDeactivate => _loginState.IsLoginInProgress;
 
+    /// <summary>What went wrong with the last poll. Null hides the card.</summary>
+    public FailureCard? FailureCard { get; private set; }
+
+    /// <summary>The card also has to be hidden when it is null: WPF draws a template for empty content too.</summary>
+    public bool HasFailureCard => FailureCard is not null;
+
     // MARK: - Authenticated-section models (null/empty outside the authenticated state)
 
+    /// A card is null when Claude did not report its limit.
     public GaugeCard? SessionCard { get; private set; }
     public GaugeCard? WeeklyCard { get; private set; }
+
+    // Which of the three layouts of the dials shows. The window hides the others through these, because
+    // WPF draws a card for a null one too.
+    public bool ShowBothDials => SessionCard is not null;
+    public bool ShowWeeklyOnly => SessionCard is null && WeeklyCard is not null;
+    public bool ShowNoPlanLimits => State == FlyoutContentState.Authenticated && WeeklyCard is null;
+
+    /// <summary>What the panel says in place of the dials when Claude reported no limits at all.</summary>
+    public const string NoPlanLimitsText = "Claude is not reporting usage limits for this account.";
+
     public CreditsRow Credits { get; private set; } = CreditsRow.None;
 
     /// True when there are per-model bars, which is what decides whether the Models card appears at
@@ -669,11 +796,19 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
 
     public ObservableCollection<ModelBarRow> ModelBars { get; } = new();
 
+    // MARK: - The accounts and the footer (in every signed-in state)
+
     /// True when the multi-account list section shows (more than one account). Mac parity.
     public bool ShowAccountList { get; private set; }
 
-    /// True when the subtle single-line "Add Account" link shows (exactly one account, slot free).
+    /// True when the "Add Account" row shows under the list (more than one account, slot free).
+    public bool ShowAddAccountRow { get; private set; }
+
+    /// True when the subtle "Add another account" link shows (exactly one account, slot free).
     public bool ShowAddAccountLink { get; private set; }
+
+    /// True when the last line shows: how old the numbers are, the version, and the way to Settings.
+    public bool ShowFooter { get; private set; }
 
     public ObservableCollection<AccountRow> AccountRows { get; } = new();
 
@@ -688,42 +823,38 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         _availableUpdateVersion is { } v ? $"v{v} available - Download" : string.Empty;
 
     /// <summary>
-    /// The footer line: the running version and how fresh the reading is (R54). The version is read
-    /// from the one place the whole app reads it, so the panel, the tray menu and the About row can
-    /// never disagree.
+    /// The footer line: how fresh the reading is, then the running version (R54). The other way round it
+    /// read as news about an app update (#48). The version is read from the one place the whole app reads
+    /// it, so the panel, the tray menu and the About row can never disagree.
     /// </summary>
     public string FooterText
     {
         get
         {
             var version = Services.AppVersionInfo.Version;
-            return version == "unknown" ? LastUpdatedText : $"v{version} \u00b7 {LastUpdatedText}";
+            return version == "unknown" ? LastUpdatedText : $"{LastUpdatedText} \u00b7 v{version}";
         }
     }
 
-    /// "Updated just now" / "Updated N minutes ago" / "Not yet updated". Verbatim Mac copy and
-    /// thresholds (Views/UsagePopoverView.swift <c>lastUpdatedText</c>).
+    /// "Usage updated just now" / "Usage updated N minutes ago" / "Usage not yet updated". Verbatim Mac
+    /// copy and thresholds (Views/UsagePopoverView.swift <c>lastUpdatedText</c>).
     public string LastUpdatedText
     {
         get
         {
             if (_lastSuccessfulFetch is not { } last)
             {
-                return "Not yet updated";
+                return "Usage not yet updated";
             }
             var seconds = (int)(_now() - last).TotalSeconds;
             if (seconds < 60)
             {
-                return "Updated just now";
+                return "Usage updated just now";
             }
             var minutes = seconds / 60;
-            return minutes == 1 ? "Updated 1 minute ago" : $"Updated {minutes} minutes ago";
+            return minutes == 1 ? "Usage updated 1 minute ago" : $"Usage updated {minutes} minutes ago";
         }
     }
-
-    /// The Windows analog of the Mac "Right-click the battery icon in your menu bar for Settings."
-    /// hint -- Windows has a tray icon, not a menu bar.
-    public const string SettingsHint = "Right-click the tray icon for Settings.";
 
     /// <summary>
     /// The distinct re-auth detail copy shown when a saved account's security data could not be read
@@ -743,8 +874,12 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
     /// </summary>
     public void Refresh()
     {
-        State = ResolveState(_loginState, _isAuthenticated, _latestReading?.Snapshot, _authFailed, _consecutiveFailures, _securityDataUnreadable);
+        State = ResolveState(_loginState, _isAuthenticated, _latestReading?.Snapshot, _isFailing, _securityDataUnreadable);
         LoginErrorMessage = _loginState.Kind == LoginStateKind.Error ? _loginState.Message ?? string.Empty : string.Empty;
+        var card = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed
+            ? FailureCard.For(_refusal, hasReading: State == FlyoutContentState.Authenticated, _noAnswerCame)
+            : null;
+        FailureCard = card is null ? null : card with { IsRetryEnabled = !_isRequestRunning };
 
         // An edit whose account has gone (removed, or signed out) has nothing left to rename.
         if (_editingAccountId is { } editing && !_accounts.Any(a => a.Id == editing))
@@ -760,6 +895,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         {
             ClearAuthenticatedSections();
         }
+        BuildAccountSection();
 
         NoteConfirmationSeen();
 
@@ -775,7 +911,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         // window itself has left, the week is what is actually stopping the user (R10, R11). Pace and
         // the run-out still read the raw session value, which is the true five-hour window (KTD9).
         var sessionPace = DialForecast.SessionPace(reading, now);
-        SessionCard = MakeGaugeCard(
+        SessionCard = !usage.HasPlanLimits || !usage.HasSessionLimit ? null : MakeGaugeCard(
             title: "Session",
             remaining: reading.SessionDisplayRemaining,
             rawRemaining: usage.SessionRemaining,
@@ -786,7 +922,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
             isWeeklyLimited: reading.IsSessionWeeklyLimited,
             now: now);
 
-        WeeklyCard = MakeGaugeCard(
+        WeeklyCard = !usage.HasPlanLimits ? null : MakeGaugeCard(
             title: "Weekly",
             remaining: usage.WeeklyRemaining,
             rawRemaining: usage.WeeklyRemaining,
@@ -795,15 +931,11 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
             tickCount: WeeklyTickCount,
             pace: DialForecast.Pace(usage.WeeklyRemaining, usage.WeeklyResetDate, WeeklyWindowSeconds, now),
             isWeeklyLimited: false,
-            now: now);
+            now: now) with { IsWide = SessionCard is null };
 
         Credits = MakeCreditsRow(usage.Credits, now);
 
-        // Model bars: the synthetic "All Models" row (real weekly aggregate, never fabricated)
-        // followed by the per-model bars in order. The Models card is omitted entirely and Resets
-        // spans full width when there are no per-model limits (KTD3) -- so HasModelBars gates on the
-        // raw per-model list, NOT on the always-present "All Models" row.
-        HasModelBars = usage.ModelUsages.Count > 0;
+        HasModelBars = usage.HasPlanLimits && usage.ModelUsages.Count > 0;
         ModelBars.Clear();
         if (HasModelBars)
         {
@@ -812,11 +944,21 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
                 ModelBars.Add(bar);
             }
         }
+    }
 
-        // Account list visibility mirrors the Mac: the list shows with >1 account; the subtle link
-        // shows with exactly 1 account and a free slot.
-        ShowAccountList = _accounts.Count > 1;
-        ShowAddAccountLink = _accounts.Count == 1 && _canAddAccount;
+    /// <summary>
+    /// The account list, the way to add an account, and the footer. They do not depend on the numbers: the
+    /// rows are the only place to open another account, and that is needed most when the open one has
+    /// expired or cannot be loaded. During a sign-in and on its error they are gone: the panel is about the
+    /// sign-in then, and one that works opens its own account, whatever was opened meanwhile.
+    /// </summary>
+    private void BuildAccountSection()
+    {
+        var signedIn = State is FlyoutContentState.Authenticated or FlyoutContentState.Failed or FlyoutContentState.Loading;
+        ShowFooter = signedIn;
+        ShowAccountList = signedIn && _accounts.Count > 1;
+        ShowAddAccountRow = ShowAccountList && _canAddAccount;
+        ShowAddAccountLink = signedIn && _accounts.Count == 1 && _canAddAccount;
         var rows = new List<AccountRow>(ShowAccountList ? _accounts.Count : 0);
         if (ShowAccountList)
         {
@@ -878,15 +1020,12 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         Credits = CreditsRow.None;
         HasModelBars = false;
         ModelBars.Clear();
-        ShowAccountList = false;
-        ShowAddAccountLink = false;
-        AccountRows.Clear();
     }
 
     // MARK: - Pure resolution (static, side-effect-free -- the FlyoutStateTests target these)
 
     /// <summary>
-    /// Resolve the content state from the inputs, in the exact Mac if/else cascade order
+    /// Resolve the content state from the inputs, in the Mac if/else cascade order
     /// (Views/UsagePopoverView.swift body). Pure and static so the state table is testable without
     /// constructing the view-model or pumping the UI.
     /// </summary>
@@ -894,8 +1033,7 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         LoginState loginState,
         bool isAuthenticated,
         UsageSnapshot? latestUsage,
-        bool authFailed,
-        int consecutiveFailures,
+        bool isFailing,
         bool securityDataUnreadable = false)
     {
         // 1. login in progress (signing-in / capturing / org-discovery / picker) wins over everything,
@@ -928,17 +1066,12 @@ public sealed class FlyoutViewModel : INotifyPropertyChanged
         {
             return FlyoutContentState.Authenticated;
         }
-        // 5. auth failed (401/403, no snapshot).
-        if (authFailed)
+        // 5. failed, for whatever reason, with no snapshot.
+        if (isFailing)
         {
-            return FlyoutContentState.AuthFailed;
+            return FlyoutContentState.Failed;
         }
-        // 6. failure error (>= 10 consecutive hard failures, no snapshot).
-        if (consecutiveFailures >= 10)
-        {
-            return FlyoutContentState.Error;
-        }
-        // 7. loading (a poll is in flight, nothing yet).
+        // 6. loading (a poll is in flight, nothing yet).
         return FlyoutContentState.Loading;
     }
 

@@ -268,6 +268,21 @@ public class UsageParsingTests
             snapshot.ModelUsages.Select(m => m.Id).OrderBy(s => s).ToArray());
     }
 
+    // MARK: - Which limits an answer reports
+
+    [Theory]
+    [MemberData(nameof(UsageAnswers.Names), MemberType = typeof(UsageAnswers))]
+    public void AnAnswer_CountsOnlyTheLimitsItReports(string answer)
+    {
+        var snapshot = UsageAnswers.Read(answer);
+
+        var shown = !snapshot.HasPlanLimits ? UsageAnswers.None
+            : snapshot.HasSessionLimit ? UsageAnswers.Both
+            : UsageAnswers.WeeklyOnly;
+
+        Assert.Equal(UsageAnswers.Expected(answer), shown);
+    }
+
     // MARK: - Lenient field handling
 
     [Fact]
@@ -432,4 +447,100 @@ public class UsageParsingTests
         var money = new Money { AmountMinor = 999 };
         Assert.Equal(9.99, money.ToMajor(), 3);
     }
+}
+
+/// <summary>
+/// Usage answers and the limits the app may show for each. They are what people published in the issues
+/// of other tools, cut down to the fields the app reads, and the ones the Mac tests use. Claude has no
+/// documentation for this answer, so these are the only record of what an account without a limit gets.
+/// </summary>
+internal static class UsageAnswers
+{
+    public const string None = "none";
+    public const string WeeklyOnly = "weekly only";
+    public const string Both = "both";
+
+    public const string Enterprise = "Enterprise seat billed by use";
+    public const string NoFiveHourLimit = "no 5-hour limit";
+    public const string IdleFiveHourWindow = "idle 5-hour window";
+    public const string OnlyAModel = "only a model's number";
+    public const string WeekWithoutANumber = "week without a number";
+
+    private const string Reset = "\"resets_at\": \"2026-11-08T07:00:00.670832+00:00\"";
+
+    private static readonly Dictionary<string, (string Shown, string Json)> All = new()
+    {
+        // Neither window and no entry in the list.
+        [Enterprise] = (None, """
+            { "five_hour": null, "seven_day": null, "seven_day_opus": null, "seven_day_sonnet": null, "limits": [],
+              "extra_usage": { "is_enabled": true, "monthly_limit": 10000, "used_credits": 9, "utilization": 0.09, "disabled_reason": null },
+              "spend": { "used": { "amount_minor": 9, "currency": "USD", "exponent": 2 },
+                         "limit": { "amount_minor": 10000, "currency": "USD", "exponent": 2 },
+                         "percent": 0, "severity": "normal", "enabled": true, "disabled_reason": null } }
+            """),
+        ["Enterprise seat near its spend limit"] = (None, """
+            { "five_hour": null, "seven_day": null, "limits": [],
+              "spend": { "used": { "amount_minor": 40000, "currency": "USD", "exponent": 2 },
+                         "limit": { "amount_minor": 50000, "currency": "USD", "exponent": 2 }, "percent": 80 } }
+            """),
+        ["Team member without a seat"] = (None, """
+            { "five_hour": null, "seven_day": null, "limits": [],
+              "extra_usage": { "is_enabled": false, "disabled_reason": "unassigned_seat" } }
+            """),
+        ["Free account"] = (None, """{ "five_hour": null, "seven_day": null }"""),
+        ["nothing at all"] = (None, "{}"),
+        [OnlyAModel] = (None, """{ "five_hour": null, "seven_day": null, "seven_day_opus": { "utilization": 80 } }"""),
+
+        // The week was read, and nothing mentions a 5-hour limit.
+        [NoFiveHourLimit] = (WeeklyOnly, $$"""
+            { "five_hour": null, "seven_day": { "utilization": 95, {{Reset}} }, "seven_day_opus": null, "seven_day_sonnet": null,
+              "limits": [
+                { "kind": "weekly_all", "group": "weekly", "percent": 95, "is_active": true, {{Reset}}, "scope": null },
+                { "kind": "weekly_scoped", "group": "weekly", "percent": 21, "is_active": false, {{Reset}},
+                  "scope": { "model": { "display_name": "Fable", "id": null }, "surface": null } } ],
+              "pace": null }
+            """),
+        ["no 5-hour limit, first day of the week"] = (WeeklyOnly, $$"""
+            { "five_hour": null, "seven_day": { "utilization": 1.0, "utilization_precise": 0.3, {{Reset}} },
+              "limits": [
+                { "kind": "weekly_all", "percent": 1, {{Reset}}, "scope": null, "is_active": true, "percent_precise": 0.3 },
+                { "kind": "weekly_scoped", "percent": 0, "scope": { "model": { "display_name": "Fable" } }, "is_active": false } ] }
+            """),
+        ["no 5-hour limit, older answer"] = (WeeklyOnly, $$"""{ "five_hour": null, "seven_day": { "utilization": 30, {{Reset}} } }"""),
+        ["no 5-hour limit, empty list"] = (WeeklyOnly, """{ "five_hour": null, "seven_day": { "utilization": 40 }, "limits": [] }"""),
+
+        // The list has the 5-hour limit. An idle window has nothing used and no reset time.
+        ["idle session in the list"] = (Both, $$"""
+            { "five_hour": null,
+              "limits": [ { "kind": "session", "percent": 0, "resets_at": null, "is_active": false }, { "kind": "weekly_all", "percent": 40, {{Reset}} } ] }
+            """),
+        ["session in the list without a percentage"] = (Both, """
+            { "limits": [ { "kind": "session", "percent": null }, { "kind": "weekly_all", "percent": 40 } ] }
+            """),
+
+        // The 5-hour window is there, with or without numbers.
+        [IdleFiveHourWindow] = (Both, $$"""{ "five_hour": { "utilization": 0.0, "resets_at": null }, "seven_day": { "utilization": 100, {{Reset}} } }"""),
+        ["5-hour window without a week"] = (Both, $$"""{ "five_hour": { "utilization": 30, {{Reset}} }, "seven_day": null, "limits": [] }"""),
+        ["Mac fixture, older answer"] = (Both, RepoFixtures.Read("usage_full.json")),
+        ["Mac fixture, list of limits"] = (Both, RepoFixtures.Read("usage_limits_spend.json")),
+        ["Mac fixture, windows without numbers"] = (Both, RepoFixtures.Read("usage_nil_fields.json")),
+
+        // Something is there, but not the week. A half-read answer must not change the layout.
+        [WeekWithoutANumber] = (Both, """{ "five_hour": null, "seven_day": { "utilization": null, "resets_at": null } }"""),
+        ["list without the week"] = (Both, """
+            { "five_hour": null, "seven_day": null, "limits": [ { "kind": "weekly_scoped", "percent": 20, "scope": { "model": { "display_name": "Opus" } } } ] }
+            """),
+    };
+
+    public static IEnumerable<object[]> Names() => All.Keys.Select(name => new object[] { name });
+
+    /// The limits the app may show for an answer: none, weekly only, or both.
+    public static string Expected(string name) => All[name].Shown;
+
+    /// The answer as Claude sends it.
+    public static string Json(string name) => All[name].Json;
+
+    /// The answer as the app reads it.
+    public static UsageSnapshot Read(string name) =>
+        UsageSnapshotResolver.Resolve(UsageResponseParser.Parse(Json(name)), credits: null);
 }

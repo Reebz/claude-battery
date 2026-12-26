@@ -156,6 +156,173 @@ jobs:
           if ($alive) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
           if ($failed) { exit 1 }
 
+      # Whole sign-ins in the app's own window with its own browser. claude.ai is a small server on this
+      # runner, reached through the hosts file with a certificate that only the runner trusts, so no
+      # request goes to the real one. They show that
+      #   - the browser starts, and its page is on the screen,
+      #   - a refused session leaves a card the user can see. The browser is a child window that Windows
+      #     paints over whatever the app draws, so UI Automation can find a card nobody sees. The check
+      #     therefore looks for the page's colour on the screen,
+      #   - Try again then signs in with a new session, not with the refused one, and the panel shows the
+      #     numbers the server sent,
+      #   - a second person in the same organization gets an entry of their own (issue #64),
+      #   - the panel is right in every state after a sign-in: each refusal, with and without the last
+      #     numbers, no 5-hour limit, no limits at all, loading and out of reach. Each has a picture,
+      #   - the accounts and their sessions are still there when the app starts again. It then corrects an
+      #     entry with somebody else's address and an old path under "Launch at login",
+      #   - opening the panel asks again after a failure, and the tray icon comes back with a new taskbar,
+      #   - each of the app's own requests carries the session and names the browser it was given to.
+      # They cannot show whether the real claude.ai, or Cloudflare in front of it, accepts those requests.
+      - name: Sign in against a stand-in for claude.ai and play every state that follows
+        shell: pwsh
+        run: ./tests/smoke/sign-in.ps1 publish/ClaudeBatteryWin.exe
+
+      # The exe unpacks its native DLLs to the temp folder, and the app does not load all of them until
+      # its first window and its first sign-in. A temp-file cleaner must not be able to delete them, so
+      # this plays the cleaner against a copy that has opened no window yet.
+      #
+      # This check and the next one also run when an earlier one failed: each looks at something else.
+      - name: Try to delete the files the app unpacked while it runs
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path artifacts/smoke | Out-Null
+          $exe = Resolve-Path publish/ClaudeBatteryWin.exe
+          $unpacked = Join-Path $env:TEMP '.net\ClaudeBatteryWin'
+          $crash = Join-Path $env:LOCALAPPDATA 'ClaudeBatteryWin\crash.log'
+          if (Test-Path $crash) { Remove-Item $crash -Force } # an earlier step has reported and kept it
+
+          $app = $null
+          $failed = $false
+          try {
+            # The step above has just stopped its copy, and a second copy only wakes the first one up.
+            Get-Process -Name ClaudeBatteryWin -ErrorAction SilentlyContinue | Wait-Process -Timeout 30
+
+            $app = Start-Process -FilePath $exe -PassThru
+            Start-Sleep -Seconds 12
+            if ($app.HasExited) { throw "The app ended by itself, with exit code $($app.ExitCode)." }
+            $files = @(Get-ChildItem -Path $unpacked -Recurse -File)
+            if ($files.Count -eq 0) { throw "There are no unpacked files in $unpacked, so nothing was checked." }
+
+            $deleted = @()
+            foreach ($file in $files) {
+              try {
+                Remove-Item -LiteralPath $file.FullName -Force
+                $deleted += $file.Name
+              } catch {
+                Write-Host "refused: $($file.FullName) ($($_.Exception.Message))"
+              }
+            }
+            if ($deleted.Count -gt 0) {
+              throw "Files that the app needs could be deleted while it was running: $($deleted -join ', ')"
+            }
+          } catch {
+            Write-Host "::error::$($_.Exception.Message)"
+            $failed = $true
+          } finally {
+            if ($null -ne $app) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+          if (Test-Path $crash) {
+            Write-Host "::error::crash.log was written:"
+            Get-Content $crash | Write-Host
+            Copy-Item $crash artifacts/smoke/crash-unpacked-files.log
+            $failed = $true
+          }
+          if ($failed) { exit 1 }
+
+      # Alt+F4 closes the panel for good, where Escape and a click elsewhere only hide it. The app must
+      # build a new one for the next click, because showing the closed one ends the app. A third start
+      # stands in for the click: both ask the running copy to open its panel.
+      - name: Close the panel with Alt+F4, then open it again
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -Namespace Smoke -Name User32 -MemberDefinition @(
+            '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);'
+            '[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);'
+            '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);'
+            '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();'
+            '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr command, IntPtr position);'
+          )
+
+          New-Item -ItemType Directory -Force -Path artifacts/smoke | Out-Null
+          $exe = Resolve-Path publish/ClaudeBatteryWin.exe
+          $crash = Join-Path $env:LOCALAPPDATA 'ClaudeBatteryWin\crash.log'
+          if (Test-Path $crash) { Remove-Item $crash -Force } # an earlier step has reported and kept it
+
+          function Take-Screenshot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("artifacts/smoke/$name.png")
+            $g.Dispose(); $bmp.Dispose()
+            Write-Host "screenshot $name.png ($($b.Width)x$($b.Height))"
+          }
+
+          # Waits until the panel is on the screen. It is the only window here with this exact title.
+          function Wait-ForPanel([string]$moment) {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              if ($app.HasExited) { throw "The app ended $moment, with exit code $($app.ExitCode)." }
+              $window = [Smoke.User32]::FindWindow([NullString]::Value, 'Claude Battery')
+              if ([Smoke.User32]::IsWindowVisible($window)) { return $window }
+              Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            throw "The panel did not open $moment, although the app is still running."
+          }
+
+          $app = $null
+          $failed = $false
+          try {
+            # The step above has just stopped its copy, and a second copy only wakes the first one up.
+            Get-Process -Name ClaudeBatteryWin -ErrorAction SilentlyContinue | Wait-Process -Timeout 30
+
+            $app = Start-Process -FilePath $exe -PassThru
+            Start-Sleep -Seconds 12
+            Start-Process -FilePath $exe # a second launch opens the running copy's panel, then ends
+            $panel = Wait-ForPanel 'after a second start'
+            Start-Sleep -Seconds 2
+
+            # Alt+F4 goes to the window in front, and Windows may not let an app that was started from a
+            # script come there. The panel then gets the close command that Windows makes of Alt+F4.
+            if ([Smoke.User32]::GetForegroundWindow() -eq $panel) {
+              Write-Host 'the panel is in front: pressing Alt+F4'
+              [System.Windows.Forms.SendKeys]::SendWait('%{F4}')
+            } else {
+              Write-Host 'the panel is not in front: sending it the close command'
+              $systemCommand = 0x0112
+              $close = [IntPtr]::new(0xF060)
+              [Smoke.User32]::PostMessage($panel, $systemCommand, $close, [IntPtr]::Zero) | Out-Null
+            }
+            Start-Sleep -Seconds 3
+            if ([Smoke.User32]::IsWindow($panel)) { throw 'Alt+F4 did not close the panel, so nothing was checked.' }
+
+            Start-Process -FilePath $exe
+            Wait-ForPanel 'after Alt+F4 and a third start' | Out-Null
+            Start-Sleep -Seconds 3
+            if ($app.HasExited) { throw "The app ended after its panel came back, with exit code $($app.ExitCode)." }
+            Take-Screenshot 'panel-after-alt-f4'
+          } catch {
+            Write-Host "::error::$($_.Exception.Message)"
+            Take-Screenshot 'alt-f4-check-failed'
+            $failed = $true
+          } finally {
+            if ($null -ne $app) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+          if (Test-Path $crash) {
+            Write-Host "::error::crash.log was written:"
+            Get-Content $crash | Write-Host
+            Copy-Item $crash artifacts/smoke/crash-alt-f4.log
+            $failed = $true
+          }
+          if ($failed) { exit 1 }
+
       - name: Upload smoke artifacts
         if: always()
         uses: actions/upload-artifact@v4

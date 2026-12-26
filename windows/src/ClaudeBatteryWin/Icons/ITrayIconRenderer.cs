@@ -55,6 +55,43 @@ public static class TrayPalette
         var clamped = Math.Max(0, Math.Min(100, remainingPercent));
         return clamped < LowRemainingThreshold ? Color.Red : baseColor;
     }
+
+    /// <summary>
+    /// Puts the "-" of an account without limits on an icon that shows no level. It is a block on whole
+    /// pixels, because the character of a font is three faint pixels in a 16 px cell.
+    /// </summary>
+    internal static Bitmap WithDash(Bitmap icon, Color color)
+    {
+        int size = icon.Width;
+        int width = (int)Math.Round(size * 6 / 16f);
+        int height = (int)Math.Round(size * 2 / 16f);
+
+        // No smoothing is set, so the edges stay sharp. An odd rest goes to the left and the top, because
+        // the smoothed shapes around the block come out half a pixel right and low.
+        using var g = Graphics.FromImage(icon);
+        using var brush = new SolidBrush(color);
+        g.FillRectangle(brush, (size - width + 1) / 2, (size - height + 1) / 2, width, height);
+        return icon;
+    }
+
+    /// <summary>
+    /// Puts the "!" of an account that needs the user, or that cannot be reached, on an icon that shows no
+    /// level. Blocks on whole pixels, like the dash: as text it could hardly be seen in a 16 px cell. It
+    /// just fits between the two lines of the hollow bar.
+    /// </summary>
+    internal static Bitmap WithExclamationMark(Bitmap icon, Color color)
+    {
+        int size = icon.Width;
+        int Scaled(int pixels) => (int)Math.Round(size * pixels / 16f, MidpointRounding.AwayFromZero);
+        int width = Scaled(2), stem = Scaled(3), gap = Scaled(1), dot = Scaled(1);
+
+        using var g = Graphics.FromImage(icon);
+        using var brush = new SolidBrush(color);
+        int x = (size - width + 1) / 2, y = (size - (stem + gap + dot) + 1) / 2;
+        g.FillRectangle(brush, x, y, width, stem);
+        g.FillRectangle(brush, x, y + stem + gap, width, dot);
+        return icon;
+    }
 }
 
 /// <summary>The tray icon styles a user can choose between (R39, KD11).</summary>

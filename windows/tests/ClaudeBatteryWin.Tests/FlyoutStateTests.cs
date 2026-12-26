@@ -1,5 +1,9 @@
+using System.Globalization;
 using System.IO;
+using System.Text;
+using System.Xml.Linq;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 using ClaudeBatteryWin.ViewModels;
 using ClaudeBatteryWin.Views;
 using Xunit;
@@ -9,7 +13,7 @@ namespace ClaudeBatteryWin.Tests;
 /// <summary>
 /// Behavioral tests for U10 <see cref="FlyoutViewModel"/> and the pure placement math
 /// <see cref="FlyoutPlacement"/>. These are state-machine/arithmetic tests against the view-model
-/// and the placement function, NOT rendered-visual assertions: the eight content states resolve for
+/// and the placement function, NOT rendered-visual assertions: the content states resolve for
 /// their inputs, the Models card is omitted (and Resets spans full width) with no per-model limits,
 /// the credits row colors by the spend scale with a right-pinned balance, and a secondary-monitor /
 /// different-DPI placement lands inside that monitor's work area. The live DynamicResource re-theme
@@ -32,7 +36,7 @@ public class FlyoutStateTests
         ModelUsages = models,
     };
 
-    // MARK: - The eight content states resolve in the Mac cascade order
+    // MARK: - The content states resolve in the Mac cascade order
 
     [Theory]
     [InlineData(LoginStateKind.SigningIn)]
@@ -44,24 +48,24 @@ public class FlyoutStateTests
         // ResolveState must show the signing-in panel for ALL four login-in-progress kinds, matching
         // SuppressDismissOnDeactivate - otherwise the flyout suppresses its deactivate-dismissal during
         // org-discovery/picker while rendering a non-signing-in panel (the review-caught drift fix).
-        // Inputs are deliberately authenticated-with-snapshot + authFailed so a regression to the old
+        // Inputs are deliberately authenticated-with-snapshot + failing so a regression to the old
         // SigningIn-only mapping falls through to Authenticated and fails this for the other three kinds.
         Assert.Equal(FlyoutContentState.SigningIn,
-            FlyoutViewModel.ResolveState(new LoginState(kind), isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: true, consecutiveFailures: 99));
+            FlyoutViewModel.ResolveState(new LoginState(kind), isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: true));
     }
 
     [Fact]
     public void State_LoginError_WhenLoginStateIsError()
     {
         Assert.Equal(FlyoutContentState.LoginError,
-            FlyoutViewModel.ResolveState(LoginState.ErrorWith("nope"), isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: false, consecutiveFailures: 0));
+            FlyoutViewModel.ResolveState(LoginState.ErrorWith("nope"), isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: false));
     }
 
     [Fact]
     public void State_Unauthenticated_WhenNoActiveAccount()
     {
         Assert.Equal(FlyoutContentState.Unauthenticated,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null, authFailed: false, consecutiveFailures: 0));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null, isFailing: false));
     }
 
     // MARK: - ReauthRequired (DPAPI drop) is distinct from a plain signed-out user (U6/R4)
@@ -71,7 +75,7 @@ public class FlyoutStateTests
     {
         Assert.Equal(FlyoutContentState.ReauthRequired,
             FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null,
-                authFailed: false, consecutiveFailures: 0, securityDataUnreadable: true));
+                isFailing: false, securityDataUnreadable: true));
     }
 
     [Fact]
@@ -81,7 +85,7 @@ public class FlyoutStateTests
         // only the securityDataUnreadable flag differs.
         Assert.Equal(FlyoutContentState.Unauthenticated,
             FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: false, latestUsage: null,
-                authFailed: false, consecutiveFailures: 0, securityDataUnreadable: false));
+                isFailing: false, securityDataUnreadable: false));
     }
 
     [Fact]
@@ -91,7 +95,7 @@ public class FlyoutStateTests
         // signed in normally; the ReauthRequired surface must NOT show (the guard is !isAuthenticated).
         Assert.Equal(FlyoutContentState.Authenticated,
             FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(),
-                authFailed: false, consecutiveFailures: 0, securityDataUnreadable: true));
+                isFailing: false, securityDataUnreadable: true));
     }
 
     [Fact]
@@ -113,36 +117,59 @@ public class FlyoutStateTests
     public void State_Authenticated_WhenSnapshotPresent()
     {
         Assert.Equal(FlyoutContentState.Authenticated,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: false, consecutiveFailures: 0));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: false));
     }
 
     [Fact]
-    public void State_Authenticated_WinsOverAuthFailed_WhenBothSet()
+    public void State_Authenticated_WinsOverAFailure_WhileThereAreNumbersToShow()
     {
-        // The Mac shows the last good usage even if a later poll set authFailed but usage is non-null.
         Assert.Equal(FlyoutContentState.Authenticated,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), authFailed: true, consecutiveFailures: 20));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: UsageWithModels(), isFailing: true));
     }
 
     [Fact]
-    public void State_AuthFailed_WhenAuthFailedAndNoSnapshot()
+    public void State_Failed_WhenSomethingFailedAndThereIsNoSnapshot()
     {
-        Assert.Equal(FlyoutContentState.AuthFailed,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, authFailed: true, consecutiveFailures: 1));
+        Assert.Equal(FlyoutContentState.Failed,
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, isFailing: true));
     }
 
     [Fact]
-    public void State_Error_WhenTenFailuresAndNoSnapshot()
-    {
-        Assert.Equal(FlyoutContentState.Error,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, authFailed: false, consecutiveFailures: 10));
-    }
-
-    [Fact]
-    public void State_Loading_WhenAuthedNoSnapshotFewFailures()
+    public void State_Loading_WhenAuthedNoSnapshotAndNothingFailedYet()
     {
         Assert.Equal(FlyoutContentState.Loading,
-            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, authFailed: false, consecutiveFailures: 3));
+            FlyoutViewModel.ResolveState(LoginState.Idle, isAuthenticated: true, latestUsage: null, isFailing: false));
+    }
+
+    [Theory]
+    [InlineData(true, FlyoutContentState.SigningIn)]
+    [InlineData(false, FlyoutContentState.Unauthenticated)]
+    public void AFailureCard_IsNotShownDuringASignInOrWithoutAnAccount(bool isAuthenticated, FlyoutContentState expected)
+    {
+        var vm = new FlyoutViewModel(() => Now)
+        {
+            IsAuthenticated = isAuthenticated,
+            Refusal = AuthFailureKind.Session,
+            IsFailing = true,
+            LoginState = isAuthenticated ? LoginState.SigningIn : LoginState.Idle,
+        };
+
+        Assert.Equal(expected, vm.State);
+        Assert.False(vm.HasFailureCard);
+    }
+
+    [Fact]
+    public void TheFailureCardsButtons_AskForARetryAndForASignIn()
+    {
+        var vm = new FlyoutViewModel(() => Now);
+        var asked = new List<string>();
+        vm.RetryRequested += () => asked.Add("retry");
+        vm.SignInRequested += () => asked.Add("sign in");
+
+        vm.RetryCommand.Execute(null);
+        vm.SignInCommand.Execute(null);
+
+        Assert.Equal(new[] { "retry", "sign in" }, asked);
     }
 
     [Fact]
@@ -157,6 +184,75 @@ public class FlyoutStateTests
 
         vm.LoginState = LoginState.SigningIn;
         Assert.Equal(FlyoutContentState.SigningIn, vm.State);
+    }
+
+    // MARK: - Only the limits Claude reports
+
+    /// The panel of a signed-in account after this answer. Max 20x is what an account without the 5-hour
+    /// limit still calls itself, and it is what turns 5% of a week into 38% of a session.
+    private static FlyoutViewModel PanelAfter(string answer) => new(() => Now)
+    {
+        IsAuthenticated = true,
+        LatestReading = new UsageReading(UsageAnswers.Read(answer), PlanRatio.Max20x),
+    };
+
+    [Theory]
+    [InlineData(UsageAnswers.IdleFiveHourWindow)]
+    [InlineData(UsageAnswers.NoFiveHourLimit)]
+    [InlineData(UsageAnswers.Enterprise)]
+    public void TheDials_AreTheLimitsClaudeReported(string answer)
+    {
+        var vm = PanelAfter(answer);
+
+        var layouts = new List<string>();
+        if (vm.ShowBothDials) layouts.Add(UsageAnswers.Both);
+        if (vm.ShowWeeklyOnly) layouts.Add(UsageAnswers.WeeklyOnly);
+        if (vm.ShowNoPlanLimits) layouts.Add(UsageAnswers.None);
+
+        Assert.Equal(new[] { UsageAnswers.Expected(answer) }, layouts);
+    }
+
+    [Fact]
+    public void WithoutAFiveHourLimit_OneWideWeeklyCardShows_UntilAnAccountThatHasOne()
+    {
+        var vm = PanelAfter(UsageAnswers.NoFiveHourLimit);
+
+        Assert.Null(vm.SessionCard);
+        Assert.Equal("5%", vm.WeeklyCard!.PercentLabel);
+        Assert.True(vm.WeeklyCard.IsWide);
+        Assert.Equal(new[] { "All Models 5%", "Fable 79%" }, vm.ModelBars.Select(b => $"{b.Name} {b.PercentLabel}"));
+
+        vm.LatestReading = PanelAfter(UsageAnswers.IdleFiveHourWindow).LatestReading;
+
+        Assert.True(vm.ShowBothDials);
+        Assert.False(vm.WeeklyCard!.IsWide);
+    }
+
+    [Fact]
+    public void WithoutAnyLimit_TheCardSaysSo_AndCreditsAndAccountsStay()
+    {
+        var vm = PanelAfter(UsageAnswers.Enterprise);
+        vm.Accounts = new[] { SignInRig.Stored("a@example.com", "sk-a", "org-a"), SignInRig.Stored("b@example.com", "sk-b", "org-b") };
+
+        Assert.True(vm.ShowNoPlanLimits);
+        Assert.Equal("Claude is not reporting usage limits for this account.", FlyoutViewModel.NoPlanLimitsText);
+        Assert.Null(vm.SessionCard);
+        Assert.Null(vm.WeeklyCard);
+        Assert.Equal("$0.09 spent · 0% used", vm.Credits.StatusText);
+        Assert.Equal(2, vm.AccountRows.Count);
+
+        vm.LatestReading = null; // the next account has not been asked about yet
+        Assert.False(vm.ShowNoPlanLimits);
+    }
+
+    [Fact]
+    public void WithoutAnyLimit_TheModelsCardInventsNoWeek()
+    {
+        // Its first bar is the week, which this answer does not have.
+        var vm = PanelAfter(UsageAnswers.OnlyAModel);
+
+        Assert.False(vm.HasModelBars);
+        Assert.Empty(vm.ModelBars);
     }
 
     // MARK: - Models card omitted + Resets full width when no per-model limits
@@ -430,23 +526,64 @@ public class FlyoutStateTests
         Assert.Equal(expected, vm.SuppressDismissOnDeactivate);
     }
 
-    // MARK: - Account list visibility
+    // MARK: - The account list and the footer
 
-    [Fact]
-    public void AccountList_HiddenWithOneAccount_LinkShownIfSlotFree()
+    [Theory]
+    [InlineData(1, true, false, true, false)]
+    [InlineData(2, true, true, false, true)]
+    [InlineData(9, true, true, false, true)]
+    [InlineData(10, false, true, false, false)]
+    public void InEverySignedInState_TheAccountsAndOneWayToAddAnotherShow(
+        int accounts, bool slotFree, bool list, bool link, bool row)
     {
-        var account = new Account { Email = "a@x.com", SessionKey = "k", OrganizationId = "o1" };
+        var stored = Enumerable.Range(1, accounts)
+            .Select(i => SignInRig.Stored($"person{i}@example.com", $"sk-{i}", $"org-{i}"))
+            .ToArray();
         var vm = new FlyoutViewModel(() => Now)
         {
             IsAuthenticated = true,
-            LatestReading = new UsageReading(UsageWithModels(), null),
-            Accounts = new[] { account },
-            ActiveAccountId = account.Id,
-            CanAddAccount = true,
+            Accounts = stored,
+            ActiveAccountId = stored[0].Id,
+            CanAddAccount = slotFree,
         };
-        Assert.False(vm.ShowAccountList);
-        Assert.True(vm.ShowAddAccountLink);
+
+        void ShowsThem(FlyoutContentState state)
+        {
+            Assert.Equal(state, vm.State);
+            Assert.Equal((state, list, link, row), (state, vm.ShowAccountList, vm.ShowAddAccountLink, vm.ShowAddAccountRow));
+            Assert.Equal(list ? stored.Select(a => a.Email) : [], vm.AccountRows.Select(r => r.DisplayName));
+            Assert.True(vm.ShowFooter);
+        }
+
+        ShowsThem(FlyoutContentState.Loading);
+        vm.IsFailing = true;
+        ShowsThem(FlyoutContentState.Failed);
+        vm.LatestReading = new UsageReading(UsageWithModels(), null);
+        ShowsThem(FlyoutContentState.Authenticated);
+    }
+
+    [Theory]
+    [InlineData(LoginStateKind.SigningIn)]
+    [InlineData(LoginStateKind.Capturing)]
+    [InlineData(LoginStateKind.OrgDiscovery)]
+    [InlineData(LoginStateKind.Picker)]
+    [InlineData(LoginStateKind.Error)]
+    public void DuringASignInAndOnItsError_NoAccountCanBeOpenedOrAdded(LoginStateKind kind)
+    {
+        // A sign-in that works opens its own account, whatever was opened meanwhile.
+        var (vm, a, b) = SignedInWithTwoAccounts();
+        Assert.Equal(2, vm.AccountRows.Count);
+
+        vm.LoginState = new LoginState(kind, kind == LoginStateKind.Error ? "msg" : null);
         Assert.Empty(vm.AccountRows);
+        Assert.Equal((false, false, false), (vm.ShowAccountList, vm.ShowAddAccountRow, vm.ShowFooter));
+
+        vm.Accounts = new[] { a };
+        Assert.False(vm.ShowAddAccountLink);
+
+        vm.Accounts = new[] { a, b };
+        vm.LoginState = LoginState.Idle;
+        Assert.Equal(2, vm.AccountRows.Count);
     }
 
     [Fact]
@@ -480,7 +617,7 @@ public class FlyoutStateTests
             LastSuccessfulFetch = Now.AddSeconds(-30),
         };
         Assert.False(vm.HasUpdate);
-        Assert.Equal("Updated just now", vm.LastUpdatedText);
+        Assert.Equal("Usage updated just now", vm.LastUpdatedText);
     }
 
     [Fact]
@@ -500,17 +637,17 @@ public class FlyoutStateTests
     public void LastUpdatedText_NeverFetched_IsNotYetUpdated()
     {
         var vm = new FlyoutViewModel(() => Now);
-        Assert.Equal("Not yet updated", vm.LastUpdatedText);
+        Assert.Equal("Usage not yet updated", vm.LastUpdatedText);
     }
 
     [Fact]
     public void LastUpdatedText_MinutesAgo_PluralizesCorrectly()
     {
         var vm = new FlyoutViewModel(() => Now) { LastSuccessfulFetch = Now.AddMinutes(-1) };
-        Assert.Equal("Updated 1 minute ago", vm.LastUpdatedText);
+        Assert.Equal("Usage updated 1 minute ago", vm.LastUpdatedText);
 
         vm.LastSuccessfulFetch = Now.AddMinutes(-5);
-        Assert.Equal("Updated 5 minutes ago", vm.LastUpdatedText);
+        Assert.Equal("Usage updated 5 minutes ago", vm.LastUpdatedText);
     }
 
     // MARK: - Placement on a secondary monitor at a different DPI
@@ -577,6 +714,28 @@ public class FlyoutStateTests
 
         Assert.Equal(workArea.Top, p.Y);
         Assert.True(p.X >= workArea.Left && p.X + size.Width <= workArea.Right + 0.001);
+    }
+
+    [Theory]
+    // a screen with a 48-unit taskbar at its scale, and the most the panel can be on it, in units
+    [InlineData(1366, 768, 1.25, 553.6)]
+    [InlineData(1920, 1080, 1.0, 1016)]
+    [InlineData(1920, 1080, 1.5, 661.3)]
+    [InlineData(1920, 1080, 1.75, 560)]
+    [InlineData(1920, 1080, 2.0, 484)]
+    public void Placement_ThePanelAtItsTallest_FitsTheScreen(double width, double height, double scale, double tallest)
+    {
+        var workArea = new PlacementRect(0, 0, width, height - 48 * scale);
+        var trayRect = new PlacementRect(width - 100, workArea.Bottom, width - 60, height);
+
+        var limit = FlyoutPlacement.MaxHeightDips(workArea, scale);
+
+        Assert.Equal(tallest, limit, 1);
+        var size = FlyoutPlacement.ToDevice(new PlacementSize(300, limit), scale, scale);
+        var p = FlyoutPlacement.Compute(trayRect, new PlacementPoint(width - 80, height - 10), workArea, size);
+        // Eight pixels are left above it, and as many above the taskbar.
+        Assert.Equal(8, p.Y, 3);
+        Assert.Equal(workArea.Bottom - 8, p.Y + size.Height, 3);
     }
 
     private static void AssertWithinWorkArea(PlacementPoint p, PlacementSize size, PlacementRect workArea)
@@ -676,15 +835,6 @@ public class FlyoutStateTests
     // MARK: - Source-scan contracts for the flyout XAML / code-behind (no WPF host needed)
 
     [Fact]
-    public void FlyoutXaml_ErrorPanel_HasSignInAndRetryButtons()
-    {
-        // The error card must not be a dead end: App.WireFlyoutInteractions hooks these by x:Name.
-        var xaml = File.ReadAllText(Path.Combine(FindSourceDir(), "Views", "FlyoutWindow.xaml"));
-        Assert.Contains("x:Name=\"ErrorSignInButton\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("x:Name=\"ErrorRetryButton\"", xaml, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void FlyoutXaml_BarFills_DoNotUseHardCodedTrackWidths()
     {
         // Every fill is a fraction of its track's ActualWidth (PercentOfWidth MultiBinding); a literal
@@ -699,6 +849,61 @@ public class FlyoutStateTests
         Assert.DoesNotContain("ElementName=\"PaceTrack\"", xaml, StringComparison.Ordinal);
         Assert.Contains("ElementName=\"ModelTrack\"", xaml, StringComparison.Ordinal);
         Assert.Contains("ElementName=\"SpendTrack\"", xaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EveryNamedButtonOnThePanel_IsConnectedInTheApp()
+    {
+        // The app finds these buttons by name and says nothing when there is none, so a button that is
+        // renamed, or never connected, would be there and do nothing.
+        var src = FindSourceDir();
+        var xaml = File.ReadAllText(Path.Combine(src, "Views", "FlyoutWindow.xaml"));
+        var body = xaml[xaml.IndexOf("</Window.Resources>", StringComparison.Ordinal)..];
+        var app = File.ReadAllText(Path.Combine(src, "App.xaml.cs"));
+        IEnumerable<string> Names(string text, string pattern) =>
+            System.Text.RegularExpressions.Regex.Matches(text, pattern)
+                .Select(m => m.Groups[1].Value).Order(StringComparer.Ordinal);
+
+        Assert.Equal(
+            Names(body, "<Button x:Name=\"(\\w+)\""),
+            Names(app, "HookButton\\(flyout, \"(\\w+)\""));
+    }
+
+    [Fact]
+    public void EverySymbolTheAppShows_IsOneOfTheIconFonts()
+    {
+        // The icon fonts keep their symbols in the private use range. With only these fonts to choose from,
+        // the failure cards drew any other symbol as an empty box.
+        var shown = SymbolsShown();
+
+        Assert.Contains(shown, s => s.Place == "failure card");
+        Assert.Empty(shown
+            .Where(s => s.Fonts != "Segoe Fluent Icons, Segoe MDL2 Assets"
+                || s.Symbol.EnumerateRunes().Single().Value is < 0xE000 or > 0xF8FF)
+            .Select(s => $"{s.Place}: {s.Symbol} (U+{char.ConvertToUtf32(s.Symbol, 0):X4}) with {s.Fonts ?? "the text font"}"));
+    }
+
+    /// <summary>Every symbol in the app's windows and on its failure cards, and the fonts it is drawn with.</summary>
+    internal static List<(string Place, string Symbol, string? Fonts)> SymbolsShown()
+    {
+        var cards = Enum.GetValues<AuthFailureKind>().Cast<AuthFailureKind?>().Append(null)
+            .Select(refusal => FailureCard.For(refusal, hasReading: false, noAnswerCame: false)!);
+        var shown = new List<(string Place, string Symbol, string? Fonts)>();
+        foreach (var view in Directory.GetFiles(Path.Combine(FindSourceDir(), "Views"), "*.xaml"))
+        {
+            foreach (var element in XDocument.Load(view).Descendants())
+            {
+                var fonts = element.Attribute("FontFamily")?.Value;
+                var text = element.Attribute("Text")?.Value ?? element.Attribute("Content")?.Value ?? "";
+                shown.AddRange(text == "{Binding Icon}"
+                    ? cards.Select(card => ("failure card", card.Icon, fonts))
+                    : text.EnumerateRunes()
+                        .Where(r => Rune.GetUnicodeCategory(r) is UnicodeCategory.OtherSymbol or UnicodeCategory.PrivateUse)
+                        .Select(r => (Path.GetFileName(view), r.ToString(), fonts)));
+            }
+        }
+
+        return shown;
     }
 
     [Fact]
@@ -846,7 +1051,7 @@ public class FlyoutStateTests
         using (vm.SuspendRefresh())
         {
             vm.IsAuthenticated = true;
-            vm.ConsecutiveFailures = 4;
+            vm.IsFailing = true;
             vm.CanAddAccount = false;
             vm.AvailableUpdateVersion = "1.51";
         }
@@ -862,7 +1067,7 @@ public class FlyoutStateTests
         vm.PropertyChanged += (_, e) => { if (string.IsNullOrEmpty(e.PropertyName)) reevaluations++; };
 
         vm.IsAuthenticated = true;
-        vm.ConsecutiveFailures = 4;
+        vm.IsFailing = true;
         vm.CanAddAccount = false;
 
         Assert.Equal(3, reevaluations); // baseline contrast: three changing setters -> three re-evals
@@ -976,8 +1181,11 @@ public class FlyoutStateTests
 
     // MARK: - An in-progress rename survives rebuilds (R36)
 
-    [Fact]
-    public void Rename_TypedTextAndRowSurviveAPollAndTheMinuteTick()
+    [Theory]
+    [InlineData("a good poll")]
+    [InlineData("a failed poll")]
+    [InlineData("the end of the session")]
+    public void Rename_TypedTextAndRowSurviveAPollAndTheMinuteTick(string poll)
     {
         var (vm, a, b) = SignedInWithTwoAccounts();
         vm.BeginRename(a.Id);
@@ -985,7 +1193,9 @@ public class FlyoutStateTests
         var editingRow = vm.AccountRows.Single(r => r.Id == a.Id);
         var otherRow = vm.AccountRows.Single(r => r.Id == b.Id);
 
-        vm.LatestReading = new UsageReading(UsageWithModels(), null); // a poll lands
+        vm.IsFailing = poll != "a good poll";
+        vm.Refusal = poll == "the end of the session" ? AuthFailureKind.Session : null;
+        vm.LatestReading = vm.IsFailing ? null : new UsageReading(UsageWithModels(), null);
         vm.Accounts = new[] { a, b }; // the sync hands over a fresh list of the same accounts
         vm.Refresh(); // the minute tick
 

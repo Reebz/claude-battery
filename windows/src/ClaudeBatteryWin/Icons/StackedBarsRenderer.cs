@@ -3,6 +3,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using ClaudeBatteryWin.Models;
+using ClaudeBatteryWin.Services;
 
 namespace ClaudeBatteryWin.Icons;
 
@@ -114,7 +115,9 @@ public abstract record TrayRenderState
     /// <summary>No account yet: hollow battery outline.</summary>
     public sealed record Unauthenticated : TrayRenderState;
 
-    /// <summary>401/403: faded "!" glyph (session expired).</summary>
+    /// <summary>
+    /// claude.ai refuses this account until the user does something about it: "!" on a faded bar.
+    /// </summary>
     public sealed record AuthFailed : TrayRenderState;
 
     /// <summary>Usage present: the dual-horizontal battery.</summary>
@@ -127,50 +130,46 @@ public abstract record TrayRenderState
         public UsageSnapshot Usage => Reading.Snapshot;
     }
 
-    /// <summary>Repeated failures with no usable snapshot: faded "!".</summary>
+    /// <summary>Blocked or unreachable, with no usable snapshot: "!" on a faded bar.</summary>
     public sealed record StatusError : TrayRenderState;
 
-    /// <summary>Stale snapshot: faded "...".</summary>
-    public sealed record StatusStale : TrayRenderState;
+    /// <summary>Claude reports no limits for this account, so there is no level to draw: solid "-".</summary>
+    public sealed record NoPlanLimits : TrayRenderState;
 
     /// <summary>Poll in flight, no prior snapshot: solid "...".</summary>
     public sealed record StatusLoading : TrayRenderState;
 
-    // Failure-count thresholds, mirroring UsageService.Constants (StaleFailureThreshold = 3,
-    // ErrorFailureThreshold = 10). Duplicated as literals because those constants are private to the
-    // poller; kept in sync by name.
-    private const int StaleFailureThreshold = 3;
-    private const int ErrorFailureThreshold = 10;
-
     /// <summary>
-    /// Pure mapping from polling/auth state to the tray render branch, mirroring the Mac
-    /// <c>MenuBarController.renderState</c> selection. A PRESENT snapshot always renders the battery,
-    /// even when stale - the open flyout shows the same reading, so staleness alone must never hide a
-    /// known value behind "..." (issue #9). The stale glyph is reached ONLY with no snapshot, after a
-    /// sustained stale window (&gt;=3 hard failures and past the stale threshold), sitting between the
-    /// &gt;=10 error branch and the first-poll loading branch. Extracted from <c>App</c> so the branch
-    /// order is unit-testable.
+    /// Pure mapping from polling/auth state to the tray render branch. A refusal the user has to act on
+    /// shows "!" even while an old reading is kept. Anything else can pass by itself, so a PRESENT
+    /// snapshot renders the battery, or "-" when it holds no limits, however old it is - the open flyout
+    /// shows the same reading, and a known value must never be hidden (issue #9). Extracted from
+    /// <c>App</c> so the branch order is unit-testable.
     /// </summary>
     /// <param name="serviceReady">Whether the polling service exists yet (false very early in startup).</param>
+    /// <param name="refusal">See <see cref="UsageService.Refusal"/>.</param>
+    /// <param name="isFailing">See <see cref="UsageService.IsFailing"/>.</param>
     public static TrayRenderState Resolve(
         bool isAuthenticated,
         bool serviceReady,
-        bool authFailed,
+        AuthFailureKind? refusal,
         UsageReading? latestUsage,
-        int consecutiveFailures,
-        bool isStale)
+        bool isFailing)
     {
         if (!isAuthenticated) return new Unauthenticated();
         if (!serviceReady) return new StatusLoading();
-        if (authFailed) return new AuthFailed();
+        if (refusal.NeedsUser())
+        {
+            return new AuthFailed();
+        }
 
-        // A known reading always wins, stale or not (matches the flyout and the Mac).
-        if (latestUsage is { } reading) return new Battery(reading);
+        // A known reading always wins, however old (matches the flyout and the Mac).
+        if (latestUsage is { } reading)
+        {
+            return reading.Snapshot.HasPlanLimits ? new Battery(reading) : new NoPlanLimits();
+        }
 
-        // No snapshot from here down.
-        if (consecutiveFailures >= ErrorFailureThreshold) return new StatusError();
-        if (consecutiveFailures >= StaleFailureThreshold && isStale) return new StatusStale();
-        return new StatusLoading();
+        return isFailing ? new StatusError() : new StatusLoading();
     }
 }
 
@@ -206,7 +205,7 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     private const float TopBarYRatio = 0.08f;       // session bar top
     private const float BottomBarYRatio = 0.56f;    // weekly bar top (leaves a gap between the two)
     private const float HollowBarHeightRatio = 0.5f; // the single outline bar for unauth/status
-    private const float StatusGlyphRatio = 0.55f;   // "!" / "..." font size, in px
+    private const float StatusGlyphRatio = 0.55f;
 
     // Mac font sizes/weights. GDI+ has no "heavy" weight, so Bold is the nearest analog; the
     // monospaced-digit family maps to a monospace font so the two battery numbers stay column-
@@ -292,14 +291,13 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
                 MakeBatteryBitmap(battery.Reading, baseColor, size),
             TrayRenderState.Unauthenticated =>
                 MakeUnauthenticatedBitmap(baseColor, size),
-            TrayRenderState.AuthFailed =>
-                MakeStatusBitmap("!", baseColor, 0.5, size),
-            TrayRenderState.StatusError =>
-                MakeStatusBitmap("!", baseColor, 0.5, size),
-            TrayRenderState.StatusStale =>
-                MakeStatusBitmap("...", baseColor, 0.5, size),
+            TrayRenderState.AuthFailed or TrayRenderState.StatusError =>
+                TrayPalette.WithExclamationMark(
+                    MakeUnauthenticatedBitmap(WithAlpha(baseColor, 0.5), size), baseColor),
             TrayRenderState.StatusLoading =>
-                MakeStatusBitmap("...", baseColor, 1.0, size),
+                MakeStatusBitmap("...", baseColor, size),
+            TrayRenderState.NoPlanLimits =>
+                TrayPalette.WithDash(MakeUnauthenticatedBitmap(baseColor, size), baseColor),
             _ => throw new ArgumentOutOfRangeException(nameof(state))
         };
 
@@ -330,8 +328,16 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
         var bitmap = NewCanvas(size, size);
         using var g = NewGraphics(bitmap);
 
-        // Session bar on top, weekly bar below; both fill left-to-right, nub on the right.
         float barHeight = (float)Math.Round(size * BarHeightRatio);
+        if (!reading.Snapshot.HasSessionLimit)
+        {
+            // No 5-hour limit: the weekly bar alone, in the middle of the cell. An odd bar height goes
+            // half a pixel up, because GDI+ draws everything half a pixel low.
+            DrawBar(g, size, y: (float)Math.Floor((size - barHeight) / 2f), height: barHeight, baseColor, percent: weeklyPercent);
+            return bitmap;
+        }
+
+        // Session bar on top, weekly bar below; both fill left-to-right, nub on the right.
         DrawBar(g, size, y: (float)Math.Round(size * TopBarYRatio), height: barHeight, baseColor, percent: sessionPercent);
         DrawBar(g, size, y: (float)Math.Round(size * BottomBarYRatio), height: barHeight, baseColor, percent: weeklyPercent);
 
@@ -342,7 +348,9 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     /// One horizontal battery bar spanning the full cell width: a rounded outline in
     /// <paramref name="color"/>, a nub on the right end, and (when <paramref name="percent"/> is
     /// given) the interior filled left-to-right by remaining percent in <see cref="BatteryColor"/>,
-    /// clipped to the inside of the outline so the fill never bleeds past the rounded corners.
+    /// clipped to the inside of the outline so the fill never bleeds past the rounded corners. A bar
+    /// with nothing left has no fill to turn red, so its outline and nub do. Null is no reading at all,
+    /// and stays in <paramref name="color"/>.
     /// </summary>
     private static void DrawBar(Graphics g, int size, float y, float height, Color color, int? percent)
     {
@@ -350,11 +358,12 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
         float nubWidth = stroke;
         float bodyWidth = size - nubWidth;
         float radius = size / 8f;
+        Color shell = percent <= 0 ? Color.Red : color;
 
         // 1. Outline. GDI+ centres the pen on the path, so inset by half the stroke to land a 1 px
         //    pen on whole pixels instead of smearing it across two.
         float half = stroke / 2f;
-        using (var pen = new Pen(color, stroke))
+        using (var pen = new Pen(shell, stroke))
         using (var outline = RoundedRect(half, y + half, bodyWidth - stroke, height - stroke, radius))
         {
             g.DrawPath(pen, outline);
@@ -362,7 +371,7 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
 
         // 2. Nub: half the bar height, vertically centred, flush against the right edge.
         float nubHeight = Math.Max(1f, (float)Math.Round(height / 2f));
-        using (var nubBrush = new SolidBrush(color))
+        using (var nubBrush = new SolidBrush(shell))
         {
             g.FillRectangle(nubBrush, bodyWidth, y + (height - nubHeight) / 2f, nubWidth, nubHeight);
         }
@@ -395,21 +404,19 @@ public sealed class StackedBarsRenderer : ITrayIconRenderer
     }
 
     /// <summary>
-    /// The hollow bar tinted by <paramref name="alpha"/> with the status glyph ("!" / "...")
-    /// centred over it in a font sized to the cell (about 0.55 x size px, created and disposed per
-    /// call so every cell size gets a glyph that fits).
+    /// The hollow bar with the status glyph ("...") centred over it in a font sized to the cell
+    /// (about 0.55 x size px, created and disposed per call so every cell size gets a glyph that fits).
     /// </summary>
-    private Bitmap MakeStatusBitmap(string text, Color baseColor, double alpha, int size)
+    private Bitmap MakeStatusBitmap(string text, Color baseColor, int size)
     {
-        Color tinted = WithAlpha(baseColor, alpha);
         var bitmap = NewCanvas(size, size);
         using var g = NewGraphics(bitmap);
-        DrawHollowBar(g, size, tinted);
+        DrawHollowBar(g, size, baseColor);
 
         float bodyWidth = size - OutlineWidth(size);
         using var glyphFont = new Font(_statusFont.FontFamily, size * StatusGlyphRatio, FontStyle.Regular, GraphicsUnit.Pixel);
         SizeF textSize = MeasureTight(g, text, glyphFont);
-        using (var brush = new SolidBrush(tinted))
+        using (var brush = new SolidBrush(baseColor))
         {
             // Centred over the outline body (not the nub) and the full cell height.
             g.DrawString(text, glyphFont, brush,

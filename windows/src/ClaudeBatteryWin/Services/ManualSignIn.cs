@@ -30,8 +30,9 @@ namespace ClaudeBatteryWin.Services;
 public sealed class ManualSignIn
 {
     /// <summary>
-    /// Stops polling and waits for any in-flight poll to finish, before this paste writes to the
-    /// shared cookie jar (R22, KTD3).
+    /// Stops polling and waits for any in-flight poll to finish, before this paste can store an
+    /// account. A late answer to that poll could write the previous account's cookies over the new ones
+    /// in the shared jar.
     /// </summary>
     public Func<Task>? OnSuspendPolling { get; set; }
 
@@ -47,7 +48,11 @@ public sealed class ManualSignIn
     /// (the Mac <c>pendingManualSignIn</c>). Cleared on every fresh <see cref="SignInAsync"/> so a
     /// stale credential is never retained.
     /// </summary>
-    private (string SessionKey, string? CookieHeader, string Email, IReadOnlyList<Organization> Orgs, string? ResolvedEmail)? _pending;
+    private EntryOwnerCheck? _pending;
+
+    /// Counts the pastes. Settings can be closed and opened again while one is being checked, and only the
+    /// newest may leave a choice behind: the organizations on screen are its own.
+    private int _latestPaste;
 
     public ManualSignIn(IClaudeApi api, AccountStore accountStore)
     {
@@ -83,6 +88,14 @@ public sealed class ManualSignIn
         // CRLF is stripped before parsing so neither the returned sessionKey nor the cookie header
         // can carry an embedded newline (header-injection guard).
         var trimmed = Sanitize(raw).Trim();
+
+        // Copied as a whole line, the header still has its name in front.
+        const string headerName = "Cookie:";
+        if (trimmed.StartsWith(headerName, StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[headerName.Length..].TrimStart();
+        }
+
         if (trimmed.Length == 0)
         {
             return null;
@@ -139,10 +152,8 @@ public sealed class ManualSignIn
     /// pending context and returns <see cref="ManualSignInResult.NeedsOrgChoiceResult"/> for the
     /// picker; <see cref="CompleteWithChosenOrg"/> finishes it.
     ///
-    /// Cookie-jar safety mirrors the Mac: discovery primes the shared jar with the PASTED credential
-    /// (issue #13), and every exit that does not end on a successful add/re-auth restores the active
-    /// account's cookies before the finally resumes polling, so a healthy active account is never
-    /// left polling with a failed or refused paste's cookies.
+    /// The paste is checked with its own cookies. The shared jar changes only when the store saves the
+    /// result, so after a failed or refused paste the active account polls on as before.
     ///
     /// <b>Threading.</b> Must be awaited from the UI thread. The org fetch resumes on the caller's
     /// synchronization context (<c>ConfigureAwait(true)</c>, as <see cref="AuthManager"/> does) so
@@ -154,6 +165,7 @@ public sealed class ManualSignIn
     public async Task<ManualSignInResult> SignInAsync(string pasted, CancellationToken cancellationToken = default)
     {
         _pending = null;
+        var paste = ++_latestPaste;
 
         var parsed = ParsePastedCredentials(pasted);
         if (parsed is null)
@@ -161,7 +173,8 @@ public sealed class ManualSignIn
             return ManualSignInResult.InvalidInput; // nothing was written, so nothing was paused
         }
 
-        // Nothing may be polling while this rewrites the jar (R22). The resume covers every exit.
+        // No poll may still be out when this stores an account, see OnSuspendPolling. The resume covers
+        // every exit.
         if (OnSuspendPolling is { } suspend)
         {
             await suspend().ConfigureAwait(true);
@@ -169,7 +182,7 @@ public sealed class ManualSignIn
 
         try
         {
-            return await SignInCoreAsync(parsed, cancellationToken).ConfigureAwait(true);
+            return await SignInCoreAsync(parsed, paste, cancellationToken).ConfigureAwait(true);
         }
         finally
         {
@@ -178,95 +191,104 @@ public sealed class ManualSignIn
     }
 
     private async Task<ManualSignInResult> SignInCoreAsync(
-        ParsedCredentials parsed, CancellationToken cancellationToken)
+        ParsedCredentials parsed, int paste, CancellationToken cancellationToken)
     {
-
-        // Org discovery MUST run with the PASTED credential, not the active account's primed jar.
-        // Prime the shared jar with the pasted sessionKey/header first, so GetOrganizationsAsync
-        // resolves the PASTED identity's orgs and an invalid paste actually 401s (issue #13). Every
-        // non-success path below restores the prior active account's cookies, so a failed paste
-        // never leaves a healthy active session clobbered by the (possibly invalid) pasted value.
-        _accountStore.PrimeCookies(parsed.SessionKey, parsed.CookieHeader);
+        // The browser the header was copied from is not known here. What the open account polls with
+        // stands in for it. Read once, so that every request of one paste looks like the same browser even
+        // when another account is opened meanwhile.
+        var userAgent = ClaudeApi.ResolveSeedUserAgent(_accountStore.ActiveAccount);
 
         IReadOnlyList<Organization> orgs;
         try
         {
             // ConfigureAwait(true): AccountStore is UI-thread-only, and everything after this await
             // commits into it. See the threading note on this method.
-            orgs = await _api.GetOrganizationsAsync(cancellationToken).ConfigureAwait(true);
-            AuthManager.EmitOrgDiscoveryStatus(200, "manual");
+            //
+            // The lookups are told which session to ask about, so they list the PASTED identity's orgs,
+            // and an invalid paste actually 401s (issue #13).
+            orgs = await _api.GetOrganizationsAsync(
+                parsed.SessionKey, parsed.CookieHeader, userAgent, cancellationToken).ConfigureAwait(true);
+            AuthManager.EmitOrgDiscoveryStatus("manual");
         }
         catch (ClaudeAuthException authEx)
         {
-            AuthManager.EmitOrgDiscoveryStatus(authEx.StatusCode, "manual");
-            // 401/403. A bare key (no full header) most often means a missing HttpOnly __cf_bm
-            // (Cloudflare block): steer the user to paste the full header. Pattern #5: the server is
-            // authoritative; we do not guess validity client-side.
-            _accountStore.RestoreActiveCookies();
-            return ManualSignInResult.AuthFailed(suggestFullHeader: parsed.CookieHeader is null);
+            AuthManager.EmitOrgDiscoveryStatus("manual", authEx);
+            return authEx.Kind switch
+            {
+                AuthFailureKind.RegionUnavailable => ManualSignInResult.RegionUnavailable,
+                AuthFailureKind.CloudflareBlock when parsed.CookieHeader is not null
+                    => ManualSignInResult.ConnectionBlocked,
+                // 401/403. A bare key (no full header) most often means a missing HttpOnly __cf_bm
+                // (Cloudflare block): steer the user to paste the full header. Pattern #5: the server is
+                // authoritative; we do not guess validity client-side.
+                _ => ManualSignInResult.AuthFailed(suggestFullHeader: parsed.CookieHeader is null),
+            };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Only the caller's own cancel propagates. ClaudeApi's internal 30s timeout also surfaces
             // as an OperationCanceledException (TaskCanceledException) with this token NOT cancelled;
             // that is a network failure and falls through to the connection-error result below.
-            _accountStore.RestoreActiveCookies();
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             // A transport failure, a timeout, or a non-2xx non-auth answer (GetOrganizationsAsync
             // throws HttpRequestException for those rather than returning an empty list, so a server
             // error is never mistaken for "no organizations").
-            _accountStore.RestoreActiveCookies();
+            AuthManager.EmitOrgDiscoveryStatus("manual", ex);
             return ManualSignInResult.ConnectionError;
         }
 
-        if (orgs.Count == 0)
+        // An API organization has no usage to show, so it is never offered or gone to. A stored one
+        // still gets the new session below, like every other entry of this person.
+        var plans = orgs.Where(o => !o.IsApiOnly).ToList();
+        if (plans.Count == 0)
         {
-            _accountStore.RestoreActiveCookies();
             return ManualSignInResult.NoOrganizations;
         }
 
-        // The signed-in address, for the account label. Never fails the paste (R19). It can still
-        // throw on the caller's own cancel, and the jar holds the pasted credential at that point, so
-        // restore the active account's cookies first like every other early exit.
-        string? resolvedEmail;
+        // Who the pasted session belongs to, for the label and to tell two people in one organization
+        // apart, and which stored entries it may be written on.
+        EntryOwnerCheck check;
         try
         {
-            resolvedEmail = await AuthManager.ResolveEmailAsync(_api, orgs, cancellationToken).ConfigureAwait(true);
+            check = await EntryOwnerCheck.RunAsync(
+                _api, _accountStore, orgs, parsed.SessionKey, parsed.CookieHeader, userAgent, cancellationToken)
+                .ConfigureAwait(true);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (AccountPersistenceException)
         {
-            _accountStore.RestoreActiveCookies();
-            throw;
+            DebugLog("Manual sign-in could not save whose entry an account is");
+            return ManualSignInResult.SaveFailed;
         }
-        var email = resolvedEmail ?? $"Account {_accountStore.Accounts.Count + 1}";
+
+        // What follows the check runs in a later turn of the UI thread, and the caller can cancel in between.
+        cancellationToken.ThrowIfCancellationRequested();
 
         // ONE org-selection rule, shared with the WebView path (AuthManager.SelectOrg); never blindly
-        // orgs[0]. The manual path ignores the carried account id and resolves the account by org id.
-        var selection = AuthManager.SelectOrg(orgs, _accountStore.Accounts);
+        // orgs[0].
+        var selection = AuthManager.SelectOrg(plans, _accountStore.Accounts, check.Person);
 
         if (selection.Kind == OrgSelectionKind.AllAlreadyAdded)
         {
             // Nothing new to add: this paste is a repair of everything it can reach (R16).
-            return RepairAllStoredOrganizations(selection.Orgs!, parsed.SessionKey, parsed.CookieHeader, resolvedEmail);
+            return RepairAllStoredOrganizations(check, plans: selection.Orgs!);
         }
 
         if (selection.Kind == OrgSelectionKind.NeedsChoice)
         {
-            // Stash the pasted credential for the pick and restore the active jar in the meantime, so
-            // the active account's poll is undisturbed while the user chooses. CompleteWithChosenOrg
-            // re-primes via UpsertAccount + SwitchTo once a choice is made.
-            _pending = (parsed.SessionKey, parsed.CookieHeader, email, orgs, resolvedEmail);
-            _accountStore.RestoreActiveCookies();
-            return ManualSignInResult.NeedsOrgChoice(selection.Orgs!);
+            // Keep the check, and the pasted session with it, for the pick. The active account polls on
+            // while the user chooses, and CompleteWithChosenOrg stores the choice.
+            if (paste == _latestPaste)
+            {
+                _pending = check;
+            }
+            return ManualSignInResult.NeedsOrgChoice(
+                selection.Orgs!, AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person));
         }
 
-        // Single organization: AddOrReactivate re-primes the jar to the chosen account on success,
-        // and restores the active account's cookies itself on every failure (limit reached, save
-        // failed), so there is nothing to restore here.
-        return AddOrReactivate(selection.Org!, parsed.SessionKey, parsed.CookieHeader, email, orgs, resolvedEmail);
+        return AddOrReactivate(check, selection.Org!);
     }
 
     /// <summary>
@@ -276,37 +298,38 @@ public sealed class ManualSignIn
     /// </summary>
     public ManualSignInResult CompleteWithChosenOrg(Organization org)
     {
-        if (_pending is not { } ctx)
+        if (_pending is not { } check)
         {
             return ManualSignInResult.InvalidInput;
         }
 
         _pending = null;
-        return AddOrReactivate(org, ctx.SessionKey, ctx.CookieHeader, ctx.Email, ctx.Orgs, ctx.ResolvedEmail);
+        return AddOrReactivate(check, org);
     }
 
     /// <summary>
-    /// Repairs every stored organization this paste can reach, when it offered nothing new to add.
+    /// Repairs every stored organization of this person the paste can reach, when it offered nothing new
+    /// to add.
     ///
     /// The active account is deliberately left where it is. A paste is a repair, not a request to
     /// move: the user is looking at one account and must not find themselves on another because they
-    /// fixed a different one (R24).
+    /// fixed a different one (R24). The exception is an API organization of this person. It never has
+    /// usage to show, so staying there would leave the user looking at the same refusal.
     ///
     /// Which of two things happens next depends on whether the account being viewed was one of the
     /// repaired ones. If it was, the shared jar already holds its fresh credentials from the last
-    /// write, and that write's activation bump restarts its polling on them. If it was not, its own
-    /// cookies go back into the jar and nothing re-activates it, since its credentials did not
-    /// change; polling picks up again through the resume in <see cref="SignInAsync"/>'s finally,
-    /// on the viewed account's own cookies and never on the pasted ones (R22, R24).
+    /// write, and that write's activation bump restarts its polling on them. If it was not, the jar
+    /// still holds its own cookies and nothing re-activates it, since its credentials did not change;
+    /// polling picks up again through the resume in <see cref="SignInAsync"/>'s finally.
     /// </summary>
-    private ManualSignInResult RepairAllStoredOrganizations(
-        IReadOnlyList<Organization> orgs, string sessionKey, string? cookieHeader, string? resolvedEmail)
+    private ManualSignInResult RepairAllStoredOrganizations(EntryOwnerCheck check, IReadOnlyList<Organization> plans)
     {
-        var toRefresh = AuthManager.MatchedAccounts(orgs, _accountStore.Accounts);
-        if (toRefresh.Count == 0)
+        var toRefresh = check.EntriesToRepair();
+        var withPlan = EntryOwnerCheck.EntriesIn(plans, toRefresh);
+        if (withPlan.Count == 0)
         {
-            _accountStore.RestoreActiveCookies();
-            return ManualSignInResult.AccountLimitReached;
+            // Nobody can say whose any of them is.
+            return ManualSignInResult.ConnectionError;
         }
 
         var refreshedIds = new List<Guid>();
@@ -317,63 +340,42 @@ public sealed class ManualSignIn
                 // No UA (userAgent: null): a pasted header comes from the user's own browser, whose UA
                 // this app never sees, and a new pasted account stores none either. Null keeps the
                 // stored UA rather than wiping it.
-                _accountStore.RepairFromSignIn(account, orgs, sessionKey, cookieHeader, userAgent: null, resolvedEmail);
+                check.Repair(account, userAgent: null);
                 refreshedIds.Add(account.Id);
             }
         }
         catch (AccountPersistenceException)
         {
-            _accountStore.RestoreActiveCookies();
             DebugLog("Manual sign-in could not save a repaired account");
             return ManualSignInResult.SaveFailed;
         }
 
         var activeRefreshed = _accountStore.ActiveAccountId is { } activeId && refreshedIds.Contains(activeId);
-        if (!activeRefreshed)
+        if (activeRefreshed && withPlan.All(a => a.Id != _accountStore.ActiveAccountId))
         {
-            _accountStore.RestoreActiveCookies();
+            _accountStore.SwitchTo(withPlan[0].Id);
         }
 
         DebugLog($"Manual sign-in repaired {refreshedIds.Count} stored organizations");
         return ManualSignInResult.AlreadySignedInAllOrgs(refreshedIds.Count, activeRefreshed);
     }
 
-    private ManualSignInResult AddOrReactivate(
-        Organization org, string sessionKey, string? cookieHeader, string email,
-        IReadOnlyList<Organization> orgs, string? resolvedEmail)
+    private ManualSignInResult AddOrReactivate(EntryOwnerCheck check, Organization org)
     {
-        // UpsertAccount adds a new account OR updates an existing org in place (the corrected Mac
-        // re-auth path); it primes the jar + bumps the generation when the account becomes/stays
-        // active. A false return means a genuinely new account would exceed the account cap; an
-        // AccountPersistenceException means the secret blob could not be written (nothing changed).
-        var account = new Account
-        {
-            Email = email,
-            SessionKey = sessionKey,
-            OrganizationId = org.Uuid,
-            OrganizationName = org.DisplayName,
-            AllCookieHeader = cookieHeader,
-            // A brand-new account takes its plan from the organization just fetched; an account that
-            // already existed is refreshed through UpdatePlan below (R9).
-            RateLimitTier = org.RateLimitTier,
-            Capabilities = org.Capabilities,
-            BillingType = org.BillingType,
-            PlanUpdatedAt = DateTimeOffset.UtcNow,
-        };
-
         Account resolved;
-        var repaired = 0;
+        int repaired;
         try
         {
-            if (!_accountStore.UpsertAccount(account))
+            // Adds a new account OR updates this person's entry in place (the corrected Mac re-auth path);
+            // it primes the jar + bumps the generation when the account becomes/stays active. An
+            // AccountPersistenceException means the secret blob could not be written (nothing changed).
+            // No UA for a paste, as in RepairAllStoredOrganizations: a stored one is kept.
+            var saved = check.Save(org, userAgent: null);
+            if (saved.Outcome is UpsertOutcome.LimitReached or UpsertOutcome.CannotChoose)
             {
-                // Nothing was stored, but the jar may still hold the pasted credential from discovery
-                // (the single-org route primes it and comes straight here). Put the active account's
-                // cookies back before the finally resumes polling, or the active account polls with
-                // someone else's cookies, gets a 401/403 and is marked expired. Mac parity: a
-                // limit-reached result restores (restoreActiveJar after addOrReactivateManualAccount).
-                _accountStore.RestoreActiveCookies();
-                return ManualSignInResult.AccountLimitReached;
+                return saved.Outcome == UpsertOutcome.LimitReached
+                    ? ManualSignInResult.AccountLimitReached
+                    : ManualSignInResult.ConnectionError;
             }
 
             // Make the just-upserted account active so its session is the one polled, but only when it is
@@ -381,23 +383,11 @@ public sealed class ManualSignIn
             // in-place re-auth of the active one; an unconditional SwitchTo would double-bump the request
             // generation (the issue #18 pattern, applied here for parity). SwitchTo still covers the
             // add-a-non-first-account and pick-a-different-org cases.
-            resolved = _accountStore.Accounts.First(a => a.OrganizationId == org.Uuid);
+            resolved = _accountStore.Accounts.First(a => a.Id == saved.EntryId);
 
-            // Refresh the stored plan from this paste's organizations response, the same way the
-            // sign-in window does (R9, R56).
-            _accountStore.UpdatePlan(resolved.Id, org.RateLimitTier, org.Capabilities, org.BillingType);
-            AuthManager.RepairPlaceholderEmail(_accountStore, resolved, resolvedEmail);
-
-            // The same credentials revive every other stored organization they can reach, before the
-            // switch below, so the switch stays the last thing to touch the jar (R16).
-            foreach (var sibling in AuthManager.MatchedAccounts(orgs, _accountStore.Accounts)
-                         .Where(a => a.OrganizationId != org.Uuid)
-                         .ToList())
-            {
-                // No UA for a paste, as in RepairAllStoredOrganizations: the stored one is kept.
-                _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, cookieHeader, userAgent: null, resolvedEmail);
-                repaired++;
-            }
+            // The same credentials revive every other stored organization of this person they can reach,
+            // before the switch below, so the switch stays the last thing to touch the jar (R16).
+            repaired = check.RepairOthers(resolved.Id, userAgent: null);
 
             if (resolved.Id != _accountStore.ActiveAccountId)
             {
@@ -406,11 +396,7 @@ public sealed class ManualSignIn
         }
         catch (AccountPersistenceException)
         {
-            // The store changed nothing, but the shared jar is still primed with the pasted
-            // credential from discovery: put the healthy active account's cookies back so it keeps
-            // polling, then report a distinct outcome (not "Connection error") so Settings can say
-            // what actually went wrong.
-            _accountStore.RestoreActiveCookies();
+            // A distinct outcome (not "Connection error"), so Settings can say what actually went wrong.
             DebugLog("Manual sign-in could not save the account");
             return ManualSignInResult.SaveFailed;
         }
@@ -418,9 +404,6 @@ public sealed class ManualSignIn
         DebugLog("Manual sign-in added/reactivated an account");
         return ManualSignInResult.Success(resolved.DisplayName, repaired);
     }
-
-    // Email extraction is the shared AuthManager.ExtractEmail (called above); the previously
-    // duplicated copy here was removed (R9) so the WebView and manual-paste paths cannot diverge.
 
     [Conditional("DEBUG")]
     private static void DebugLog(string message) => Debug.WriteLine($"[ManualSignIn] {message}");
@@ -453,10 +436,16 @@ public sealed record ManualSignInResult
         AccountLimitReached,
         ConnectionError,
 
+        /// claude.ai refused the region, which says nothing about the pasted cookies.
+        RegionUnavailable,
+
+        /// Cloudflare stopped the request although the full header was pasted, so pasting it again
+        /// does not help.
+        ConnectionBlocked,
+
         /// The credential was valid and the org resolved, but the account's sign-in data could not
-        /// be written to disk (<see cref="AccountPersistenceException"/>). Nothing was added; the
-        /// prior active account's cookies are restored. Windows-only (the Mac Keychain path has no
-        /// equivalent edge).
+        /// be written to disk (<see cref="AccountPersistenceException"/>). Windows-only (the Mac
+        /// Keychain path has no equivalent edge).
         SaveFailed,
 
         /// <summary>
@@ -473,6 +462,9 @@ public sealed record ManualSignInResult
 
     /// Org choices for <see cref="ResultKind.NeedsOrgChoice"/>.
     public IReadOnlyList<Organization>? Orgs { get; private init; }
+
+    /// For <see cref="ResultKind.NeedsOrgChoice"/>: the organizations this person already has an entry for.
+    public IReadOnlyList<string>? StoredOrgIds { get; private init; }
 
     /// For <see cref="ResultKind.AuthFailed"/>: true when only a bare sessionKey was pasted, so the
     /// likely cause is a missing HttpOnly <c>__cf_bm</c> (Cloudflare block) and the user should paste
@@ -500,8 +492,9 @@ public sealed record ManualSignInResult
             ActiveAccountRefreshed = activeAccountRefreshed,
         };
 
-    public static ManualSignInResult NeedsOrgChoice(IReadOnlyList<Organization> orgs) =>
-        new() { Kind = ResultKind.NeedsOrgChoice, Orgs = orgs };
+    public static ManualSignInResult NeedsOrgChoice(
+        IReadOnlyList<Organization> orgs, IReadOnlyList<string> storedOrgIds) =>
+        new() { Kind = ResultKind.NeedsOrgChoice, Orgs = orgs, StoredOrgIds = storedOrgIds };
 
     public static readonly ManualSignInResult InvalidInput = new() { Kind = ResultKind.InvalidInput };
 
@@ -513,6 +506,10 @@ public sealed record ManualSignInResult
     public static readonly ManualSignInResult AccountLimitReached = new() { Kind = ResultKind.AccountLimitReached };
 
     public static readonly ManualSignInResult ConnectionError = new() { Kind = ResultKind.ConnectionError };
+
+    public static readonly ManualSignInResult RegionUnavailable = new() { Kind = ResultKind.RegionUnavailable };
+
+    public static readonly ManualSignInResult ConnectionBlocked = new() { Kind = ResultKind.ConnectionBlocked };
 
     public static readonly ManualSignInResult SaveFailed = new() { Kind = ResultKind.SaveFailed };
 }

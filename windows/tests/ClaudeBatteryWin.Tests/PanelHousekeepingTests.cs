@@ -36,26 +36,27 @@ public class PanelHousekeepingTests
 
         Assert.True(vm.HasUpdate);
         Assert.Contains("1.73", vm.UpdateLinkText, StringComparison.Ordinal);
-        Assert.Contains("Updated just now", vm.FooterText, StringComparison.Ordinal);
+        Assert.Contains("Usage updated just now", vm.FooterText, StringComparison.Ordinal);
     }
 
     // --- The version is in the footer and in the tray menu (R54) --------------------------------
 
     [Fact]
-    public void FooterCarriesTheRunningVersionBesideTheFreshnessLine()
+    public void FooterSaysHowOldTheNumbersAre_ThenTheRunningVersion()
     {
+        // The other way round it read as news about an app update (#48).
+        var version = ClaudeBatteryWin.Services.AppVersionInfo.Version;
         var vm = NewViewModel();
-        vm.LastSuccessfulFetch = Now.AddMinutes(-5);
+        Assert.Equal($"Usage not yet updated \u00b7 v{version}", vm.FooterText);
 
-        Assert.Contains("Updated 5 minutes ago", vm.FooterText, StringComparison.Ordinal);
-        Assert.Contains(ClaudeBatteryWin.Services.AppVersionInfo.Version, vm.FooterText, StringComparison.Ordinal);
-        Assert.StartsWith("v", vm.FooterText, StringComparison.Ordinal);
+        vm.LastSuccessfulFetch = Now.AddMinutes(-1);
+        Assert.Equal($"Usage updated 1 minute ago \u00b7 v{version}", vm.FooterText);
     }
 
     [Theory]
-    [InlineData(0, "Updated just now")]
-    [InlineData(60, "Updated 1 minute ago")]
-    [InlineData(300, "Updated 5 minutes ago")]
+    [InlineData(0, "Usage updated just now")]
+    [InlineData(60, "Usage updated 1 minute ago")]
+    [InlineData(300, "Usage updated 5 minutes ago")]
     public void FreshnessWording_IsTheMacs(int secondsAgo, string expected)
     {
         var vm = NewViewModel();

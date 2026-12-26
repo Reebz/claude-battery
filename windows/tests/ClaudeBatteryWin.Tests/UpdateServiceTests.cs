@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using ClaudeBatteryWin.Services;
@@ -290,11 +291,11 @@ public class UpdateServiceTests
     // A failed check must not claim up-to-date, and must not sit on "Checking...".
     [InlineData(true, null, false, true, "Couldn't check for updates.")]
     // The raw exe: honest about the missing updater instead of "Checking..." forever.
-    [InlineData(false, null, false, false, "Auto-update isn't available for this build. Get new versions from GitHub Releases.")]
+    [InlineData(false, null, false, false, "Auto-update isn't available for this build. Get new Windows versions from claudebattery.com.")]
     // Not-installed wins over a (stale or impossible) checked flag.
-    [InlineData(false, null, true, false, "Auto-update isn't available for this build. Get new versions from GitHub Releases.")]
+    [InlineData(false, null, true, false, "Auto-update isn't available for this build. Get new Windows versions from claudebattery.com.")]
     // Not-installed also wins over a failed flag.
-    [InlineData(false, null, false, true, "Auto-update isn't available for this build. Get new versions from GitHub Releases.")]
+    [InlineData(false, null, false, true, "Auto-update isn't available for this build. Get new Windows versions from claudebattery.com.")]
     // A known update wins over everything else, including not-installed and a later failure.
     [InlineData(true, "1.51.0", true, false, "Update available: v1.51.0")]
     [InlineData(true, "1.51.0", true, true, "Update available: v1.51.0")]
@@ -303,6 +304,20 @@ public class UpdateServiceTests
         bool isInstalled, string? availableVersion, bool hasChecked, bool lastCheckFailed, string expected)
     {
         Assert.Equal(expected, UpdateService.UpdateRowText(isInstalled, availableVersion, hasChecked, lastCheckFailed));
+    }
+
+    [Theory]
+    [InlineData("App.xaml.cs")] // Check for Updates in the tray menu
+    [InlineData("Views/SettingsWindow.xaml.cs")] // the button in Settings
+    public void EveryWayToANewVersion_LeadsToTheSite(string file)
+    {
+        // The releases page on GitHub shows Mac versions first and marks one of them as the latest. The
+        // site gives a Windows PC the newest Windows build.
+        Assert.Equal("https://claudebattery.com", UpdateService.DownloadPageUrl);
+
+        var code = File.ReadAllText(Path.Combine(AppHelpersTests.SourceDir(), file));
+        Assert.Contains("Process.Start(new ProcessStartInfo(UpdateService.DownloadPageUrl)", code, StringComparison.Ordinal);
+        Assert.DoesNotContain("claude-battery/releases", code, StringComparison.Ordinal);
     }
 
     // --- ApplyUpdateAsync: teardown contract / single-instance relaunch -------------------------

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Text.Json;
 using ClaudeBatteryWin.Models;
@@ -8,16 +9,16 @@ namespace ClaudeBatteryWin.Services;
 /// <summary>
 /// Background usage polling with exponential backoff, tolerant parsing, and Windows-correct
 /// failure classification. Mirrors the Mac <c>UsageService</c> (Services/UsageService.swift):
-/// same backoff constants, same stale threshold, same task-chaining restart model, same
+/// same backoff constants, same task-chaining restart model, same
 /// auth-failure semantics.
 ///
 /// Windows-specific deltas from the Mac (the platform reasons each one is here):
 /// <list type="bullet">
 ///   <item><b>Connectivity gate.</b> <c>HttpClient</c> has no <c>waitsForConnectivity</c> equivalent,
-///   so an offline poll is detected (<see cref="INetworkAvailability"/>) and deferred before any
-///   request is issued. A deferral is not a failure: it does not advance backoff and never sets
-///   <see cref="AuthFailed"/>. This is the "transport throw is a soft failure" case the plan names -
-///   when there is no network, the poll never escalates backoff and never false-flags auth.</item>
+///   so an offline poll is detected (<see cref="INetworkAvailability"/>) and skipped before any
+///   request is issued. The first in a row passes without a word. From the second on it is a failure
+///   that the panel and the icon show (<see cref="IsFailing"/>), but no skipped poll advances backoff
+///   or sets <see cref="AuthFailed"/>.</item>
 ///   <item><b>Soft vs hard failure.</b> SOFT (no escalation, never <see cref="AuthFailed"/>): an
 ///   offline poll (gated out above), and the first poll after resume/autostart even if it throws
 ///   (the network stack may not be up yet). HARD (advances backoff): an online poll whose request
@@ -40,7 +41,6 @@ public sealed class UsageService : IDisposable
     private static class Constants
     {
         // Verbatim from the Mac Services/UsageService.swift Constants enum.
-        public const double StaleThresholdSeconds = 660;
         public const double BaseInterval = 120;
         public const double BackoffInterval1 = 300;
         public const double BackoffInterval2 = 600;
@@ -48,7 +48,6 @@ public sealed class UsageService : IDisposable
         public const int StaleFailureThreshold = 3;
         public const int BackoffThreshold2 = 6;
         public const int ErrorFailureThreshold = 10;
-        public const double DefaultNotificationThreshold = 20.0;
     }
 
     private readonly IClaudeApi _api;
@@ -64,25 +63,6 @@ public sealed class UsageService : IDisposable
     /// only the cancellation token gates writes.
     private readonly Func<int>? _currentGeneration;
 
-    /// Reads whether the polling transport is currently running the frozen fallback UA (no persisted
-    /// per-account UA - a pre-1.50.2 account, or nothing restored). Live, not construction-frozen:
-    /// the integration root flips it whenever the transport is re-seeded (login swap, activation
-    /// re-seed). Null in tests that do not exercise the escalation; the escalation is then inert.
-    private readonly Func<bool>? _transportUaIsFallback;
-
-    /// Consecutive Cloudflare-block 403s observed with no intervening success. Drives the
-    /// fallback-UA escalation below; reset on success and on account switch. Guarded by _gate.
-    private int _consecutiveCfBlocks;
-
-    /// How many consecutive Cloudflare-block 403s a FALLBACK-UA transport absorbs before the block
-    /// is escalated to the auth-failed surface. Rationale (review F1, amending KTD4): for an account
-    /// with no persisted UA the poll runs the frozen DefaultUserAgent, the exact wrong-UA shape the
-    /// session-restore RCA blames for the block - and re-login IS the cure there (it captures and
-    /// persists a real UA, U1, and swaps the transport). A transport running a CAPTURED UA never
-    /// escalates (KTD4 holds: re-login cannot fix a genuine edge block). Three blocks = the one-shot
-    /// grace plus two backoff rounds, ~6-10 minutes before the re-auth nudge.
-    private const int CfBlockEscalationThreshold = 3;
-
     private readonly object _gate = new();
     private bool _isPolling;
     private bool _disposed;
@@ -94,6 +74,26 @@ public sealed class UsageService : IDisposable
     /// same one-shot grace the comment promises - the network stack may not be up yet at launch.
     private bool _firstPollAfterResume = true;
 
+    /// Polls in a row that were skipped because there was no network. Guarded by _gate.
+    private int _skippedPolls;
+
+    /// When the timer will start the next poll, by <see cref="ISchedulerClock.Uptime"/>. Null while it is
+    /// not set: a poll is running, a sign-in holds polling, the session has ended or there is no account.
+    /// Guarded by _gate.
+    private TimeSpan? _nextPollAt;
+
+    /// Goes up whenever the timer is set or stopped. A real timer calls from another thread, so its call can
+    /// still come after that. It brings the number the timer was set under, and does nothing when that is an
+    /// old one. Guarded by _gate.
+    private int _timerNumber;
+
+    /// When the last usage request went out, by <see cref="ISchedulerClock.Uptime"/>. Null before the first.
+    /// Guarded by _gate.
+    private TimeSpan? _lastRequestAt;
+
+    /// What claude.ai last answered about the prepaid balance of the account being polled. Guarded by _gate.
+    private Credits? _balance;
+
     /// Drives the chained restart: the in-flight poll task whose completion the next poll awaits,
     /// preventing the race where a new poll is silently dropped (Mac <c>restartPolling</c>).
     private Task _currentPoll = Task.CompletedTask;
@@ -102,9 +102,9 @@ public sealed class UsageService : IDisposable
     /// returns, exactly like one superseded by an account switch (KTD3).
     private int _suspendEpoch;
 
-    /// How many sign-ins currently hold polling paused (R22, KTD3). A count, not a flag: a manual
-    /// paste and a browser sign-in can overlap, and both write the shared jar, so polling restarts
-    /// only when the LAST of them resumes. A resume with nothing held is a no-op, so the count can
+    /// How many sign-ins currently hold polling paused. A count, not a flag: a manual paste and a
+    /// browser sign-in can overlap, and either can still store an account after the other is done, so
+    /// polling restarts only when the LAST of them resumes. A resume with nothing held is a no-op, so the count can
     /// never go negative. Guarded by _gate.
     private int _suspendCount;
 
@@ -138,11 +138,17 @@ public sealed class UsageService : IDisposable
     /// Guarded by _gate.
     private Account? _account;
 
+    /// The request generation that was current when the organization above was set. A poll goes out only
+    /// while it still is: the AccountStore changes its account and the cookies in the jar at once, so
+    /// until <see cref="SwitchAccount"/> follows, a poll would ask about the old organization with the
+    /// new person's cookies. Guarded by _gate.
+    private int _accountGeneration;
+
     /// Stores an account's updated ratio measurement. Null in tests that do not wire it, which
     /// leaves the measurement in memory for that poll only. Invoked from a thread-pool thread.
     private readonly Action<Guid, RatioMeasurement>? _persistMeasurement;
 
-    /// The diagnostics sink for the per-poll plan sample. Null means the app-wide logger, resolved
+    /// The diagnostics sink for the record each poll leaves. Null means the app-wide logger, resolved
     /// at emit time rather than at construction: the composition root builds the poller before the
     /// logger exists, so capturing it here would pin the inert placeholder.
     private readonly IDiagnosticsLogger? _diagnostics;
@@ -150,11 +156,6 @@ public sealed class UsageService : IDisposable
     /// <param name="currentGeneration">
     /// Reads the AccountStore's current request-generation token. The integration root wires
     /// <c>() =&gt; accountStore.CurrentGeneration</c>; tests omit it (the guard is then inert).
-    /// </param>
-    /// <param name="transportUaIsFallback">
-    /// Reads whether the polling transport currently runs the frozen fallback UA (see
-    /// <see cref="CfBlockEscalationThreshold"/>). The integration root wires a live flag it updates
-    /// on every transport re-seed; tests omit it (the CF-block escalation is then inert).
     /// </param>
     /// <param name="activeAccount">
     /// Reads the account being polled, so a reading can be paired with that account's plan. The
@@ -175,19 +176,18 @@ public sealed class UsageService : IDisposable
     /// </param>
     /// <param name="diagnostics">The diagnostics sink; defaults to the app-wide logger.</param>
     public UsageService(IClaudeApi api, INetworkAvailability network, ISchedulerClock clock,
-        Func<int>? currentGeneration = null, Func<bool>? transportUaIsFallback = null,
-        Func<Account?>? activeAccount = null, Action<Guid, RatioMeasurement>? persistMeasurement = null,
-        IDiagnosticsLogger? diagnostics = null)
+        Func<int>? currentGeneration = null, Func<Account?>? activeAccount = null,
+        Action<Guid, RatioMeasurement>? persistMeasurement = null, IDiagnosticsLogger? diagnostics = null)
     {
         _api = api ?? throw new ArgumentNullException(nameof(api));
         _network = network ?? throw new ArgumentNullException(nameof(network));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _currentGeneration = currentGeneration;
-        _transportUaIsFallback = transportUaIsFallback;
         _activeAccount = activeAccount;
         _persistMeasurement = persistMeasurement;
         _diagnostics = diagnostics;
         _network.AvailabilityChanged += OnNetworkAvailabilityChanged;
+        _network.AddressChanged += OnNetworkAddressChanged;
     }
 
     // MARK: - Observable state (mirrors the Mac @Published properties)
@@ -208,8 +208,33 @@ public sealed class UsageService : IDisposable
     /// Consecutive HARD failures. Soft failures (offline/transport) never increment this.
     public int ConsecutiveFailures { get; private set; }
 
-    /// True after a 401/403. Polling stops and usage is nulled until re-auth/switch resets it.
-    public bool AuthFailed { get; private set; }
+    /// <summary>
+    /// Why claude.ai refuses this account's usage, or null when it does not. Another answer replaces it,
+    /// and a dropped connection leaves it alone, because it says nothing. An ended session lasts longer:
+    /// until a poll works, the user signs in again or another account is opened.
+    /// </summary>
+    public AuthFailureKind? Refusal { get; private set; }
+
+    /// True once claude.ai has refused the session itself. Polling stops and usage is nulled.
+    public bool AuthFailed => Refusal == AuthFailureKind.Session;
+
+    /// <summary>
+    /// True from the end of a request that failed, or from the second poll in a row that found no network,
+    /// until a poll works or another account is opened. The panel and the icon show a failure by this. The
+    /// failure count is about how long to wait, and leaves out the first failure after a start or a wake.
+    /// </summary>
+    public bool IsFailing { get; private set; }
+
+    /// <summary>
+    /// Whether the last failure came without any HTTP answer, or because there was no network. Only then can
+    /// the user's own connection be the reason.
+    /// </summary>
+    public bool NoAnswerCame { get; private set; }
+
+    /// <summary>
+    /// True while a usage request is out. Asking again would do nothing until it ends, so Retry Now is off.
+    /// </summary>
+    public bool IsRequestRunning { get; private set; }
 
     /// Raised when a state-bearing field changes, so the icon/flyout can re-render. Mirrors the
     /// Mac <c>@Published</c> notifications collapsed into one event.
@@ -219,25 +244,16 @@ public sealed class UsageService : IDisposable
     /// the auth layer can offer re-login.
     public event EventHandler? AuthFailureDetected;
 
-    /// True when the last successful fetch is older than the stale threshold (or never happened).
-    public bool IsStale
-    {
-        get
-        {
-            var last = LastSuccessfulFetch;
-            if (last is null) return true;
-            return (_clock.Now - last.Value).TotalSeconds > Constants.StaleThresholdSeconds;
-        }
-    }
-
     /// Current poll interval in seconds, stepped by the consecutive-failure count. Mirrors the
-    /// Mac <c>pollInterval</c> exactly: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800.
+    /// Mac <c>pollInterval</c>: &lt;3 → 120, &lt;6 → 300, &lt;10 → 600, else 1800. It stops at 300
+    /// while nothing answers: a connection can come back at any moment without Windows saying so, and
+    /// nobody is spared by asking less often.
     public double PollIntervalSeconds
     {
         get
         {
             if (ConsecutiveFailures < Constants.StaleFailureThreshold) return Constants.BaseInterval;
-            if (ConsecutiveFailures < Constants.BackoffThreshold2) return Constants.BackoffInterval1;
+            if (ConsecutiveFailures < Constants.BackoffThreshold2 || NoAnswerCame) return Constants.BackoffInterval1;
             if (ConsecutiveFailures < Constants.ErrorFailureThreshold) return Constants.BackoffInterval2;
             return Constants.MaxBackoffInterval;
         }
@@ -269,12 +285,15 @@ public sealed class UsageService : IDisposable
     /// Store the organization and the account it belongs to as one pair (A1). The account is read
     /// by the caller on its own thread (the UI thread in the app) and kept only when it really is
     /// that organization's account, so a poll never folds one account's readings into another's
-    /// measurement. MUST be called inside the <c>_gate</c> lock.
+    /// measurement. Two people can be stored in one organization, and the id cannot tell those
+    /// apart, so the app must publish the active account before every start or switch of polling.
+    /// MUST be called inside the <c>_gate</c> lock.
     /// </summary>
     private void SetAccount(string organizationId, Account? account)
     {
         _organizationId = organizationId;
         _account = account is not null && account.OrganizationId == organizationId ? account : null;
+        _accountGeneration = _currentGeneration?.Invoke() ?? 0;
     }
 
     /// Stop polling: cancel any in-flight poll, NULL the CTS so a stopped state is detectable, and
@@ -282,21 +301,21 @@ public sealed class UsageService : IDisposable
     /// genuinely-stopped poller from a live one (RestartPolling mints a fresh CTS), so the chained
     /// re-arm cannot resurrect polling after a 401/403 (U3 zombie-timer fix).
     /// <summary>
-    /// Stop polling for the duration of a sign-in, and wait until nothing is in flight (R22, KTD3).
+    /// Stop polling for the duration of a sign-in, and wait until nothing is in flight.
     ///
-    /// A sign-in rewrites the shared cookie jar. A poll that is already running reads that jar, so
-    /// without this it can answer with credentials that are half-written or belong to a different
-    /// account, get a 401 back, and mark a perfectly healthy account expired - with polling stopped
-    /// and nothing left to restart it. That is the bug this closes.
+    /// A sign-in that works puts the new account's cookies in the shared jar. The cookies that come with
+    /// the answer to a poll go into that same jar, a new session key among them. So a late answer could
+    /// write the previous account's session over the new one, and the new account would poll with it from
+    /// then on.
     ///
     /// Awaiting the in-flight poll is the part that matters. Cancelling it alone would still leave a
-    /// request mid-flight, reading the jar while it is being rewritten. The suspend epoch covers the
-    /// other half: a response that arrives after this returns is discarded exactly like one from a
-    /// superseded account switch.
+    /// moment in which its answer reaches the jar. The suspend epoch covers the other half: what that poll
+    /// found out is discarded exactly like the answer to one from a superseded account switch, because the
+    /// sign-in may be replacing the very session it asked with.
     ///
     /// Suspends nest: every call must be paired with one <see cref="ResumePolling"/>, and polling
-    /// stays paused until the last pair closes, so an overlapping manual paste and browser sign-in
-    /// cannot resume polling while the other is still writing the jar.
+    /// stays paused until the last pair closes, so of an overlapping manual paste and browser sign-in
+    /// neither can resume polling while the other may still store an account.
     /// </summary>
     public async Task SuspendPollingAsync()
     {
@@ -307,7 +326,7 @@ public sealed class UsageService : IDisposable
             _suspendEpoch++;
             _suspendCount++;
             _pollCts?.Cancel();
-            _clock.Disarm();
+            ClearTimer();
             chained = _currentPoll;
             inFlight = _inFlightPoll?.Task;
         }
@@ -324,6 +343,12 @@ public sealed class UsageService : IDisposable
         {
             // A poll that failed on its way out is still finished, which is all this waits for.
         }
+    }
+
+    /// True while a sign-in holds polling paused.
+    public bool IsSuspended
+    {
+        get { lock (_gate) { return _suspendCount > 0; } }
     }
 
     /// <summary>
@@ -346,7 +371,7 @@ public sealed class UsageService : IDisposable
             _suspendCount--;
             if (_suspendCount > 0)
             {
-                return; // another sign-in is still writing the jar; the last resume restarts
+                return; // another sign-in is still running; the last resume restarts
             }
             if (_disposed || _organizationId is null)
             {
@@ -363,7 +388,7 @@ public sealed class UsageService : IDisposable
         {
             _pollCts?.Cancel();
             _pollCts = null;
-            _clock.Disarm();
+            ClearTimer();
         }
     }
 
@@ -384,16 +409,9 @@ public sealed class UsageService : IDisposable
         bool changed;
         lock (_gate)
         {
-            changed = LatestReading is not null || LastSuccessfulFetch is not null
-                      || ConsecutiveFailures != 0 || AuthFailed;
             _organizationId = null;
             _account = null;
-            LatestReading = null;
-            LastSuccessfulFetch = null;
-            ConsecutiveFailures = 0;
-            AuthFailed = false;
-            _consecutiveCfBlocks = 0;
-            _firstPollAfterResume = true;
+            changed = ForgetReading(keepRefusal: false);
         }
         if (changed) RaiseStateChanged();
     }
@@ -401,25 +419,51 @@ public sealed class UsageService : IDisposable
     /// Switch to a different account: clear all prior state and restart polling for the new org.
     /// Mirrors the Mac <c>switchAccount</c>. The cookie jar priming and request-generation token
     /// bump happen in the AccountStore (U5) at the activation boundary, before this is called.
+    /// Opening the account that is already open does not make its ended session work again, so that
+    /// one refusal stays while the poll asks once more.
     public void SwitchAccount(string organizationId)
     {
         var account = _activeAccount?.Invoke();
         bool changed;
         lock (_gate)
         {
+            var before = _account;
             SetAccount(organizationId, account);
-            changed = LatestReading is not null || LastSuccessfulFetch is not null
-                      || ConsecutiveFailures != 0 || AuthFailed;
-            LatestReading = null;
-            LastSuccessfulFetch = null;
-            ConsecutiveFailures = 0;
-            AuthFailed = false;
-            _consecutiveCfBlocks = 0; // a new activation starts a fresh CF-block streak
-            _firstPollAfterResume = true;
+            changed = ForgetReading(keepRefusal: AuthFailed && IsSameSession(before, _account));
         }
         if (changed) RaiseStateChanged();
         RestartPolling();
     }
+
+    /// <summary>
+    /// Forget what the polls so far found out, because another account is polled from now on, or none.
+    /// Returns whether any of it was visible. MUST be called inside the <c>_gate</c> lock.
+    /// </summary>
+    private bool ForgetReading(bool keepRefusal)
+    {
+        var wasVisible = LatestReading is not null || LastSuccessfulFetch is not null
+                         || ConsecutiveFailures != 0 || IsFailing;
+        LatestReading = null;
+        _balance = null;
+        LastSuccessfulFetch = null;
+        ConsecutiveFailures = 0;
+        if (!keepRefusal)
+        {
+            Refusal = null;
+            IsFailing = false;
+        }
+        _skippedPolls = 0;
+        _firstPollAfterResume = true;
+        return wasVisible;
+    }
+
+    /// Whether this is one entry that nobody has signed in to in between. A paste can bring the same
+    /// session key with the cookies that were missing, so those count too.
+    private static bool IsSameSession(Account? before, Account? now) =>
+        before is not null && now is not null
+        && before.Id == now.Id
+        && before.SessionKey == now.SessionKey
+        && before.AllCookieHeader == now.AllCookieHeader;
 
     /// <summary>
     /// Cancel any in-flight poll, bump the cancellation generation, and arm an immediate first
@@ -428,18 +472,19 @@ public sealed class UsageService : IDisposable
     /// (the account-switch correctness model). The poll itself runs only through the scheduler
     /// (<see cref="OnTimerFired"/>), so there is no inline background poll racing an explicit one.
     /// </summary>
-    private void RestartPolling()
+    /// <param name="sinceLastRequest">How long after the last request this one may go out at the earliest.</param>
+    private void RestartPolling(TimeSpan sinceLastRequest = default)
     {
         lock (_gate)
         {
             if (_disposed) return;
             _pollCts?.Cancel();
             _pollCts = new CancellationTokenSource();
-            _clock.Disarm();
+            ClearTimer();
         }
         // Immediate first poll = a zero-delay scheduler fire (real timer fires near-instantly; the
         // test scheduler stores the callback for deterministic, explicit firing).
-        ArmFirst();
+        ArmFirst(sinceLastRequest);
     }
 
     private async Task ChainAsync(Task previous, CancellationToken token)
@@ -450,49 +495,75 @@ public sealed class UsageService : IDisposable
         await PollUsageAsync(token).ConfigureAwait(false);
     }
 
-    private void ArmFirst()
+    private void ArmFirst(TimeSpan sinceLastRequest)
     {
         lock (_gate)
         {
             if (_disposed) return;
-            _clock.Arm(TimeSpan.Zero, OnTimerFired);
+            SetTimer(WaitAfterLastRequest(sinceLastRequest));
         }
+    }
+
+    /// What is left until this much time has passed since the last request. MUST be called inside the _gate
+    /// lock.
+    private TimeSpan WaitAfterLastRequest(TimeSpan least)
+    {
+        var left = _lastRequestAt + least - _clock.Uptime;
+        return left > TimeSpan.Zero ? left.Value : TimeSpan.Zero;
+    }
+
+    /// Set the one timer, in place of whatever it was set for. MUST be called inside the _gate lock, like
+    /// <see cref="ClearTimer"/>.
+    private void SetTimer(TimeSpan delay)
+    {
+        var number = ++_timerNumber;
+        _nextPollAt = _clock.Uptime + delay;
+        _clock.Arm(delay, () => OnTimerFired(number));
+    }
+
+    private void ClearTimer()
+    {
+        _timerNumber++;
+        _nextPollAt = null;
+        _clock.Disarm();
     }
 
     /// Arm the scheduler to fire the next poll after <see cref="PollIntervalSeconds"/>. The
     /// callback chains a fresh poll onto the running one, then re-arms - the Mac
-    /// <c>scheduleNextPoll</c> recursion. Guards against re-arming a stopped poller: a 401/403 sets
-    /// <see cref="AuthFailed"/> and <see cref="StopPolling"/> nulls the CTS, so this is a no-op after
-    /// an auth failure (U3) - "stops polling" stays true instead of leaking a no-op timer cycle.
-    private void ArmNext()
+    /// <c>scheduleNextPoll</c> recursion.
+    ///
+    /// Only the polling that <paramref name="fired"/> may set the next poll. A restart in the meantime has
+    /// set its own immediate one, and this would put it off by a whole interval.
+    private void ArmNext(CancellationToken fired)
     {
         lock (_gate)
         {
             if (_disposed || AuthFailed) return;
-            if (_pollCts is null || _pollCts.IsCancellationRequested) return;
-            _clock.Arm(TimeSpan.FromSeconds(PollIntervalSeconds), OnTimerFired);
+            if (fired.IsCancellationRequested || _pollCts is null || _pollCts.Token != fired) return;
+            SetTimer(TimeSpan.FromSeconds(PollIntervalSeconds));
         }
     }
 
-    private void OnTimerFired()
+    private void OnTimerFired(int number)
     {
         Task previous;
         CancellationToken token;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || number != _timerNumber) return;
+            _nextPollAt = null;
             previous = _currentPoll;
             token = _pollCts?.Token ?? CancellationToken.None;
-            _currentPoll = ChainAsync(previous, token);
+            // Never here under the lock, which the UI thread needs to open another account or start a sign-in.
+            // Before its request a poll asks Windows for the network and can write a line to the log.
+            _currentPoll = Task.Run(() => ChainAsync(previous, token));
         }
         // Re-arm after the chained poll completes, matching the Mac sequencing. Awaiting the
         // previous task before the next poll prevents the dropped-poll race the Mac documents. The
-        // re-arm is skipped when THIS generation's token was cancelled mid-poll (a 401/403 stop, an
-        // account switch, or shutdown) - otherwise the continuation would resurrect a stopped poller
-        // (U3). ArmNext re-checks AuthFailed/CTS under the lock as a second line of defense.
-        _rearmAfterFire = _currentPoll.ContinueWith(
-            _ => { if (!token.IsCancellationRequested) ArmNext(); },
-            TaskScheduler.Default);
+        // re-arm is skipped when THIS generation's token was cancelled mid-poll (a stop, an
+        // account switch, or shutdown) - otherwise the continuation would resurrect a stopped poller.
+        // ArmNext checks that inside the lock, so nothing can change in between.
+        _rearmAfterFire = _currentPoll.ContinueWith(_ => ArmNext(token), TaskScheduler.Default);
     }
 
     /// <summary>
@@ -524,8 +595,8 @@ public sealed class UsageService : IDisposable
         {
             string? org;
             Account? account;
-            int dispatchGeneration;
-            int dispatchSuspendEpoch;
+            Credits? balance;
+            Dispatch dispatch;
             lock (_gate)
             {
                 // Read the org and its account together, once, here, so the ratio applied below
@@ -534,33 +605,46 @@ public sealed class UsageService : IDisposable
                 // (A1), never from the AccountStore: this runs on a thread-pool thread.
                 org = _organizationId;
                 account = _account;
-                // Stamp this poll with the generation current at dispatch; every state write below
-                // re-reads the live generation under the lock and discards if it has advanced (U2).
-                dispatchGeneration = _currentGeneration?.Invoke() ?? 0;
-                dispatchSuspendEpoch = _suspendEpoch;
+                balance = _balance;
+                // Every state write below compares this stamp with what is current then, under the lock.
+                dispatch = new Dispatch(_currentGeneration?.Invoke() ?? 0, _suspendEpoch, cancellationToken);
                 if (_suspendCount > 0)
                 {
-                    return; // a sign-in is rewriting the jar; this poll must not read it
+                    return; // a sign-in is running; this poll's answer could overwrite its cookies
+                }
+                if (dispatch.Generation != _accountGeneration)
+                {
+                    return; // the account has changed, and the switch that is on its way polls the new one
                 }
             }
             if (org is null) return; // no active account; mirror the Mac "Poll skipped" guard
 
-            // Connectivity gate: offline polls are DEFERRED, not failed. They do not advance
-            // backoff and never set authFailed. HttpClient has no waitsForConnectivity, so this
-            // is the explicit Windows analog. An offline deferral does NOT consume the
+            // Connectivity gate: an offline poll sends nothing. It does not advance backoff and
+            // never sets authFailed. HttpClient has no waitsForConnectivity, so this
+            // is the explicit Windows analog. A skipped poll does NOT consume the
             // first-post-resume tolerance below - that tolerance is for the first poll that
             // actually issues a request, so a "woke up offline" sequence still gets one
             // penalty-free attempt once the network is back.
-            if (!_network.IsAvailable) return;
+            if (!_network.IsAvailable)
+            {
+                RecordSkippedPoll(account, dispatch);
+                return;
+            }
 
             // Past the gate: a request is about to be issued. Consume the first-post-resume flag
             // here so exactly one real attempt after resume/autostart is penalty-free.
             bool tolerateNoNetwork;
+            bool retryIsOffered;
             lock (_gate)
             {
                 tolerateNoNetwork = _firstPollAfterResume;
                 _firstPollAfterResume = false;
+                _skippedPolls = 0;
+                _lastRequestAt = _clock.Uptime;
+                IsRequestRunning = true;
+                retryIsOffered = IsFailing;
             }
+            if (retryIsOffered) RaiseStateChanged();
 
             UsageApiResponse response;
             try
@@ -571,86 +655,38 @@ public sealed class UsageService : IDisposable
             {
                 if (cancellationToken.IsCancellationRequested) return;
 
-                // A Cloudflare bot-block 403 is NOT a genuine auth failure: re-login cannot clear it,
-                // and the first restored poll commonly hits one with a stale/absent __cf_bm. Treat it
-                // exactly like the network catch-all arm below - the FIRST poll after resume/autostart
-                // gets one penalty-free retry (the shared jar absorbs a fresh __cf_bm via Set-Cookie,
-                // U3/U5), a later block backs off (network-like), and NEITHER sets authFailed nor fires
-                // AuthFailureDetected (prompting re-login on a CF block would be wrong - KTD4). A
-                // genuine 401, or a 403 WITHOUT the Cloudflare tell, still hard-stops as before.
-                // A region refusal (a VPN that dropped, `region_unavailable`) is not an auth failure
-                // either: re-login cannot clear it, and the VPN usually comes back on its own. Back
-                // off like a network failure, with the same first-poll-after-resume grace (a VPN
-                // still reconnecting after wake), and never escalate to the auth-failed surface.
-                if (ex.StatusCode == 403 && ex.Kind == AuthFailureKind.RegionUnavailable)
+                // Only an ended session is a genuine auth failure: stop polling and offer a sign-in, even
+                // on the first poll. Every other refusal can end without one. A dropped VPN comes back,
+                // and after a Cloudflare block the shared jar absorbs a fresh __cf_bm via Set-Cookie. So
+                // those back off like a network failure, with the same grace for the first poll after
+                // resume/autostart. The generation guard inside both methods discards a refusal from a
+                // superseded generation so it can never flag the now-active account.
+                var reason = await ReasonForAsync(ex, account, cancellationToken).ConfigureAwait(false);
+                if (reason == AuthFailureKind.Session)
                 {
-                    if (!tolerateNoNetwork) RecordHardFailure(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
-                    return;
+                    MarkAuthFailed(account, ex.StatusCode, dispatch);
                 }
-
-                var cfBlock = ex.StatusCode == 403 && ex.Kind == AuthFailureKind.CloudflareBlock;
-                if (cfBlock)
+                else
                 {
-                    int cfStreak;
-                    lock (_gate) { cfStreak = ++_consecutiveCfBlocks; }
-
-                    // Fallback-UA escalation (review F1, the one amendment to KTD4): when the
-                    // transport is running the frozen DefaultUserAgent (no persisted per-account UA -
-                    // the pre-1.50.2 upgrade population), a persistent Cloudflare block is the very
-                    // wrong-UA condition the RCA identified, and re-login IS the fix: it captures a
-                    // real UA, persists it (U1), and swaps the transport. After the threshold, route
-                    // to the auth-failed surface so the user gets the "Sign In Again" nudge instead
-                    // of backing off forever into the actionless Error card. A captured-UA transport
-                    // NEVER takes this arm - KTD4 holds there (re-login cannot clear an edge block).
-                    if (cfStreak >= CfBlockEscalationThreshold && _transportUaIsFallback?.Invoke() == true)
-                    {
-                        MarkAuthFailed(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
-                        return;
-                    }
-
-                    if (!tolerateNoNetwork) RecordHardFailure(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
-                    return;
+                    RecordFailure(account, reason, ex.StatusCode, error: null, counted: !tolerateNoNetwork, dispatch);
                 }
-
-                // 401/403: hard auth failure. Mirror the Mac: increment, set authFailed, null usage,
-                // stop polling, notify. The generation guard inside MarkAuthFailed discards a 401 from
-                // a superseded generation so it can never flag the now-active account (U2).
-                MarkAuthFailed(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
                 return;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return; // superseded by a switch/restart; discard silently (never touch state)
             }
-            catch
+            catch (Exception ex)
             {
-                // The adapter reported the network up, but the request still threw (5xx surfaced
-                // by U3, a Cloudflare block, a connection reset/timeout). This is a HARD failure
-                // that advances backoff - UNLESS this is the first poll after resume/autostart,
-                // which tolerates a flaky-just-woke network without penalty. Never sets authFailed
-                // (only the 401/403 arm does). An offline poll never reaches here: it is gated out
-                // above before any request is issued.
+                // The adapter reported the network up, but the request still threw (a 5xx, a connection
+                // reset/timeout). This is a HARD failure that advances backoff - UNLESS this is the first
+                // poll after resume/autostart, which tolerates a flaky-just-woke network without penalty.
+                // Never sets authFailed (only the refusal arm does). An offline poll never reaches here:
+                // it is gated out above before any request is issued.
                 if (cancellationToken.IsCancellationRequested) return;
-                if (!tolerateNoNetwork) RecordHardFailure(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                RecordFailure(account, reason: null, (int?)(ex as HttpRequestException)?.StatusCode, ex,
+                    counted: !tolerateNoNetwork, dispatch);
                 return;
-            }
-
-            if (cancellationToken.IsCancellationRequested) return;
-
-            // Credits is a separate, optional endpoint: it degrades silently to null and never
-            // fails the poll (R13). IClaudeApi.GetCreditsAsync swallows non-2xx/decode internally.
-            Credits? credits = null;
-            try
-            {
-                credits = await _api.GetCreditsAsync(org, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch
-            {
-                credits = null; // belt-and-suspenders: never let credits sink the poll
             }
 
             if (cancellationToken.IsCancellationRequested) return;
@@ -658,14 +694,15 @@ public sealed class UsageService : IDisposable
             UsageSnapshot snapshot;
             try
             {
-                snapshot = UsageSnapshotResolver.Resolve(response, credits);
+                // The last balance stands in until there is a new one below.
+                snapshot = UsageSnapshotResolver.Resolve(response, balance);
             }
-            catch
+            catch (Exception ex)
             {
                 // A decode/resolution failure on a real 2xx body is a HARD failure (the server
                 // answered but the shape was unusable): advance backoff like the Mac catch arm.
                 if (cancellationToken.IsCancellationRequested) return;
-                RecordHardFailure(dispatchGeneration, dispatchSuspendEpoch, cancellationToken);
+                RecordFailure(account, reason: null, status: 200, ex, counted: true, dispatch);
                 return;
             }
 
@@ -691,17 +728,13 @@ public sealed class UsageService : IDisposable
 
             lock (_gate)
             {
-                if (cancellationToken.IsCancellationRequested
-                    || IsSupersededGeneration(dispatchGeneration)
-                    || IsSupersededBySignIn(dispatchSuspendEpoch))
-                {
-                    return;
-                }
+                if (IsSuperseded(dispatch)) return;
                 LatestReading = reading;
                 LastSuccessfulFetch = _clock.Now;
                 ConsecutiveFailures = 0;
-                AuthFailed = false;
-                _consecutiveCfBlocks = 0; // any success breaks the CF-block streak
+                Refusal = null;
+                IsFailing = false;
+                IsRequestRunning = false;
 
                 // Carry the new measurement forward in this service's own snapshot, so the next poll
                 // folds onto it without reading the store back. Only when the pair is still the one
@@ -736,19 +769,69 @@ public sealed class UsageService : IDisposable
             }
 
             RaiseStateChanged(); // snapshot itself changed; always notify
+
+            // Credits is a separate, optional endpoint: it never fails the poll, and a slow answer does
+            // not hold back the reading above. IClaudeApi.GetCreditsAsync answers null for every failure,
+            // which says nothing about the balance and so leaves the last one on screen.
+            Credits? newBalance;
+            try
+            {
+                newBalance = await _api.GetCreditsAsync(org, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                return; // cancelled, or belt-and-suspenders: never let credits sink the poll
+            }
+            if (newBalance is null) return;
+
+            var credits = UsageSnapshotResolver.Resolve(response, newBalance).Credits;
+            lock (_gate)
+            {
+                if (IsSuperseded(dispatch)) return;
+                _balance = newBalance;
+                if (credits == snapshot.Credits) return;
+                LatestReading = reading with { Snapshot = snapshot with { Credits = credits } };
+            }
+            RaiseStateChanged();
         }
         finally
         {
             TaskCompletionSource? finished;
+            bool retryIsOfferedAgain;
             lock (_gate)
             {
                 _isPolling = false;
                 finished = _inFlightPoll;
                 _inFlightPoll = null;
+                // Still set only when the request was dropped before anything came of it.
+                retryIsOfferedAgain = IsRequestRunning && IsFailing;
+                IsRequestRunning = false;
             }
             finished?.TrySetResult();
+            if (retryIsOfferedAgain) RaiseStateChanged();
         }
     }
+
+    /// <summary>The diagnostics milestone kind for a poll that failed.</summary>
+    public const string PollFailedKind = "poll-failed";
+
+    /// <summary>
+    /// Write down why a poll failed, so that somebody whose usage never shows has something to export.
+    /// Like the plan sample it names nobody, and it holds no URL and no exception message.
+    /// </summary>
+    /// <param name="reason">Why claude.ai refused, or null when it did not.</param>
+    /// <param name="status">The HTTP status, or null when no answer came.</param>
+    /// <param name="error">What went wrong besides that, or null after a refusal.</param>
+    /// <param name="failures">The count the next wait goes by.</param>
+    private void LogFailedPoll(Account? account, AuthFailureKind? reason, int? status, string? error, int failures) =>
+        (_diagnostics ?? DiagnosticsLogger.Shared).EmitMilestone(PollFailedKind, () => new Dictionary<string, object?>
+        {
+            ["account"] = account is null ? null : SecretRedactor.Sha256Prefix(account.Id.ToString()),
+            ["reason"] = reason?.ToString(),
+            ["status"] = status,
+            ["error"] = error,
+            ["consecutive_failures"] = failures,
+        });
 
     /// <summary>The diagnostics milestone kind for one poll's plan reading.</summary>
     public const string PlanSampleKind = "plan-sample";
@@ -757,9 +840,10 @@ public sealed class UsageService : IDisposable
     /// What one poll's plan reading looks like in the diagnostics file (R7).
     ///
     /// Three plans publish a capacity anyone can divide out; the rest do not, and a reporter on one
-    /// of those is the whole reason this record exists. It carries the tier, both remainders, both
-    /// reset times, the running totals, and both ratios - the measured one and the one the dial
-    /// actually used - so a reading can be checked without anyone having that account.
+    /// of those is the whole reason this record exists. It carries the tier, which limits Claude
+    /// reported, both remainders, both reset times, the running totals, and both ratios - the measured
+    /// one and the one the dial actually used - so a reading can be checked without anyone having that
+    /// account.
     ///
     /// What it deliberately does not carry: the organization name, the organization id, and the
     /// email. Organization names are commonly shaped like "someone@gmail.com's Organization", so not
@@ -777,6 +861,8 @@ public sealed class UsageService : IDisposable
             ["rate_limit_tier"] = account.RateLimitTier,
             ["capabilities"] = account.Capabilities,
             ["billing_type"] = account.BillingType,
+            ["session_limit_present"] = reading.Snapshot.HasSessionLimit,
+            ["plan_limits_present"] = reading.Snapshot.HasPlanLimits,
             ["session_remaining"] = reading.Snapshot.SessionRemaining,
             ["session_resets_at"] = InternetDateTime(reading.Snapshot.SessionResetDate),
             ["weekly_remaining"] = reading.Snapshot.WeeklyRemaining,
@@ -795,58 +881,148 @@ public sealed class UsageService : IDisposable
     private static string? InternetDateTime(DateTimeOffset? value) =>
         value?.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
 
-    private void MarkAuthFailed(int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    /// <summary>
+    /// Why a usage request was refused. claude.ai answers an ended session and an API organization with the
+    /// same 403, so for that one what the organization can do decides.
+    /// </summary>
+    private async Task<AuthFailureKind> ReasonForAsync(
+        ClaudeAuthException refusal, Account? account, CancellationToken cancellationToken)
     {
+        if (refusal is not { StatusCode: 403, Kind: AuthFailureKind.Session })
+        {
+            return refusal.Kind;
+        }
+
+        var capabilities = await CapabilitiesOfAsync(account, cancellationToken).ConfigureAwait(false);
+        return RefusedAnswer.ReasonFor(refusal.StatusCode, capabilities: capabilities) ?? refusal.Kind;
+    }
+
+    /// <summary>
+    /// What the polled organization can do. A sign-in stores it. An entry from an earlier version has none,
+    /// so the organizations are listed once and the answer is kept with the account being polled. Null when
+    /// that did not say.
+    /// </summary>
+    private async Task<IReadOnlyList<string>?> CapabilitiesOfAsync(Account? account, CancellationToken cancellationToken)
+    {
+        if (account is null || account.Capabilities is not null)
+        {
+            return account?.Capabilities;
+        }
+
+        try
+        {
+            // No User-Agent to give: the transport already sends this account's own.
+            var organizations = await _api.GetOrganizationsAsync(
+                account.SessionKey, AccountStore.CookiesAsARestartSendsThem(account), userAgent: null, cancellationToken)
+                .ConfigureAwait(false);
+            var capabilities = organizations.FirstOrDefault(o => o.Uuid == account.OrganizationId)?.Capabilities;
+            lock (_gate)
+            {
+                // Only while this is still the account being polled, as for a measurement.
+                if (capabilities is not null && ReferenceEquals(_account, account))
+                {
+                    _account = account with { Capabilities = capabilities };
+                }
+            }
+            return capabilities;
+        }
+        catch (Exception)
+        {
+            return null; // the caller's own guard discards the poll when this was a cancellation
+        }
+    }
+
+    private void MarkAuthFailed(Account? account, int status, Dispatch dispatch)
+    {
+        int failures;
         lock (_gate)
         {
             // Discard a 401/403 from a superseded poll: it must never flag the now-active account,
-            // and a 401 caused by a sign-in rewriting the jar mid-poll must never flag anything.
-            if (cancellationToken.IsCancellationRequested
-                || IsSupersededGeneration(dispatchGeneration)
-                || IsSupersededBySignIn(dispatchSuspendEpoch))
-            {
-                return;
-            }
-            ConsecutiveFailures++;
-            AuthFailed = true;
+            // and a 401 about a session that a sign-in may be replacing must never flag anything.
+            if (IsSuperseded(dispatch)) return;
+            failures = ++ConsecutiveFailures;
+            Refusal = AuthFailureKind.Session;
+            IsFailing = true;
+            IsRequestRunning = false;
             LatestReading = null;
+
+            // In the same lock: an account opened right after it would otherwise have its polling stopped.
+            StopPolling();
         }
-        StopPolling();
+        LogFailedPoll(account, AuthFailureKind.Session, status, error: null, failures);
         RaiseStateChanged();
         AuthFailureDetected?.Invoke(this, EventArgs.Empty);
     }
 
-    private void RecordHardFailure(int dispatchGeneration, int dispatchSuspendEpoch, CancellationToken cancellationToken)
+    /// <summary>
+    /// Record a poll that failed for any reason but an ended session. Always published, because the panel
+    /// and the icon show a failure that is not counted too.
+    /// </summary>
+    /// <param name="reason">Why claude.ai refused, or null when it did not refuse.</param>
+    /// <param name="status">The HTTP status, or null when no answer arrived at all. Without one nothing is
+    /// known about the last refusal, so it stays.</param>
+    /// <param name="error">What was thrown when claude.ai did not refuse.</param>
+    /// <param name="counted">Whether this makes the next wait longer.</param>
+    private void RecordFailure(
+        Account? account, AuthFailureKind? reason, int? status, Exception? error, bool counted, Dispatch dispatch)
     {
+        int failures;
         lock (_gate)
         {
-            if (cancellationToken.IsCancellationRequested
-                || IsSupersededGeneration(dispatchGeneration)
-                || IsSupersededBySignIn(dispatchSuspendEpoch))
-            {
-                return;
-            }
-            ConsecutiveFailures++;
+            if (IsSuperseded(dispatch)) return;
+            if (counted) ConsecutiveFailures++;
+            failures = ConsecutiveFailures;
+            IsFailing = true;
+            NoAnswerCame = status is null;
+            IsRequestRunning = false;
+
+            // A region or Cloudflare block comes before anybody looks at the session, and a server error
+            // says nothing about it either, so an ended session stays ended.
+            if (status is not null && !AuthFailed) Refusal = reason;
+
+            // The person may have left that organization, so its last numbers are not theirs to see.
+            if (Refusal == AuthFailureKind.OrganizationNotVisible) LatestReading = null;
         }
+        LogFailedPoll(account, reason, status, error is null ? null : DiagnosticsLogger.NameOf(error), failures);
         RaiseStateChanged();
     }
 
     /// <summary>
-    /// True when the poll's dispatch-time generation is no longer the active one (an account switch
-    /// or re-auth landed). MUST be called inside the <c>_gate</c> lock so the check is atomic with
-    /// the state write it guards. Inert (always false) when no generation source was injected.
+    /// Record a poll that was skipped because there is no network. The second in a row is a failure. The
+    /// first is not, because right after Windows starts the adapter is often a few seconds late. Neither
+    /// makes the next wait longer.
     /// </summary>
-    private bool IsSupersededGeneration(int dispatchGeneration)
-        => _currentGeneration is not null && _currentGeneration() != dispatchGeneration;
+    private void RecordSkippedPoll(Account? account, Dispatch dispatch)
+    {
+        int failures;
+        bool wasShown;
+        lock (_gate)
+        {
+            if (IsSuperseded(dispatch) || ++_skippedPolls < 2) return;
+            failures = ConsecutiveFailures;
+            wasShown = IsFailing && NoAnswerCame;
+            IsFailing = true;
+            NoAnswerCame = true;
+        }
+        LogFailedPoll(account, reason: null, status: null, error: "NoNetwork", failures);
+        if (!wasShown) RaiseStateChanged();
+    }
+
+    /// <summary>What was current when a poll was dispatched. See <see cref="IsSuperseded"/>.</summary>
+    private readonly record struct Dispatch(int Generation, int SuspendEpoch, CancellationToken Token);
 
     /// <summary>
-    /// True when a sign-in began after this poll was dispatched. Treated exactly like a superseded
-    /// generation: the response belongs to credentials that are no longer the ones in the jar, so it
-    /// must not land - least of all a 401 that would mark a healthy account expired (R22).
-    /// MUST be called inside the <c>_gate</c> lock.
+    /// True when a poll may no longer write what it found out: it was cancelled, an account switch or
+    /// re-auth landed since it was dispatched, or a sign-in began since. In that last case the response may
+    /// be about the very session that sign-in replaces, so it must not land - least of all a 401 that would
+    /// mark the account expired just as it is repaired.
+    /// MUST be called inside the <c>_gate</c> lock so the check is atomic with the state write it guards.
     /// </summary>
-    private bool IsSupersededBySignIn(int dispatchSuspendEpoch)
-        => _suspendCount > 0 || _suspendEpoch != dispatchSuspendEpoch;
+    private bool IsSuperseded(Dispatch dispatch) =>
+        dispatch.Token.IsCancellationRequested
+        || (_currentGeneration is not null && _currentGeneration() != dispatch.Generation)
+        || _suspendCount > 0
+        || _suspendEpoch != dispatch.SuspendEpoch;
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
@@ -865,16 +1041,58 @@ public sealed class UsageService : IDisposable
         RestartPolling();
     }
 
+    /// <summary>
+    /// The panel was opened, so the user is looking now. After a failure the next poll can be half an hour
+    /// away, and goes out at once instead, but not right behind the last request.
+    /// </summary>
+    public void RetryIfFailing() => BringNextPollForward(TimeSpan.Zero, sinceLastRequest: TimeSpan.FromSeconds(15));
+
+    /// <summary>The user pressed Retry Now.</summary>
+    public void RetryNow() => BringNextPollForward(TimeSpan.Zero, sinceLastRequest: TimeSpan.Zero);
+
+    /// An adapter got or lost an address. That is all there is to see of a VPN that connects over a Wi-Fi
+    /// that stayed up: Windows calls the network available the whole time. These come in bursts, so a few
+    /// seconds are left for them to settle.
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+        => BringNextPollForward(TimeSpan.FromSeconds(5), sinceLastRequest: TimeSpan.FromSeconds(60));
+
+    /// <summary>
+    /// Move the next poll forward when the last one failed. One that is still to come only ever gets an earlier
+    /// time, so a burst of calls sends one request, and a stream of them can neither put it off nor send many.
+    /// Polling is not restarted for this: that also answers a wake, where the next failure is not counted,
+    /// and the waits would never grow for a user who keeps opening the panel.
+    /// </summary>
+    private void BringNextPollForward(TimeSpan delay, TimeSpan sinceLastRequest)
+    {
+        // Without a network nothing would be sent, and each try would write the same line to the log again.
+        if (!IsFailing || !_network.IsAvailable) return;
+
+        lock (_gate)
+        {
+            if (!IsFailing || _nextPollAt is not { } planned) return;
+
+            var wait = WaitAfterLastRequest(sinceLastRequest);
+            if (wait < delay) wait = delay;
+
+            // Its time can pass without a call, because a timer stands still while the PC sleeps and the uptime
+            // does not. It then still waits for as long as it had left. A call that is only some milliseconds
+            // late is on its way.
+            var isOverdue = _clock.Uptime - planned > TimeSpan.FromSeconds(1);
+            if (isOverdue || _clock.Uptime + wait < planned) SetTimer(wait);
+        }
+    }
+
     private void OnNetworkAvailabilityChanged(object? sender, EventArgs e)
     {
         // Coming back online: re-poll immediately rather than waiting out a long backoff window
-        // accrued from (now-resolved) hard failures. Skip when idle or auth-failed.
+        // accrued from (now-resolved) hard failures. Skip when idle or auth-failed. A connection that keeps
+        // dropping must not send a request each time it is back, so not right behind the last one.
         bool available = _network.IsAvailable;
         lock (_gate)
         {
             if (!available || _organizationId is null || AuthFailed) return;
         }
-        RestartPolling();
+        RestartPolling(sinceLastRequest: TimeSpan.FromSeconds(15));
     }
 
     public void Dispose()
@@ -884,9 +1102,10 @@ public sealed class UsageService : IDisposable
             if (_disposed) return;
             _disposed = true;
             _pollCts?.Cancel();
-            _clock.Disarm();
+            ClearTimer();
         }
         _network.AvailabilityChanged -= OnNetworkAvailabilityChanged;
+        _network.AddressChanged -= OnNetworkAddressChanged;
     }
 }
 
@@ -894,13 +1113,16 @@ public sealed class UsageService : IDisposable
 
 /// <summary>
 /// Connectivity probe for the poll gate. The production implementation wraps
-/// <see cref="NetworkInterface.GetIsNetworkAvailable"/> and <c>NetworkChange.NetworkAvailabilityChanged</c>;
+/// <see cref="NetworkInterface.GetIsNetworkAvailable"/> and the two <c>NetworkChange</c> events;
 /// tests provide a fake so the offline-deferral path is exercised without a real adapter.
 /// </summary>
 public interface INetworkAvailability
 {
     bool IsAvailable { get; }
     event EventHandler? AvailabilityChanged;
+
+    /// An adapter got or lost an address, whether or not that changed <see cref="IsAvailable"/>.
+    event EventHandler? AddressChanged;
 }
 
 /// <summary>
@@ -912,16 +1134,25 @@ public sealed class SystemNetworkAvailability : INetworkAvailability, IDisposabl
     public SystemNetworkAvailability()
     {
         NetworkChange.NetworkAvailabilityChanged += OnChanged;
+        NetworkChange.NetworkAddressChanged += OnAddressChanged;
     }
 
     public bool IsAvailable => NetworkInterface.GetIsNetworkAvailable();
 
     public event EventHandler? AvailabilityChanged;
 
+    public event EventHandler? AddressChanged;
+
     private void OnChanged(object? sender, NetworkAvailabilityEventArgs e)
         => AvailabilityChanged?.Invoke(this, EventArgs.Empty);
 
-    public void Dispose() => NetworkChange.NetworkAvailabilityChanged -= OnChanged;
+    private void OnAddressChanged(object? sender, EventArgs e) => AddressChanged?.Invoke(this, EventArgs.Empty);
+
+    public void Dispose()
+    {
+        NetworkChange.NetworkAvailabilityChanged -= OnChanged;
+        NetworkChange.NetworkAddressChanged -= OnAddressChanged;
+    }
 }
 
 // MARK: - Scheduler abstraction
@@ -934,9 +1165,14 @@ public sealed class SystemNetworkAvailability : INetworkAvailability, IDisposabl
 /// </summary>
 public interface ISchedulerClock
 {
+    /// What the PC's clock says. It jumps when Windows or the user sets it.
     DateTimeOffset Now { get; }
 
-    /// Arm a single fire after <paramref name="delay"/>. Replaces any prior pending fire.
+    /// How long the PC has been on, including the time it slept. Waits go by this, because it only ever moves on.
+    TimeSpan Uptime { get; }
+
+    /// Arm a single fire after <paramref name="delay"/>, not counting time the PC sleeps. Replaces any prior
+    /// pending fire.
     void Arm(TimeSpan delay, Action onFire);
 
     /// Cancel any pending fire.
@@ -953,6 +1189,8 @@ public sealed class SystemSchedulerClock : ISchedulerClock, IDisposable
     private System.Threading.Timer? _timer;
 
     public DateTimeOffset Now => DateTimeOffset.UtcNow;
+
+    public TimeSpan Uptime => TimeSpan.FromMilliseconds(Environment.TickCount64);
 
     public void Arm(TimeSpan delay, Action onFire)
     {
@@ -1079,7 +1317,8 @@ public static class UsageResponseParser
 
     public static UsageApiResponse Parse(JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object) return new UsageApiResponse();
+        // Not a usage answer at all. Read as an empty one, it would say that the account has no limits.
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException("The usage answer is not an object.");
 
         return new UsageApiResponse
         {
@@ -1187,7 +1426,7 @@ public static class UsageResponseParser
 
     // --- lenient field readers: a wrong kind or absent field yields null, never a throw ---
 
-    private static bool TryGetObject(JsonElement parent, string key, out JsonElement value)
+    internal static bool TryGetObject(JsonElement parent, string key, out JsonElement value)
     {
         if (parent.TryGetProperty(key, out value) && value.ValueKind == JsonValueKind.Object)
         {
@@ -1197,7 +1436,7 @@ public static class UsageResponseParser
         return false;
     }
 
-    private static string? GetString(JsonElement parent, string key)
+    internal static string? GetString(JsonElement parent, string key)
         => parent.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String
             ? el.GetString()
             : null;
@@ -1318,6 +1557,10 @@ public static class UsageSnapshotResolver
             Credits = DeriveCredits(response.Spend, credits),
             SessionPercentWasRead = sessionWasRead,
             WeeklyPercentWasRead = weeklyWasRead,
+            HasSessionLimit = response.FiveHour is not null
+                || limits?.Any(l => l.Kind == "session") == true // even without a percentage
+                || !weeklyWasRead, // a half-read answer must not change the layout
+            HasPlanLimits = response.FiveHour is not null || response.SevenDay is not null || limits is { Count: > 0 },
         };
     }
 

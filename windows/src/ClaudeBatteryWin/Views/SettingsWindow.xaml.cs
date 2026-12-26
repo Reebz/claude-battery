@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -79,6 +80,10 @@ public partial class SettingsWindow : Window
         _readToastPermission = readToastPermission;
 
         InitializeComponent();
+
+        // Centering does not keep a window on the screen: one taller than the work area opens with its
+        // title bar above the top edge.
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
 
         // Follow the store while open so an account added via the login window, or a switch made
         // from the flyout, shows up here without a reopen. Unsubscribe on close: the window is
@@ -174,6 +179,13 @@ public partial class SettingsWindow : Window
             _suppressToggleEvents = true;
             LaunchAtLoginToggle.IsChecked = actual;
             _suppressToggleEvents = false;
+
+            if (requested && _autostart.IsTemporaryCopy)
+            {
+                LaunchAtLoginStatus.Visibility = Visibility.Visible;
+                UIElementAutomationPeer.CreatePeerForElement(LaunchAtLoginStatus)
+                    .RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
         }
     }
 
@@ -426,10 +438,11 @@ public partial class SettingsWindow : Window
 
     /// <summary>
     /// Rebuild the account list from the store. Explicit hook for the integration layer (e.g. after
-    /// a login completes); the store's <see cref="AccountStore.ActiveAccountChanged"/> already
-    /// drives the same rebuild while the window is open.
+    /// a login completes, or when an entry got its real address in the background); the store's
+    /// <see cref="AccountStore.ActiveAccountChanged"/> already drives the same rebuild while the
+    /// window is open.
     /// </summary>
-    public void RefreshAccounts() => RebuildAccountList();
+    public void RefreshAccounts() => OnStoreChanged();
 
     /// <summary>
     /// Store change -> rebuild on the UI thread. The store raises synchronously on the caller's
@@ -784,7 +797,7 @@ public partial class SettingsWindow : Window
                 _orgChoices = result.Orgs;
                 OrgPicker.ItemsSource = OrgPickerView.BuildDisambiguatedLabels(
                     result.Orgs ?? Array.Empty<Organization>(),
-                    _accountStore.Accounts.Select(a => a.OrganizationId).ToList());
+                    result.StoredOrgIds);
                 if (result.Orgs is { Count: > 0 })
                 {
                     OrgPicker.SelectedIndex = 0;
@@ -804,6 +817,14 @@ public partial class SettingsWindow : Window
                         ? "Couldn't verify. A bare sessionKey is usually blocked by Cloudflare, so paste the full Cookie header instead."
                         : "Couldn't verify those cookies. They may have expired. Sign in to claude.ai again and copy a fresh header.",
                     isError: true);
+                break;
+
+            case ManualSignInResult.ResultKind.RegionUnavailable:
+                ShowManualStatus(AuthManager.RegionUnavailableMessage, isError: true);
+                break;
+
+            case ManualSignInResult.ResultKind.ConnectionBlocked:
+                ShowManualStatus(AuthManager.ConnectionBlockedMessage, isError: true);
                 break;
 
             case ManualSignInResult.ResultKind.NoOrganizations:
@@ -840,14 +861,11 @@ public partial class SettingsWindow : Window
 
     // MARK: - Version / update row
 
-    /// The GitHub Releases page the raw-exe build points at, since it cannot self-update.
-    private const string ReleasesPageUrl = "https://github.com/Reebz/claude-battery/releases";
-
     /// <summary>
     /// Re-read the update service and repaint the About row. Internal so the integration layer can
     /// call it when a background check completes while the window is open. The status text comes
     /// from <see cref="UpdateService.UpdateRowText"/> (available > not-installed > checked > failed
-    /// > checking); the button is "Update to vX" for a known update, "Open releases page" on a build
+    /// > checking); the button is "Update to vX" for a known update, "Open download page" on a build
     /// the updater cannot manage, and hidden otherwise.
     /// </summary>
     internal void RefreshUpdateRow()
@@ -868,7 +886,7 @@ public partial class SettingsWindow : Window
         }
         else if (!installed)
         {
-            UpdateActionButton.Content = "Open releases page";
+            UpdateActionButton.Content = "Open download page";
             UpdateActionButton.Visibility = Visibility.Visible;
         }
         else
@@ -884,11 +902,11 @@ public partial class SettingsWindow : Window
             // Raw exe: nothing to apply, hand the user to the download page instead.
             try
             {
-                Process.Start(new ProcessStartInfo(ReleasesPageUrl) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(UpdateService.DownloadPageUrl) { UseShellExecute = true });
             }
             catch (Exception)
             {
-                UpdateStatus.Text = $"Couldn't open the browser. Visit {ReleasesPageUrl}";
+                UpdateStatus.Text = $"Couldn't open the browser. Visit {UpdateService.DownloadPageUrl}";
             }
             return;
         }

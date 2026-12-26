@@ -56,6 +56,12 @@ public sealed class UpdateService
     /// </summary>
     public bool IsUpdaterInstalled => _updater.IsInstalled;
 
+    /// <summary>
+    /// Where a build that cannot update itself sends the user. Not the releases page on GitHub: the Mac
+    /// app ships there too, and its versions come first.
+    /// </summary>
+    public const string DownloadPageUrl = "https://claudebattery.com";
+
     /// <summary>How long a single check may take before it counts as failed (R47).</summary>
     public static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(1);
 
@@ -217,7 +223,7 @@ public sealed class UpdateService
 
         if (!isInstalled)
         {
-            return "Auto-update isn't available for this build. Get new versions from GitHub Releases.";
+            return "Auto-update isn't available for this build. Get new Windows versions from claudebattery.com.";
         }
 
         if (hasChecked)

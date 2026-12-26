@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net.Http;
+using System.Text.Json;
 using ClaudeBatteryWin.Models;
 
 namespace ClaudeBatteryWin.Services;
@@ -62,19 +64,45 @@ public sealed class AuthManager
     private CancellationTokenSource? _orgDiscoveryCts;
     private CancellationTokenSource? _timeoutCts;
 
+    /// The Try again that is still waiting for the browser to delete the refused session. Null when none is.
+    private CancellationTokenSource? _retryCts;
+
     /// Exactly-once capture latch (Mac <c>hasCapturedSession</c>, critical pattern #3). Every failure
     /// edge resets it; the capture funnel and every navigation/cookie trigger guard on it.
     private bool _hasCapturedSession;
 
-    // Latched when the login window's one-shot CoreWebView2 init fails (InitFailed). A dead-init
-    // window can never navigate - a Navigate would only feed its pending-navigation latch, which
-    // nothing will ever consume (the init success path already cannot run again) - so RetryLogin
-    // keys on this to tear down and re-present a FRESH window instead of re-driving the dead one
-    // (the blank-window trap). Reset when a new window is presented.
+    // Latched when the login window's one-shot CoreWebView2 init fails, or its browser process ends
+    // later (InitFailed). A dead window can never navigate - after a failed init a Navigate would only
+    // feed its pending-navigation latch, which nothing will ever consume (the init success path already
+    // cannot run again) - so RetryLogin keys on this to tear down and re-present a FRESH window instead
+    // of re-driving the dead one (the blank-window trap). Reset when a new window is presented.
     private bool _loginInitFailed;
 
     private string? _pendingSessionKey;
     private string? _pendingCookieHeader;
+
+    /// A page has been on screen in this window, so a refused link still leaves the user somewhere to
+    /// sign in.
+    private bool _pageLoaded;
+
+    /// A session was taken from this window since it opened or since the last Try again. An error that
+    /// comes before that is about a page, so a session that turns up later is still worth taking.
+    private bool _sessionTried;
+
+    /// The last session taken from this window when it was refused or reaches no Claude plan, or null. Try
+    /// again has to start without it. It is not taken again either: a read of the cookies that was under way
+    /// at that click still brings it, and an answer to the old page can set it once more. A new sign-in gets
+    /// another one.
+    private string? _refusedSessionKey;
+
+    private const string LoginPage = ClaudeApi.BaseUrl + "/login";
+
+    /// The cookies that keep a browser signed in to claude.ai. The key comes under three names, and two
+    /// of them have a date beside them.
+    private static readonly string[] SessionCookieNames =
+    {
+        "sessionKey", "sessionKeyV2", "sessionKeyV3", "sessionKeyLC", "sessionKeyV3LC",
+    };
 
     private LoginState _loginState = LoginState.Idle;
 
@@ -128,9 +156,9 @@ public sealed class AuthManager
     public Action<string>? OnSignInConfirmation { get; set; }
 
     /// <summary>
-    /// Stops polling and waits for any in-flight poll to finish, before this sign-in writes to the
-    /// shared cookie jar (R22, KTD3). Awaited, not fire-and-forget: the point is that nothing is
-    /// reading the jar while it is rewritten.
+    /// Stops polling and waits for any in-flight poll to finish, before this sign-in can store an
+    /// account. Awaited, not fire-and-forget: a late answer to that poll could write the previous
+    /// account's cookies over the new ones in the shared jar.
     /// </summary>
     public Func<Task>? OnSuspendPolling { get; set; }
 
@@ -141,10 +169,9 @@ public sealed class AuthManager
     public Action? OnResumePolling { get; set; }
 
     /// <summary>
-    /// The WebView2 session User-Agent, read from <c>CoreWebView2.Settings.UserAgent</c> after the
-    /// first <c>NavigationCompleted</c> and asserted non-empty. Handed to U3's <see cref="ClaudeApi"/>
-    /// so the outbound poll UA equals the login session UA verbatim (necessary, not sufficient, for
-    /// Cloudflare). Null until the first navigation completes.
+    /// The User-Agent of the sign-in window's browser, taken from it together with the session. Every
+    /// request of the sign-in carries it, and so do the polls of the account it ends in, verbatim
+    /// (necessary, not sufficient, for Cloudflare). Null until a session was captured.
     /// </summary>
     public string? CapturedUserAgent { get; private set; }
 
@@ -376,20 +403,25 @@ public sealed class AuthManager
 
     /// <summary>
     /// Pure org-selection rule (pattern #6: never blindly take <c>orgs[0]</c>) shared by the WebView
-    /// and manual-paste paths. Single org → take it; else if an existing account's org is in the list
-    /// → auto-select that match (re-auth in place); else the caller must show a picker. Ported from
+    /// and manual-paste paths. Single org → take it; else if every org in the list is already stored
+    /// for <paramref name="person"/> → repair them all; else the caller must show a picker. Ported from
     /// the Mac <c>selectOrg</c>.
     /// </summary>
-    public static OrgSelection SelectOrg(IReadOnlyList<Organization> orgs, IReadOnlyList<Account> accounts)
+    /// <param name="person">The address of the person signing in, or null when nobody was named.</param>
+    public static OrgSelection SelectOrg(
+        IReadOnlyList<Organization> orgs, IReadOnlyList<Account> accounts, string? person)
     {
         if (orgs.Count == 1)
         {
             return OrgSelection.Single(orgs[0]);
         }
 
-        var unadded = orgs.Where(o => accounts.All(a => a.OrganizationId != o.Uuid)).ToList();
+        // One that only somebody else is stored in is not added yet: this person gets their own entry.
+        var unadded = orgs
+            .Where(o => AccountOwner.FindEntry(accounts, o.Uuid, person, out var cannotChoose) is null && !cannotChoose)
+            .ToList();
 
-        // Nothing left to choose: every organization in the response is already stored, so this
+        // Nothing left to choose: this person has every organization in the response already, so this
         // sign-in is a repair of all of them.
         if (unadded.Count == 0)
         {
@@ -400,39 +432,6 @@ public sealed class AuthManager
         // of several is: reusing it is exactly what made a second organization of the same login
         // impossible to add (R17).
         return OrgSelection.NeedsChoice(orgs);
-    }
-
-    /// <summary>
-    /// The address to label an account with (R19). The account endpoint first, because it is the
-    /// signed-in user's own address; the organizations response second, because an organization's
-    /// address is whoever set it up. Null when neither has one, and the caller falls back to
-    /// "Account N".
-    /// </summary>
-    private Task<string?> ResolveEmailAsync(IReadOnlyList<Organization> orgs, CancellationToken token) =>
-        ResolveEmailAsync(_api, orgs, token);
-
-    /// <inheritdoc cref="ResolveEmailAsync(IReadOnlyList{Organization}, CancellationToken)"/>
-    public static async Task<string?> ResolveEmailAsync(
-        IClaudeApi api, IReadOnlyList<Organization> orgs, CancellationToken token)
-    {
-        try
-        {
-            var fromAccount = await api.GetAccountEmailAsync(token).ConfigureAwait(true);
-            if (!string.IsNullOrEmpty(fromAccount))
-            {
-                return fromAccount;
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            // Nothing about this lookup is allowed to fail a sign-in that otherwise worked.
-        }
-
-        return ExtractEmail(orgs);
     }
 
     /// <summary>
@@ -464,10 +463,6 @@ public sealed class AuthManager
     /// added it first. Overwriting a real address on a later sign-in would rename someone else's
     /// row out from under them. A user-chosen nickname is untouched either way.
     /// </summary>
-    private void RepairPlaceholderEmail(Account account, string? email) =>
-        RepairPlaceholderEmail(_accountStore, account, email);
-
-    /// <inheritdoc cref="RepairPlaceholderEmail(Account, string?)"/>
     public static void RepairPlaceholderEmail(AccountStore store, Account account, string? email)
     {
         if (email is null || IsPlaceholderEmail(email) || !IsPlaceholderEmail(account.Email))
@@ -479,54 +474,33 @@ public sealed class AuthManager
     }
 
     /// <summary>
-    /// Revive every other stored organization that this login can reach, and return how many were
-    /// touched (R16). The organization just signed in to is written by the caller, so it is excluded.
-    /// </summary>
-    private int RefreshSiblings(
-        IReadOnlyList<Organization> orgs, string chosenOrgId, string sessionKey, string? resolvedEmail)
-    {
-        var siblings = MatchedAccounts(orgs, _accountStore.Accounts)
-            .Where(a => a.OrganizationId != chosenOrgId)
-            .ToList();
-
-        foreach (var sibling in siblings)
-        {
-            // The captured WebView2 UA rides with the fresh cookies it was issued under, so the next
-            // launch or switch to this sibling does not poll them with a stale UA (U1/U2).
-            _accountStore.RepairFromSignIn(sibling, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, resolvedEmail);
-        }
-
-        return siblings.Count;
-    }
-
-    /// <summary>
     /// Repairs every stored organization this login covers, when the response offered nothing new to
     /// add. The switch runs last, after all the writes, so it stays the only thing that re-primes the
     /// live cookie jar.
     /// </summary>
-    private async Task RepairAllStoredOrganizationsAsync(
-        IReadOnlyList<Organization> orgs, string sessionKey, CancellationToken token)
+    private void RepairAllStoredOrganizations(EntryOwnerCheck check, IReadOnlyList<Organization> plans)
     {
-        var resolvedEmail = await ResolveEmailAsync(orgs, token).ConfigureAwait(true);
-        if (token.IsCancellationRequested)
-        {
-            return;
-        }
+        var repaired = check.EntriesToRepair();
 
-        var target = MatchedAccount(orgs);
+        // Which of them to end up on: one with a Claude plan, because an API organization never has
+        // usage to show. The active account wins when it is one of those: only its write re-primes the
+        // live cookie jar, so switching anywhere else would leave the session that is actually polling
+        // on stale cookies.
+        var withPlan = EntryOwnerCheck.EntriesIn(plans, repaired);
+        var target = withPlan.FirstOrDefault(a => a.Id == _accountStore.ActiveAccountId) ?? withPlan.FirstOrDefault();
         if (target is null)
         {
-            HandleOrgDiscoveryFailure("Account limit reached.");
+            // Nobody can say whose any of them is.
+            HandleOrgDiscoveryFailure("Connection error. Please try again.");
             return;
         }
 
-        var repaired = MatchedAccounts(orgs, _accountStore.Accounts);
         foreach (var account in repaired)
         {
-            // Persist the captured WebView2 UA with the fresh cookies (U1/U2). OnAuthSuccess swaps it
-            // into the live transport, but the activation re-seed and every later launch read the
-            // STORED UA: leaving it stale polled the new cf_clearance under the old UA and got a 403.
-            _accountStore.RepairFromSignIn(account, orgs, sessionKey, _pendingCookieHeader, CapturedUserAgent, resolvedEmail);
+            // Persist the captured WebView2 UA with the fresh cookies (U1/U2). The app points the
+            // transport at the STORED UA, right after this sign-in, on every activation and at every
+            // later launch: leaving it stale polled the new cf_clearance under the old UA and got a 403.
+            check.Repair(account, CapturedUserAgent);
         }
 
         if (target.Id != _accountStore.ActiveAccountId)
@@ -557,33 +531,6 @@ public sealed class AuthManager
 
         var count = siblingsRepaired + (signedInOrgRepaired ? 1 : 0);
         OnSignInConfirmation?.Invoke(RepairConfirmation(count, viewedAccountRepaired: true));
-    }
-
-    /// <summary>
-    /// Every stored account whose organization appears in this response, in stored order. This is
-    /// the repair set: one sign-in refreshes all of them (R16).
-    /// </summary>
-    public static IReadOnlyList<Account> MatchedAccounts(
-        IReadOnlyList<Organization> orgs, IReadOnlyList<Account> accounts)
-    {
-        var ids = orgs.Select(o => o.Uuid).ToHashSet(StringComparer.Ordinal);
-        return accounts.Where(a => ids.Contains(a.OrganizationId)).ToList();
-    }
-
-    /// <summary>
-    /// Which of the repaired accounts to end up on. The active account wins when its organization is
-    /// in the response: only the active account's write re-primes the live cookie jar, so switching
-    /// anywhere else would leave the session that is actually polling on stale cookies.
-    /// </summary>
-    private Account? MatchedAccount(IReadOnlyList<Organization> orgs)
-    {
-        var ids = orgs.Select(o => o.Uuid).ToHashSet(StringComparer.Ordinal);
-        var active = _accountStore.ActiveAccount;
-        if (active is not null && ids.Contains(active.OrganizationId))
-        {
-            return active;
-        }
-        return _accountStore.Accounts.FirstOrDefault(a => ids.Contains(a.OrganizationId));
     }
 
     /// <summary>
@@ -638,6 +585,9 @@ public sealed class AuthManager
         _pendingCookieHeader = null;
         CapturedUserAgent = null;
         _loginInitFailed = false;
+        _pageLoaded = false;
+        _sessionTried = false;
+        _refusedSessionKey = null;
 
         var webView = _loginWebViewFactory.Create();
         _loginWebView = webView;
@@ -645,11 +595,12 @@ public sealed class AuthManager
         // Wire every capture trigger and the navigation/popup gates through this manager's funnel.
         webView.NavigationStarting += OnNavigationStarting;
         webView.NavigationCompleted += OnNavigationCompleted;
+        webView.PageLoadFailed += OnPageLoadFailed;
         webView.HistoryChanged += OnHistoryChanged;
         webView.CookiesObserved += OnCookiesObserved;
         webView.NewWindowRequested += OnNewWindowRequested;
         webView.InitFailed += OnLoginInitFailed;
-        webView.Closed += OnWindowClosed;
+        webView.Closed += AbandonSignIn;
 
         // Arm the inactivity timeout BEFORE navigating so an un-loaded window cannot wedge open.
         ArmLoginTimeout();
@@ -657,7 +608,7 @@ public sealed class AuthManager
         webView.Show();
         // Start the cookie poll + load the login page. The fake webview in tests is driven manually.
         webView.StartCookiePolling();
-        webView.Navigate("https://claude.ai/login");
+        webView.Navigate(LoginPage);
     }
 
     /// <summary>
@@ -668,8 +619,9 @@ public sealed class AuthManager
     /// </summary>
     public void StopLoginWindow()
     {
-        // A new window is a new attempt: the same blocked hop is worth recording again.
+        // A new window is a new attempt: the same blocked hop or failed page is worth recording again.
         _lastBlockedNavigation = null;
+        _lastFailedLoad = null;
 
         // Resume any suspended org-picker await so a teardown never leaks the awaiting task.
         _orgPicker.CancelPending();
@@ -682,41 +634,41 @@ public sealed class AuthManager
         _orgDiscoveryCts?.Dispose();
         _orgDiscoveryCts = null;
 
+        EndWaitingRetry();
+
         var webView = _loginWebView;
         _loginWebView = null;
         if (webView is not null)
         {
             webView.NavigationStarting -= OnNavigationStarting;
             webView.NavigationCompleted -= OnNavigationCompleted;
+            webView.PageLoadFailed -= OnPageLoadFailed;
             webView.HistoryChanged -= OnHistoryChanged;
             webView.CookiesObserved -= OnCookiesObserved;
             webView.NewWindowRequested -= OnNewWindowRequested;
             webView.InitFailed -= OnLoginInitFailed;
-            webView.Closed -= OnWindowClosed;
+            webView.Closed -= AbandonSignIn;
             webView.Dispose();
         }
     }
 
     /// <summary>
-    /// User closed the login window. Mirrors the Mac <c>windowWillClose</c>: while signing in, reset
+    /// User closed the login window, or it timed out. Mirrors the Mac <c>windowWillClose</c>: reset
     /// the capture state so a retry can capture again, return to idle, and run the single teardown
-    /// path. Closing during capture cancels the in-flight org discovery with no dangling mutation
-    /// (the discovery task observes the cancelled token and bails before touching state).
+    /// path. An org discovery still in flight is cancelled with no dangling mutation (the discovery task
+    /// observes the cancelled token and bails before touching state).
     /// </summary>
-    private void OnWindowClosed()
+    private void AbandonSignIn()
     {
+        // Before the teardown resumes an open picker, so that this is never taken for the user's own Cancel.
+        _orgDiscoveryCts?.Cancel();
+
         // Resetting on cancel is the lockout-prevention scar: a guard left set blocks re-capture. The
         // Mac reset only when signingIn; resetting unconditionally here is strictly safer (a closed
         // window is always a fresh-start point) and never leaves the guard latched after a cancel.
         _hasCapturedSession = false;
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
-
-        // Undo any PrimeCookies done during this (now-abandoned) login: a capture may have clobbered
-        // the active account's cookies in the shared jar. Mirror ManualSignIn's jar discipline so a
-        // healthy active account is never left signed out by a cancelled add. No-op / clears when
-        // there is no active account (first-login cancel).
-        _accountStore.RestoreActiveCookies();
 
         LoginState = LoginState.Idle;
         StopLoginWindow();
@@ -726,31 +678,107 @@ public sealed class AuthManager
     /// Reset capture state and reload claude.ai/login in the existing login WebView (the error
     /// surface's "Try again"). Re-arms the inactivity clock so a stale near-expiry timeout cannot
     /// tear the window down mid-retry. Mirrors the Mac <c>retryLogin</c>.
+    ///
+    /// After a refused session the page opens a moment later, see
+    /// <see cref="OpenLoginPageWithoutTheRefusedSessionAsync"/>. The card is gone at once all the same, so
+    /// that it cannot be clicked again.
     /// </summary>
     public void RetryLogin()
     {
         _lastBlockedNavigation = null;
+        _lastFailedLoad = null;
         _hasCapturedSession = false;
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
+        _sessionTried = false;
         LoginState = LoginState.Idle;
 
         // Two shapes where navigating the existing window cannot work, and only a fresh window
         // (whose one-shot CoreWebView2 init runs again) is a real retry:
         // 1. The window's init FAILED: its core is permanently null, so Navigate would only latch
         //    the URL into the pending-navigation slot nothing will ever consume - the overlay hides
-        //    and the window sits blank at about:blank forever (the blank-window trap).
+        //    and the window sits blank at about:blank forever (the blank-window trap). When its browser
+        //    process ended after a good init, Navigate throws instead, and that would end the app.
         // 2. No window is alive (the user closed it): the old `_loginWebView?.Navigate` was a
         //    silent no-op, leaving "Try again" doing nothing.
         if (_loginInitFailed || _loginWebView is null)
         {
-            StopLoginWindow();
-            PresentLogin();
+            OpenNewLoginWindow();
             return;
         }
 
         ArmLoginTimeout();
-        _loginWebView.Navigate("https://claude.ai/login");
+        if (_refusedSessionKey is null)
+        {
+            OpenLoginPage(_loginWebView);
+            return;
+        }
+
+        EndWaitingRetry(); // a second click on the same card. Only the last one opens the page.
+        _retryCts = new CancellationTokenSource();
+        _ = OpenLoginPageWithoutTheRefusedSessionAsync(_loginWebView, _retryCts.Token);
+    }
+
+    /// Ends a Try again that is still waiting, and its deletion with it.
+    private void EndWaitingRetry()
+    {
+        _retryCts?.Cancel();
+        _retryCts?.Dispose();
+        _retryCts = null;
+    }
+
+    /// <summary>
+    /// Goes on in a new window, which has a browser and an empty profile of its own. It starts without a
+    /// refused session, and until it has one, only a click on Try again leads here. So one new window cannot
+    /// open the next by itself.
+    /// </summary>
+    private void OpenNewLoginWindow()
+    {
+        StopLoginWindow();
+        PresentLogin();
+    }
+
+    /// <summary>
+    /// Opens the login page in the window that is up. Its browser can have ended before the window reports it.
+    /// Opening a page then throws, and that would end the app.
+    /// </summary>
+    private void OpenLoginPage(ILoginWebView webView)
+    {
+        try
+        {
+            webView.Navigate(LoginPage);
+        }
+        catch (Exception)
+        {
+            OnLoginInitFailed(BrowserStoppedMessage);
+        }
+    }
+
+    /// <summary>
+    /// Opens the login page as soon as the browser no longer has the refused session. The page would be sent
+    /// that session otherwise, and claude.ai may then not ask the user to sign in at all. A browser that does
+    /// not get rid of it in time is left for a new one.
+    /// </summary>
+    private async Task OpenLoginPageWithoutTheRefusedSessionAsync(ILoginWebView webView, CancellationToken token)
+    {
+        var left = await webView.DeleteClaudeCookiesAsync(SessionCookieNames, token).ConfigureAwait(true);
+        if (token.IsCancellationRequested)
+        {
+            return; // the window is gone, a new session was taken, or a later click opens the page
+        }
+
+        EndWaitingRetry(); // from here on, a page that loads is the login page
+        if (left is { Count: 0 })
+        {
+            OpenLoginPage(webView);
+            return;
+        }
+
+        _diagnostics.EmitMilestone("session-cookie-left", () => new Dictionary<string, object?>
+        {
+            ["names"] = left is null ? null : string.Join(", ", left), // null when the browser never said
+        });
+        OpenNewLoginWindow();
     }
 
     /// <summary>
@@ -770,14 +798,29 @@ public sealed class AuthManager
     /// <summary>
     /// What the sign-in window tells a user when it cancels a hop to a company identity provider
     /// (R49). Deliberately a fixed string with no host in it: the host is a company's identity
-    /// provider and belongs only in the opt-in diagnostics record, never in always-on error text.
+    /// provider and belongs only in the opt-in diagnostics record, never in always-on error text. It
+    /// does not send people to email sign-in, which a company with SSO may have switched off.
     /// </summary>
     public const string SsoBlockedMessage =
-        "This sign-in window can't complete single sign-on (SSO). Choose \"Continue with email\" and "
-        + "enter the code Claude sends you, or use Sign in manually to paste your cookie header under Settings.";
+        "This sign-in window can't open that page. If your company uses single sign-on (SSO), choose "
+        + "Sign in manually to copy your session from your browser into Settings.";
+
+    /// <summary>What a sign-in says when claude.ai does not serve the region it comes from.</summary>
+    public const string RegionUnavailableMessage =
+        "Claude isn't available in your region. Check your VPN, then try again.";
+
+    /// <summary>What a sign-in says when Cloudflare stops the request before claude.ai sees it.</summary>
+    public const string ConnectionBlockedMessage =
+        "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.";
+
+    /// <summary>What the sign-in window says when its browser process has ended.</summary>
+    public const string BrowserStoppedMessage = "The sign-in browser stopped working. Please try again.";
 
     /// <summary>The last blocked navigation recorded, so a page retrying the same hop writes once.</summary>
     private (string Host, NavigationBlockKind Kind)? _lastBlockedNavigation;
+
+    /// <summary>The last failed page load recorded, so a page that keeps failing writes once.</summary>
+    private (string Error, int Status)? _lastFailedLoad;
 
     /// <summary>
     /// Validates a host before it is ever written to a diagnostics record (R50).
@@ -812,16 +855,23 @@ public sealed class AuthManager
         return host;
     }
 
-    /// <summary>The host of a URL, or an empty string when it has none.</summary>
     /// <summary>
-    /// Records how organization discovery answered: the status code and which route asked. Never the
-    /// body, which carries the address and the organization names.
+    /// Records how organization discovery was answered: which route asked, the status, and why it failed
+    /// when it did. Never the body, which carries the address and the organization names.
     /// </summary>
-    internal static void EmitOrgDiscoveryStatus(int status, string path) =>
+    /// <param name="failure">What the lookup threw, or null when it brought the organizations.</param>
+    internal static void EmitOrgDiscoveryStatus(string path, Exception? failure = null) =>
         DiagnosticsLogger.Shared.EmitMilestone("org-discovery-status", () => new Dictionary<string, object?>
         {
-            ["status"] = status,
             ["path"] = path,
+            ["status"] = failure switch
+            {
+                null or JsonException => 200, // only the body of a good answer is read as JSON
+                ClaudeAuthException refusal => refusal.StatusCode,
+                _ => (int?)(failure as HttpRequestException)?.StatusCode, // null when no answer came
+            },
+            ["reason"] = (failure as ClaudeAuthException)?.Kind.ToString(),
+            ["error"] = failure is null or ClaudeAuthException ? null : DiagnosticsLogger.NameOf(failure),
         });
 
     /// <summary>The host of a URL, or an empty string when it has none.</summary>
@@ -839,9 +889,9 @@ public sealed class AuthManager
     /// after a session was already captured must not replace "finishing sign-in" with an error and a
     /// stale "Try again".
     /// </summary>
-    private void RecordBlockedNavigation(string host, NavigationBlockKind kind)
+    private void RecordBlockedNavigation(string url, NavigationBlockKind kind)
     {
-        var safeHost = HostForDiagnostics(host);
+        var safeHost = HostForDiagnostics(HostOf(url));
 
         if (_lastBlockedNavigation != (safeHost, kind))
         {
@@ -854,11 +904,6 @@ public sealed class AuthManager
             });
         }
 
-        if (kind is NavigationBlockKind.Link)
-        {
-            return; // the page's own policy links open in a new window; not a sign-in failure
-        }
-
         if (kind is NavigationBlockKind.PopupMain)
         {
             // A dead popup showing nothing is worse than no popup: close it, so the message below
@@ -866,11 +911,34 @@ public sealed class AuthManager
             _loginWebView?.ClosePopup();
         }
 
-        if (LoginState.Kind == LoginStateKind.Idle && !_hasCapturedSession)
+        if (LoginState.Kind == LoginStateKind.Idle && !_hasCapturedSession
+            && MessageForBlocked(url, kind) is { } message)
         {
-            LoginState = LoginState.ErrorWith(SsoBlockedMessage);
+            LoginState = LoginState.ErrorWith(message);
         }
     }
+
+    /// What a blocked page is worth telling the user, or null when they can simply go on.
+    private string? MessageForBlocked(string url, NavigationBlockKind kind)
+    {
+        if (IsRegionPage(url))
+        {
+            return RegionUnavailableMessage;
+        }
+
+        // A refused help, pricing or legal link is not a sign-in failure: the sign-in page is still
+        // there. Before any page has loaded there is only an empty window behind it, so it does speak
+        // then. A request for a new window can only come from a page.
+        var isLink = kind is NavigationBlockKind.Link
+            || (_pageLoaded && ClassifyBlockedNewWindow(url) is NavigationBlockKind.Link);
+        return isLink ? null : SsoBlockedMessage;
+    }
+
+    /// The page claude.ai sends people to from a region it does not serve, on whatever host and in
+    /// whatever language it is.
+    private static bool IsRegionPage(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && uri.AbsolutePath.Split('/').Contains("app-unavailable-in-region", StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The value written to the diagnostics record for each kind.</summary>
     private static string NavigationBlockKindName(NavigationBlockKind kind) => kind switch
@@ -885,7 +953,8 @@ public sealed class AuthManager
     /// <summary>
     /// Which kind a refused new-window request is: <see cref="NavigationBlockKind.Popup"/> (a sign-in
     /// attempt, which shows the SSO card) or <see cref="NavigationBlockKind.Link"/> (an ordinary page,
-    /// recorded only). Either way the window is refused, as on the Mac.
+    /// recorded only). Either way the window is refused, as on the Mac. A page refused in the window
+    /// itself or in a popup is told apart by the same rule.
     ///
     /// The Mac splits these on the navigation type: a clicked link (<c>.linkActivated</c>) is a link,
     /// anything else is a popup. WebView2's <c>NewWindowRequested</c> carries no navigation type, and
@@ -1024,15 +1093,7 @@ public sealed class AuthManager
             return;
         }
 
-        _orgDiscoveryCts?.Cancel();
-        _hasCapturedSession = false;
-        _pendingSessionKey = null;
-        _pendingCookieHeader = null;
-        // Same jar restore as the cancel path: a timeout after capture must not leave the active
-        // account's cookies clobbered by the abandoned add.
-        _accountStore.RestoreActiveCookies();
-        LoginState = LoginState.Idle;
-        StopLoginWindow();
+        AbandonSignIn();
     }
 
     // ---- WebView event funnel -----------------------------------------------------------------
@@ -1049,23 +1110,47 @@ public sealed class AuthManager
             return true;
         }
 
-        RecordBlockedNavigation(HostOf(url), NavigationBlockKind.Main);
+        RecordBlockedNavigation(url, NavigationBlockKind.Main);
         return false;
     }
 
     private void OnNavigationCompleted(NavigationCompletedInfo info)
     {
-        // Capture the WebView2 UA exactly once, after the first completed navigation. Asserted
-        // non-empty: an empty UA would make the U3 poll's UA-match impossible.
-        if (CapturedUserAgent is null && !string.IsNullOrEmpty(info.UserAgent))
-        {
-            CapturedUserAgent = info.UserAgent;
-        }
+        _pageLoaded |= info.PageLoaded;
 
         // Check cookies on every page load and reset the inactivity timeout (proves the user is
         // still actively signing in). Mirrors the Mac didFinish.
         TryCaptureFromCookies(info.Cookies);
         ArmLoginTimeout();
+
+        // An answer to the old page can bring the refused session back after its deletion. The login page then
+        // came with it, and claude.ai may not have asked the user to sign in. While Try again still waits, the
+        // page that loaded is the old one, and while the card is up, the user has not asked for another try.
+        if (_retryCts is null && LoginState.Kind == LoginStateKind.Idle
+            && info.Cookies.Any(c => c.Value == _refusedSessionKey))
+        {
+            OpenNewLoginWindow();
+        }
+    }
+
+    /// <summary>
+    /// Records that a page did not load. The browser shows its own error page, so this changes nothing on
+    /// screen. A page the app blocked ends here as well, as "OperationCanceled" after its own record.
+    /// </summary>
+    private void OnPageLoadFailed(string error, int status)
+    {
+        if (_lastFailedLoad == (error, status))
+        {
+            return;
+        }
+
+        _lastFailedLoad = (error, status);
+        _diagnostics.EmitMilestone("nav-failed", () => new Dictionary<string, object?>
+        {
+            ["code"] = error,
+            ["domain"] = "WebView2",
+            ["status"] = status == 0 ? null : status,
+        });
     }
 
     /// <summary>
@@ -1089,7 +1174,7 @@ public sealed class AuthManager
         if (!AllowsOAuthPopup(url))
         {
             // Still refused either way; the classification only decides whether the SSO card shows.
-            RecordBlockedNavigation(HostOf(url), ClassifyBlockedNewWindow(url));
+            RecordBlockedNavigation(url, ClassifyBlockedNewWindow(url));
             return NewWindowDecision.Block;
         }
 
@@ -1109,23 +1194,30 @@ public sealed class AuthManager
             return true;
         }
 
-        RecordBlockedNavigation(HostOf(url), NavigationBlockKind.PopupMain);
+        RecordBlockedNavigation(url, NavigationBlockKind.PopupMain);
         return false;
     }
 
     /// <summary>
-    /// The login WebView2 (or its OAuth popup) failed to initialize. Surface a visible error with a
-    /// retry instead of a silent blank window / dead button (U6/U8). Routes through the shared
-    /// failure handler so the capture guard is reset and the window stays open showing the error
-    /// (Try again / Sign in manually); it is not torn down here.
+    /// The login WebView2 (or its OAuth popup) failed to initialize, or its browser process ended.
+    /// Surface a visible error with a retry instead of a silent blank window / dead button (U6/U8).
+    /// Routes through the shared failure handler so the capture guard is reset and the window stays open
+    /// showing the error (Try again / Sign in manually); it is not torn down here.
     /// </summary>
     private void OnLoginInitFailed(string message)
     {
-        // Remember that THIS window's init is dead before surfacing the error: the window stays
+        // Remember that THIS window's browser is dead before surfacing the error: the window stays
         // open showing the error + retry (the HandleOrgDiscoveryFailure contract), but a retry must
         // re-present a fresh window rather than navigate this one (see RetryLogin).
         _loginInitFailed = true;
-        HandleOrgDiscoveryFailure(message);
+        EndWaitingRetry(); // the card below takes over from it
+
+        // A session that was already taken is checked without the browser, so that goes on to its own
+        // end. A card that is up already says more about the sign-in than this message does.
+        if (LoginState.Kind == LoginStateKind.Idle)
+        {
+            HandleOrgDiscoveryFailure(message);
+        }
     }
 
     // ============================================================================================
@@ -1135,19 +1227,23 @@ public sealed class AuthManager
     /// <summary>
     /// Single capture funnel (Mac <c>captureSessionCookie</c>). Every trigger (poll, history change,
     /// navigation, popup close) routes its cookie set through here so the <see cref="_hasCapturedSession"/>
-    /// guard enforces exactly-once capture. Skipped while an error card is shown (Mac
-    /// <c>!loginState.isError</c>): a cancelled/failed login leaves the session cookie live and the
-    /// poll armed; without this gate the next tick would re-capture and re-launch discovery, silently
-    /// undoing the user's Cancel. <see cref="RetryLogin"/> clears the error first, so the
-    /// user-initiated retry path still captures.
+    /// guard enforces exactly-once capture. Skipped while the error card of a session that was already
+    /// tried is shown: a cancelled/failed login leaves the session cookie live and the poll armed;
+    /// without this gate the next tick would re-capture and re-launch discovery, silently undoing the
+    /// user's Cancel. <see cref="RetryLogin"/> clears the error first, so the user-initiated retry path
+    /// still captures. The card of a blocked page does not stop it: no session was tried yet, and one can
+    /// still arrive, from a popup for example.
     /// </summary>
     internal void TryCaptureFromCookies(IReadOnlyList<CapturedCookie> cookies)
     {
-        if (_hasCapturedSession || LoginState.IsError)
+        if (_hasCapturedSession || (LoginState.IsError && _sessionTried))
         {
             return;
         }
 
+        // The refused session can still be there, also under one of its other names. Sent beside a new one, it
+        // could get that refused too.
+        cookies = cookies.Where(c => c.Value != _refusedSessionKey).ToList();
         var session = cookies.FirstOrDefault(IsCapturableSessionCookie);
         if (session is null)
         {
@@ -1182,6 +1278,9 @@ public sealed class AuthManager
         }
 
         _hasCapturedSession = true;
+        _sessionTried = true;
+        _refusedSessionKey = null;
+        EndWaitingRetry(); // it would delete this session too, and open the login page behind its check
         _pendingSessionKey = sessionCookie.Value;
 
         // Build the full .claude.ai Cookie header so the org-discovery request carries the whole set
@@ -1191,6 +1290,7 @@ public sealed class AuthManager
                 .Where(c => IsClaudeCookieDomain(c.Domain))
                 .Select(c => $"{c.Name}={c.Value}"));
         _pendingCookieHeader = string.IsNullOrEmpty(header) ? null : header;
+        CapturedUserAgent = _loginWebView?.UserAgent is { Length: > 0 } userAgent ? userAgent : null;
 
         LoginState = LoginState.SigningIn;
         DebugLog("Session cookie captured");
@@ -1198,12 +1298,6 @@ public sealed class AuthManager
         // The cookie poll is deliberately left armed (its closure no-ops on the guard). If discovery
         // fails (the failure handler resets the guard) or the user taps Try again, the poll backstop
         // resumes automatically without being re-created. Mirrors the Mac note.
-
-        // Prime the shared jar so the discovery request and the first poll carry the captured set.
-        if (_pendingSessionKey is { } key)
-        {
-            _accountStore.PrimeCookies(key, _pendingCookieHeader);
-        }
 
         _orgDiscoveryCts?.Cancel();
         _orgDiscoveryCts?.Dispose();
@@ -1228,7 +1322,9 @@ public sealed class AuthManager
     /// </summary>
     internal async Task DiscoverOrganizationsAsync(CancellationToken token)
     {
+        // Read once. Try again clears both while this may still be running.
         var sessionKey = _pendingSessionKey;
+        var cookieHeader = _pendingCookieHeader;
         if (sessionKey is null)
         {
             LoginState = LoginState.Idle;
@@ -1238,12 +1334,19 @@ public sealed class AuthManager
 
         LoginState = LoginState.OrgDiscovery;
 
-        // Nothing may be polling while this rewrites the jar (R22). The resume in the finally below
-        // covers every exit, including the ones that throw.
+        // No poll may still be out when this stores an account: its answer could write the previous
+        // account's cookies over the new ones in the shared jar. The questions before that go out with
+        // this sign-in's own cookies and do not touch that jar. The resume in the finally below covers
+        // every exit, including the ones that throw.
         await SuspendPollingAsync().ConfigureAwait(true);
         try
         {
-            await DiscoverOrganizationsCoreAsync(sessionKey, token).ConfigureAwait(true);
+            if (token.IsCancellationRequested)
+            {
+                return; // closed while the last poll finished
+            }
+
+            await DiscoverOrganizationsCoreAsync(sessionKey, cookieHeader, token).ConfigureAwait(true);
         }
         finally
         {
@@ -1259,33 +1362,49 @@ public sealed class AuthManager
         }
     }
 
-    private async Task DiscoverOrganizationsCoreAsync(string sessionKey, CancellationToken token)
+    private async Task DiscoverOrganizationsCoreAsync(string sessionKey, string? cookieHeader, CancellationToken token)
     {
         IReadOnlyList<Organization> orgs;
         try
         {
-            orgs = await _api.GetOrganizationsAsync(token).ConfigureAwait(true);
-            EmitOrgDiscoveryStatus(200, "webview");
+            orgs = await _api.GetOrganizationsAsync(
+                sessionKey, cookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+            EmitOrgDiscoveryStatus("webview");
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception) when (token.IsCancellationRequested)
         {
             // Window closed / timed out / superseded mid-request: the teardown owns state. Do not
-            // fight it by re-driving login state here.
+            // fight it by re-driving login state here, even when a refusal or an outage arrived just
+            // before the close: the error card would be about a sign-in nobody is waiting for.
             // Filtered on OUR token: an HTTP request timeout (ClaudeApi's own 30s deadline) also
             // throws TaskCanceledException, but with this token un-cancelled and no teardown coming.
-            // Swallowing that left the spinner up until the inactivity timer, the capture guard set,
-            // and the shared jar primed with the new identity while polling resumed. It falls to the
-            // generic catch below instead, which restores the active account's cookies.
+            // Swallowing that left the spinner up until the inactivity timer and the capture guard set.
+            // It falls to the generic catch below instead.
             return;
         }
         catch (ClaudeAuthException authEx)
         {
-            EmitOrgDiscoveryStatus(authEx.StatusCode, "webview");
-            HandleOrgDiscoveryFailure("Sign-in failed. Please try again.");
+            EmitOrgDiscoveryStatus("webview", authEx);
+            switch (authEx.Kind)
+            {
+                case AuthFailureKind.RegionUnavailable:
+                    HandleOrgDiscoveryFailure(RegionUnavailableMessage);
+                    break;
+
+                case AuthFailureKind.CloudflareBlock:
+                    HandleOrgDiscoveryFailure(ConnectionBlockedMessage);
+                    break;
+
+                default:
+                    _refusedSessionKey = sessionKey;
+                    HandleOrgDiscoveryFailure("Sign-in failed. Please try again.");
+                    break;
+            }
             return;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            EmitOrgDiscoveryStatus("webview", ex);
             HandleOrgDiscoveryFailure("Connection error. Please try again.");
             return;
         }
@@ -1301,40 +1420,51 @@ public sealed class AuthManager
         // silently and leave LoginState stuck at OrgDiscovery / Picker with the overlay spinning.
         try
         {
-            if (orgs.Count == 0)
+            // An API organization has no usage to show, so it is never offered or gone to. A stored one
+            // still gets the new session below, like every other entry of this person.
+            var plans = orgs.Where(o => !o.IsApiOnly).ToList();
+            if (plans.Count == 0)
             {
+                _refusedSessionKey = sessionKey;
                 HandleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.");
                 return;
             }
 
+            // Asked once, for every outcome below, and before the picker: that can stay open for minutes
+            // while the session just accepted grows old, and its marks depend on the answers.
+            var check = await EntryOwnerCheck.RunAsync(
+                _api, _accountStore, orgs, sessionKey, cookieHeader, CapturedUserAgent, token).ConfigureAwait(true);
+            if (token.IsCancellationRequested)
+            {
+                return; // closed between the last answer and this turn of the UI thread
+            }
+
             Organization chosenOrg;
-            switch (SelectOrg(orgs, _accountStore.Accounts))
+            switch (SelectOrg(plans, _accountStore.Accounts, check.Person))
             {
                 case { Kind: OrgSelectionKind.Single } single:
                     chosenOrg = single.Org!;
                     break;
 
                 case { Kind: OrgSelectionKind.AllAlreadyAdded } all:
-                    // Every organization in the response is already stored, so there is nothing to
-                    // choose: this sign-in repairs all of them at once (R16, F2).
-                    await RepairAllStoredOrganizationsAsync(all.Orgs!, sessionKey, token).ConfigureAwait(true);
+                    // This person already has every organization they could choose, so there is nothing
+                    // to ask: this sign-in repairs all of them at once (R16, F2).
+                    RepairAllStoredOrganizations(check, plans: all.Orgs!);
                     return;
 
                 case { Kind: OrgSelectionKind.NeedsChoice } choice:
                 {
                     LoginState = LoginState.Picker;
-                    // Discovery already ran on the primed new-identity jar; the org picker is a user-paced
-                    // wait. Restore the active account's cookies for its duration so its poll is undisturbed
-                    // (the chosen account re-primes on commit via UpsertAccount/SwitchTo). On cancel/timeout
-                    // the teardown paths restore again; on pick-cancel HandleOrgDiscoveryFailure does.
-                    _accountStore.RestoreActiveCookies();
                     // The picker waits on a person and can sit open for minutes. Polling resumes for
                     // that wait and is suspended again once the choice triggers the next write.
                     OnResumePolling?.Invoke();
                     Organization? picked;
                     try
                     {
-                        picked = await _orgPicker.PickAsync(choice.Orgs!, token).ConfigureAwait(true);
+                        picked = await _orgPicker.PickAsync(
+                            choice.Orgs!,
+                            AccountOwner.OrganizationsStoredFor(_accountStore.Accounts, check.Person),
+                            token).ConfigureAwait(true);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
@@ -1370,80 +1500,41 @@ public sealed class AuthManager
                 return;
             }
 
-            var resolvedEmail = await ResolveEmailAsync(orgs, token).ConfigureAwait(true);
-            if (token.IsCancellationRequested)
-            {
-                return;
-            }
-            var email = resolvedEmail ?? $"Account {_accountStore.Accounts.Count + 1}";
-
-            var account = new Account
-            {
-                Email = email,
-                SessionKey = sessionKey,
-                OrganizationId = chosenOrg.Uuid,
-                // Kept so two organizations of one login can be told apart in every list (R20).
-                OrganizationName = chosenOrg.DisplayName,
-                AllCookieHeader = _pendingCookieHeader,
-                // Persist the session UA so a cold-start restore seeds the poll transport with the same
-                // UA the login captured (U1/U2). Null until the first NavigationCompleted captures it.
-                UserAgent = CapturedUserAgent,
-                // A brand-new account takes its plan straight from the organization that was just
-                // fetched; an account that already existed is refreshed through UpdatePlan below, which
-                // is where the plan-change rule lives (R9).
-                RateLimitTier = chosenOrg.RateLimitTier,
-                Capabilities = chosenOrg.Capabilities,
-                BillingType = chosenOrg.BillingType,
-                PlanUpdatedAt = DateTimeOffset.UtcNow,
-            };
-
-            // Whether this organization already had an account decides whether it counts as repaired
-            // in the confirmation below: a brand-new add is not a repair.
-            var existedBefore = _accountStore.Accounts.Any(a => a.OrganizationId == chosenOrg.Uuid);
-
-            // UpsertAccount returns false ONLY when a genuinely new account would exceed the account
-            // limit; a duplicate org id updates the existing account in place (re-auth, no lockout),
-            // so repairing an account at the limit always succeeds (R58).
+            // The limit only ever refuses a genuinely new account; an entry this person already has is
+            // updated in place (re-auth, no lockout), so repairing an account at the limit always
+            // succeeds (R58).
             // A secret-blob write failure throws AccountPersistenceException (caught below) with
             // nothing changed in the store.
-            if (!_accountStore.UpsertAccount(account))
+            var saved = check.Save(chosenOrg, CapturedUserAgent);
+            if (saved.Outcome == UpsertOutcome.LimitReached)
             {
-                HandleOrgDiscoveryFailure("Account limit reached.");
+                HandleOrgDiscoveryFailure(
+                    $"You can have up to {AccountStore.MaxAccounts} accounts. Remove one first in Settings, then try again.");
+                return;
+            }
+            if (saved.Outcome == UpsertOutcome.CannotChoose)
+            {
+                HandleOrgDiscoveryFailure("Connection error. Please try again.");
                 return;
             }
 
-            // Activate whichever account now owns this org (new id, or the pre-existing one on re-auth),
+            // Every OTHER stored organization under this login is revived by the same credentials.
+            // Done before the switch below, so the switch stays the last thing to touch the jar.
+            var siblings = check.RepairOthers(saved.EntryId, CapturedUserAgent);
+
+            // Activate the entry that took the session (new id, or the pre-existing one on re-auth),
             // but ONLY when it is not already active. UpsertAccount already activates+bumps the active
             // account on an in-place re-auth, and auto-activates the very first account; calling SwitchTo
             // again would double-bump the request generation and superfluously re-activate (issue #18).
             // Mac parity: fetchOrganizationId switches to the logged-in account (incl. a re-auth of a
             // non-active one); the only change here is dropping the redundant second bump.
-            var owning = _accountStore.Accounts.FirstOrDefault(a => a.OrganizationId == chosenOrg.Uuid);
-            if (owning is not null)
+            if (saved.EntryId != _accountStore.ActiveAccountId)
             {
-                // Refresh the stored plan from this response. On a re-authentication this is the only
-                // thing that updates it, and it is where a plan change discards a measurement taken
-                // on the old plan (R9, R56).
-                _accountStore.UpdatePlan(owning.Id, chosenOrg.RateLimitTier, chosenOrg.Capabilities, chosenOrg.BillingType);
+                _accountStore.SwitchTo(saved.EntryId);
             }
 
-            // Every OTHER stored organization under this login is revived by the same credentials.
-            // Done before the switch below, so the switch stays the last thing to touch the jar.
-            var siblings = RefreshSiblings(orgs, chosenOrg.Uuid, sessionKey, resolvedEmail);
-
-            // A row still carrying "Account N" gets the real address; a row that already has one
-            // keeps it (R21).
-            if (owning is not null)
-            {
-                RepairPlaceholderEmail(owning, resolvedEmail);
-            }
-
-            if (owning is not null && owning.Id != _accountStore.ActiveAccountId)
-            {
-                _accountStore.SwitchTo(owning.Id);
-            }
-
-            ReportRepair(siblings, signedInOrgRepaired: existedBefore);
+            // A brand-new add is not a repair, so it does not count as one in the confirmation.
+            ReportRepair(siblings, signedInOrgRepaired: saved.Outcome == UpsertOutcome.Updated);
 
             // Success: clear pending state, close the window, notify.
             _pendingSessionKey = null;
@@ -1452,11 +1543,11 @@ public sealed class AuthManager
             StopLoginWindow();
             OnAuthSuccess?.Invoke();
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception) when (token.IsCancellationRequested)
         {
-            // Teardown owns state after a cancel; never re-drive it from here. Only a cancel of OUR
-            // token means a teardown is coming; any other cancellation (a request timeout) is a
-            // failure and lands in the generic catch below.
+            // Teardown owns state after a cancel; never re-drive it from here, also when an entry could not
+            // be saved just before the close. Only a cancel of OUR token means a teardown is coming; any
+            // other cancellation (a request timeout) is a failure and lands in the generic catch below.
             return;
         }
         catch (AccountPersistenceException)
@@ -1480,30 +1571,7 @@ public sealed class AuthManager
         _pendingSessionKey = null;
         _pendingCookieHeader = null;
         _hasCapturedSession = false;
-        // Discovery failed after the capture primed the jar with the (possibly invalid) new identity.
-        // Restore the active account's cookies so it keeps polling normally behind the error card,
-        // instead of being clobbered until the user retries or restarts (mirrors ManualSignIn).
-        _accountStore.RestoreActiveCookies();
         LoginState = LoginState.ErrorWith(message);
-    }
-
-    /// <summary>
-    /// Prefer the enriched org's <c>email_address</c>; fall back to the first non-empty one. Mirrors
-    /// the Mac <c>extractEmail</c> first pass (the raw-JSON fallback is unnecessary here since the
-    /// decoder already surfaces <c>EmailAddress</c>). Shared by the WebView (here) and manual-paste
-    /// (<see cref="ManualSignIn"/>) paths so the two cannot diverge again (they did once, issue #16).
-    /// </summary>
-    internal static string? ExtractEmail(IReadOnlyList<Organization> orgs)
-    {
-        foreach (var org in orgs)
-        {
-            if (!string.IsNullOrEmpty(org.EmailAddress))
-            {
-                return org.EmailAddress;
-            }
-        }
-
-        return null;
     }
 
     [Conditional("DEBUG")]
@@ -1523,8 +1591,8 @@ public enum OrgSelectionKind
 {
     Single,
 
-    /// <summary>Every organization in the response already has a stored account: there is nothing to
-    /// choose, only accounts to repair.</summary>
+    /// <summary>This person already has an account for every organization in the response: there is
+    /// nothing to choose, only accounts to repair.</summary>
     AllAlreadyAdded,
 
     NeedsChoice
@@ -1570,20 +1638,20 @@ public sealed record CapturedCookie
     public bool IsHttpOnly { get; init; }
 }
 
-/// <summary>Payload of a completed navigation: the cookie snapshot plus the session UA to capture.</summary>
+/// <summary>Payload of a completed navigation: the cookie snapshot, and whether a page is up.</summary>
 public sealed record NavigationCompletedInfo
 {
     public required IReadOnlyList<CapturedCookie> Cookies { get; init; }
 
-    /// The WebView2 session User-Agent (<c>CoreWebView2.Settings.UserAgent</c>), captured once.
-    public string? UserAgent { get; init; }
+    /// Whether this put a page on screen. WebView2 also reports the end of a navigation that failed or
+    /// that the app cancelled, and of the blank page a browser starts with.
+    public required bool PageLoaded { get; init; }
 }
 
 /// <summary>
-/// Where a blocked navigation came from (R50). Written verbatim into the diagnostics record, and
-/// what decides whether the user sees anything: the page's own policy links opening in a new window
-/// are recorded and otherwise ignored, while a blocked main-frame or popup hop is what the single
-/// sign-on message exists for.
+/// Where a blocked navigation came from (R50). Written verbatim into the diagnostics record. It also
+/// helps to decide whether the user sees anything: ordinary links are recorded and otherwise ignored,
+/// while a blocked sign-in page is what the single sign-on message exists for.
 ///
 /// The Mac also distinguishes a blocked sub-frame. WebView2 raises frame navigations on a separate
 /// event this port does not subscribe to, so that case cannot arise here; recorded as a deliberate
@@ -1601,8 +1669,9 @@ public enum NavigationBlockKind
     Popup,
 
     /// A new window for an ordinary page (a help or terms link) was requested for a host that is not
-    /// allowed. Recorded, never shown. WebView2 gives no navigation type for a new window, so the
-    /// split from <see cref="Popup"/> is made by <see cref="AuthManager.ClassifyBlockedNewWindow"/>.
+    /// allowed. Recorded, and shown only when it is the page about an unsupported region. WebView2 gives
+    /// no navigation type for a new window, so the split from <see cref="Popup"/> is made by
+    /// <see cref="AuthManager.ClassifyBlockedNewWindow"/>.
     Link,
 }
 
@@ -1631,6 +1700,9 @@ public sealed record NewWindowDecision
 /// </summary>
 public interface ILoginWebView : IDisposable
 {
+    /// The browser's own User-Agent. Null until the browser has started, and no cookie can be read before.
+    string? UserAgent { get; }
+
     /// Show the login window.
     void Show();
 
@@ -1639,6 +1711,15 @@ public interface ILoginWebView : IDisposable
 
     /// Navigate the main frame to <paramref name="url"/>.
     void Navigate(string url);
+
+    /// <summary>
+    /// Delete claude.ai's cookies with these names from the window's own browser profile. Ends once the
+    /// browser no longer has them, or after a short time in which it did not get that far. Deletes nothing
+    /// more once it is cancelled. Never throws, also when the browser or the window ends meanwhile.
+    /// </summary>
+    /// <returns>The names of those that are still there. Null when the browser never said.</returns>
+    Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(
+        IReadOnlyCollection<string> names, CancellationToken cancellationToken);
 
     /// Begin polling cookies on the 0.2s timer while the window is open.
     void StartCookiePolling();
@@ -1656,8 +1737,15 @@ public interface ILoginWebView : IDisposable
     /// </summary>
     event Func<string, bool> NavigationStarting;
 
-    /// A navigation completed: cookie snapshot + the session UA to capture once.
+    /// A navigation completed: cookie snapshot.
     event Action<NavigationCompletedInfo> NavigationCompleted;
+
+    /// <summary>
+    /// A page did not load, in the window or in its popup. Carries the browser's own name for the error and
+    /// the HTTP status, which is 0 when no answer came. The browser also counts a page that came with a 4xx
+    /// as failed, a Cloudflare check among them, and only the status tells what that was.
+    /// </summary>
+    event Action<string, int> PageLoadFailed;
 
     /// An SPA route change (no full navigation): cookie snapshot.
     event Action<IReadOnlyList<CapturedCookie>> HistoryChanged;
@@ -1669,9 +1757,10 @@ public interface ILoginWebView : IDisposable
     event Func<string, NewWindowDecision> NewWindowRequested;
 
     /// <summary>
-    /// The WebView2 (or its OAuth popup) failed to initialize (runtime/profile error). Carries a
-    /// user-facing message. Without this the window stayed blank with no error and no retry while the
-    /// cookie poll spun (U6/U8). The host raises it once; the manager surfaces an error+retry surface.
+    /// The WebView2 (or its OAuth popup) failed to initialize (runtime/profile error), or its browser
+    /// process ended. Carries a user-facing message. Without this the window stayed blank with no error
+    /// and no retry while the cookie poll spun (U6/U8). The host raises it once; the manager surfaces an
+    /// error+retry surface.
     /// </summary>
     event Action<string> InitFailed;
 
@@ -1697,7 +1786,12 @@ public interface ILoginWebViewFactory
 /// </summary>
 public interface IOrgPicker
 {
-    Task<Organization?> PickAsync(IReadOnlyList<Organization> orgs, CancellationToken cancellationToken);
+    /// <param name="storedOrgIds">
+    /// Organizations the person signing in already has an entry for, so those rows can be marked (R25).
+    /// One that only somebody else is stored in is not among them: picking it adds a second entry.
+    /// </param>
+    Task<Organization?> PickAsync(
+        IReadOnlyList<Organization> orgs, IReadOnlyCollection<string> storedOrgIds, CancellationToken cancellationToken);
 
     /// Resume any in-flight pick with null (cancel). Idempotent; a no-op when none is pending.
     void CancelPending();

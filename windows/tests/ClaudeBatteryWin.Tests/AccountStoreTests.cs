@@ -72,11 +72,11 @@ public sealed class AccountStoreTests : IDisposable
 
         for (var i = 1; i <= 10; i++)
         {
-            Assert.True(store.UpsertAccount(NewAccount($"org-{i}")));
+            Assert.Equal(UpsertOutcome.Added, store.UpsertAccount(NewAccount($"org-{i}")).Outcome);
         }
 
         Assert.False(store.CanAddAccount);
-        Assert.False(store.UpsertAccount(NewAccount("org-11")));
+        Assert.Equal(UpsertOutcome.LimitReached, store.UpsertAccount(NewAccount("org-11")).Outcome);
         Assert.Equal(10, store.Accounts.Count);
         Assert.DoesNotContain(store.Accounts, a => a.OrganizationId == "org-11");
     }
@@ -87,12 +87,12 @@ public sealed class AccountStoreTests : IDisposable
     public void DuplicateOrg_UpdatesExistingAccount_DoesNotCreateSecond()
     {
         var store = NewStore(new CookieContainer());
-        Assert.True(store.UpsertAccount(NewAccount("org-A", sessionKey: "sk-old")));
+        store.UpsertAccount(NewAccount("org-A", sessionKey: "sk-old"));
         var originalId = store.Accounts[0].Id;
 
         // Re-auth to the same org with a fresh session.
         var reauth = NewAccount("org-A", sessionKey: "sk-new", cookieHeader: "sessionKey=sk-new; __cf_bm=abc");
-        Assert.True(store.UpsertAccount(reauth));
+        Assert.Equal(new UpsertResult(UpsertOutcome.Updated, originalId), store.UpsertAccount(reauth));
 
         Assert.Single(store.Accounts);
         Assert.Equal(originalId, store.Accounts[0].Id); // id preserved, not a new account
@@ -108,16 +108,162 @@ public sealed class AccountStoreTests : IDisposable
         var store = NewStore(new CookieContainer());
         for (var i = 1; i <= 10; i++)
         {
-            Assert.True(store.UpsertAccount(NewAccount($"org-{i}")));
+            Assert.Equal(UpsertOutcome.Added, store.UpsertAccount(NewAccount($"org-{i}")).Outcome);
         }
 
         Assert.False(store.CanAddAccount);
         // Re-auth to an existing org while full must still succeed (no slot consumed).
-        Assert.True(store.UpsertAccount(NewAccount("org-3", sessionKey: "sk-refreshed")));
+        Assert.Equal(UpsertOutcome.Updated, store.UpsertAccount(NewAccount("org-3", sessionKey: "sk-refreshed")).Outcome);
         Assert.Equal(10, store.Accounts.Count);
         Assert.Equal("sk-refreshed", store.Accounts.First(a => a.OrganizationId == "org-3").SessionKey);
     }
 
+    // ---- two people in one organization each have their own entry (issue #64) ----
+
+    private static Account EntryOf(string person, string org, string sessionKey) => new()
+    {
+        Email = person,
+        SessionKey = sessionKey,
+        OrganizationId = org,
+        AllCookieHeader = $"sessionKey={sessionKey}; cf_clearance=cl-{sessionKey}",
+    };
+
+    private static string[] Entries(AccountStore store) => store.Accounts
+        .Select(a => $"{a.OrganizationId}: {a.Email} with {a.SessionKey}")
+        .ToArray();
+
+    [Fact]
+    public void ASecondPersonInAStoredOrganization_GetsTheirOwnEntry_AndEachIsUpdatedAlone()
+    {
+        var store = NewStore(new CookieContainer());
+        var alice = store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-ALICE"));
+
+        var bob = store.UpsertAccount(EntryOf("bob@example.com", "org-A", "sk-BOB"));
+
+        Assert.Equal(UpsertOutcome.Added, bob.Outcome);
+        Assert.Equal("sk-ALICE", store.Accounts.Single(a => a.Id == alice.EntryId).SessionKey);
+        Assert.Equal("sk-BOB", store.Accounts.Single(a => a.Id == bob.EntryId).SessionKey);
+
+        // Each signs in again, and only their own entry changes. An address has no case.
+        Assert.Equal(
+            new UpsertResult(UpsertOutcome.Updated, bob.EntryId),
+            store.UpsertAccount(EntryOf("Bob@Example.com", "org-A", "sk-BOB-2")));
+        Assert.Equal(
+            new UpsertResult(UpsertOutcome.Updated, alice.EntryId),
+            store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-ALICE-2")));
+
+        var expected = new[] { "org-A: alice@example.com with sk-ALICE-2", "org-A: bob@example.com with sk-BOB-2" };
+        Assert.Equal(expected, Entries(store));
+        Assert.Equal(expected, Entries(NewStore(new CookieContainer()))); // and after a restart
+    }
+
+    [Fact]
+    public void WhenNobodyIsNamed_AndTwoPeopleAreStored_NothingIsWritten()
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-ALICE"));
+        store.UpsertAccount(EntryOf("bob@example.com", "org-A", "sk-BOB"));
+        var generation = store.CurrentGeneration;
+        var file = File.ReadAllText(_metadataPath);
+
+        var result = store.UpsertAccount(EntryOf("Account 3", "org-A", "sk-WHO"));
+
+        Assert.Equal(new UpsertResult(UpsertOutcome.CannotChoose), result);
+        Assert.Equal(
+            new[] { "org-A: alice@example.com with sk-ALICE", "org-A: bob@example.com with sk-BOB" }, Entries(store));
+        Assert.Equal(generation, store.CurrentGeneration);
+        Assert.Equal("sk-ALICE", jar.GetCookies(ClaudeUri)["sessionKey"]!.Value);
+        Assert.Equal(file, File.ReadAllText(_metadataPath));
+        Assert.Equal(2, Directory.GetFiles(_secretsDir).Length);
+    }
+
+    [Fact]
+    public void ASecondPersonTakesASlot_SoAtTheLimitNothingIsWritten()
+    {
+        var store = NewStore(new CookieContainer());
+        for (var i = 1; i <= 10; i++)
+        {
+            store.UpsertAccount(EntryOf("alice@example.com", $"org-{i}", "sk-ALICE"));
+        }
+
+        var result = store.UpsertAccount(EntryOf("bob@example.com", "org-3", "sk-BOB"));
+
+        Assert.Equal(new UpsertResult(UpsertOutcome.LimitReached), result);
+        Assert.Equal(10, store.Accounts.Count);
+        Assert.All(store.Accounts, a => Assert.Equal("sk-ALICE", a.SessionKey));
+        Assert.Equal(10, Directory.GetFiles(_secretsDir).Length);
+    }
+
+    // ---- claude.ai has said whose session an entry holds ----
+
+    [Fact]
+    public void NameSessionOwner_WritesTheAddressOnEveryEntryThatHoldsTheSession()
+    {
+        var store = NewStore(new CookieContainer());
+        store.UpsertAccount(EntryOf("Account 1", "org-A", "sk-1"));
+        store.UpsertAccount(EntryOf("wrong@example.com", "org-B", "sk-1"));
+        store.UpsertAccount(EntryOf("Account 3", "org-C", "sk-2"));
+
+        Assert.True(store.NameSessionOwner("sk-1", "alice@example.com", mayReplace: _ => true));
+
+        var expected = new[]
+        {
+            "org-A: alice@example.com with sk-1", "org-B: alice@example.com with sk-1", "org-C: Account 3 with sk-2",
+        };
+        Assert.Equal(expected, Entries(store));
+        Assert.Equal(expected, Entries(NewStore(new CookieContainer()))); // and after a restart
+        Assert.False(store.NameSessionOwner("sk-1", "Alice@Example.com", mayReplace: _ => true)); // it says so already
+    }
+
+    [Theory]
+    [InlineData("Account 1", "Work")]
+    [InlineData("wrong@example.com", null)]
+    public void NameSessionOwner_TakesANicknameAwayWithAnotherPersonsAddress(string label, string? expected)
+    {
+        // The user gave it to the person the entry named, and lists show it instead of the address.
+        var store = NewStore(new CookieContainer());
+        store.UpsertAccount(EntryOf(label, "org-A", "sk-1") with { Nickname = "Work" });
+
+        store.NameSessionOwner("sk-1", "alice@example.com", mayReplace: _ => true);
+
+        Assert.Equal(("alice@example.com", expected), (store.Accounts[0].Email, store.Accounts[0].Nickname));
+        Assert.Equal(expected, NewStore(new CookieContainer()).Accounts[0].Nickname); // and after a restart
+    }
+
+    [Theory]
+    [InlineData(true, "Account 3", "Work")]
+    [InlineData(false, "Account 3", "Work")]
+    [InlineData(true, "wrong@example.com", null)]
+    public void NameSessionOwner_WhenThePersonHasAnEntryThereAlready_LeavesThatOneWithTheCheckedSession(
+        bool duplicateIsActive, string label, string? nickname)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        store.UpsertAccount(EntryOf("cat@example.com", "org-A", "sk-CAT"));
+        var own = store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-UNCHECKED") with { UserAgent = "UA/Old" }).EntryId;
+        var duplicate = store.UpsertAccount(
+            EntryOf("wrong@example.com", "org-A", "sk-CHECKED") with { UserAgent = "UA/New", Nickname = "Work" }).EntryId;
+        store.UpdateEmail(duplicate, label);
+        store.SwitchTo(duplicateIsActive ? duplicate : own);
+        var changes = 0;
+        store.ActiveAccountChanged += () => changes++;
+
+        store.NameSessionOwner("sk-CHECKED", "alice@example.com", mayReplace: stored => stored == "sk-UNCHECKED");
+
+        var expected = new[] { "org-A: cat@example.com with sk-CAT", "org-A: alice@example.com with sk-CHECKED" };
+        Assert.Equal(expected, Entries(store));
+        var entry = store.Accounts[1];
+        Assert.Equal((own, nickname, "UA/New"), (entry.Id, entry.Nickname, entry.UserAgent));
+
+        // The user stays on that account, and polling goes on with the session just checked.
+        Assert.Equal(own, store.ActiveAccountId);
+        Assert.Equal(1, changes);
+        Assert.Equal("cl-sk-CHECKED", jar.GetCookies(ClaudeUri)["cf_clearance"]!.Value);
+
+        Assert.False(File.Exists(new SecretStore(_secretsDir).BlobPath(duplicate)));
+        Assert.Equal(expected, Entries(NewStore(new CookieContainer()))); // and after a restart
+    }
 
     // ---- a bare-key paste keeps the stored cookie header (R18) ----
 
@@ -128,6 +274,8 @@ public sealed class AccountStoreTests : IDisposable
     [InlineData("__cf_bm=cf;sessionKey=old", "new", "__cf_bm=cf; sessionKey=new")]
     [InlineData("sessionKeyBackup=keepme; sessionKey=old", "new", "sessionKeyBackup=keepme; sessionKey=new")]
     [InlineData("sessionKey=old==; __cf_bm=a=b", "new==", "sessionKey=new==; __cf_bm=a=b")]
+    [InlineData("sessionKeyV3=old; sessionKey=old; sessionKeyV2=old; sessionKeyV3LC=1; cf_clearance=cl", "new",
+                "sessionKey=new; sessionKeyV3LC=1; cf_clearance=cl")]
     public void HeaderReplacingSessionKey_SwapsTheKeyAndKeepsEverythingElse(string header, string key, string expected) =>
         Assert.Equal(expected, AccountStore.HeaderReplacingSessionKey(header, key));
 
@@ -285,10 +433,8 @@ public sealed class AccountStoreTests : IDisposable
     public void DuplicateOrg_Reauth_WithNullUserAgent_PreservesExistingUserAgent()
     {
         // The other half of the coalesce guard (`account.UserAgent ?? existing.UserAgent`): a
-        // re-auth that captured NO UA - reachable, since capture can complete via cookie/history
-        // events before any NavigationCompleted sets CapturedUserAgent - must never clobber a
-        // known-good persisted UA to null. (Empty string cannot reach here: AuthManager captures a
-        // UA only through a !string.IsNullOrEmpty gate.)
+        // re-auth that brings NO UA, as a paste does, must never clobber a known-good persisted UA to
+        // null. (Empty string cannot reach here: AuthManager takes an empty UA for none.)
         var store = NewStore(new CookieContainer());
         store.UpsertAccount(new Account
         {
@@ -515,7 +661,7 @@ public sealed class AccountStoreTests : IDisposable
 
         // Lock long gone; the user signs into a NEW org. Before the fix this write replaced
         // accounts.json with only org-B and orphaned org-A for good.
-        Assert.True(locked.UpsertAccount(NewAccount("org-B", sessionKey: "sk-B")));
+        locked.UpsertAccount(NewAccount("org-B", sessionKey: "sk-B"));
         var rawMetadata = File.ReadAllText(_metadataPath);
         Assert.Contains(originalId.ToString(), rawMetadata);
         Assert.Contains("org-B", rawMetadata);
@@ -547,7 +693,7 @@ public sealed class AccountStoreTests : IDisposable
 
             // The lock is still held when the user signs in. The sign-in must succeed in memory
             // (blob written, account active, no exception) while the locked file is left alone.
-            Assert.True(locked.UpsertAccount(b));
+            Assert.Equal(new UpsertResult(UpsertOutcome.Added, b.Id), locked.UpsertAccount(b));
             Assert.Equal(b.Id, locked.ActiveAccountId);
             Assert.True(locked.IsAuthenticated);
         }
@@ -590,7 +736,7 @@ public sealed class AccountStoreTests : IDisposable
 
         // The empty store sees the re-sign-in as a brand-new account under a fresh id. The merge must
         // treat the on-disk org-A entry as superseded, not carry it along as a second org-A.
-        Assert.True(locked.UpsertAccount(NewAccount("org-A", sessionKey: "sk-NEW")));
+        Assert.Equal(UpsertOutcome.Added, locked.UpsertAccount(NewAccount("org-A", sessionKey: "sk-NEW")).Outcome);
         var freshId = locked.Accounts[0].Id;
         Assert.NotEqual(staleId, freshId);
 
@@ -606,6 +752,162 @@ public sealed class AccountStoreTests : IDisposable
         Assert.Equal(freshId, recovered.Accounts[0].Id);
         Assert.Equal("sk-NEW", recovered.Accounts[0].SessionKey);
         Assert.Empty(recovered.DroppedAccountIds);
+    }
+
+    /// A second launch while another program holds the account list, or one entry's secret, open.
+    private AccountStore LaunchWithLocked(string what, Guid entryId)
+    {
+        var path = what == "list" ? _metadataPath : new SecretStore(_secretsDir).BlobPath(entryId);
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            return NewStore(new CookieContainer());
+        }
+    }
+
+    [Theory]
+    [InlineData("list", "Account 1", "bob@example.com")]
+    [InlineData("list", "alice@example.com", "bob@example.com")]
+    [InlineData("list", "alice@example.com", "Account 1")]
+    [InlineData("list", "Account 1", "Account 1")]
+    [InlineData("secret", "Account 1", "bob@example.com")]
+    [InlineData("secret", "alice@example.com", "bob@example.com")]
+    [InlineData("secret", "alice@example.com", "Account 1")]
+    [InlineData("secret", "Account 1", "Account 1")]
+    public void AnEntryLockedAtLaunch_SurvivesASignInThatIsNotKnownToBeTheSamePerson(
+        string locked, string lockedLabel, string signedInLabel)
+    {
+        var first = NewStore(new CookieContainer());
+        var lockedId = first.UpsertAccount(EntryOf(lockedLabel, "org-A", "sk-LOCKED")).EntryId;
+        first.UpdateNickname(lockedId, "Work");
+
+        var store = LaunchWithLocked(locked, lockedId);
+        store.UpsertAccount(EntryOf(signedInLabel, "org-A", "sk-NEW"));
+
+        var recovered = NewStore(new CookieContainer());
+        Assert.Equal(2, recovered.Accounts.Count);
+        var kept = recovered.Accounts.Single(a => a.Id == lockedId);
+        Assert.Equal("sk-LOCKED", kept.SessionKey);
+        Assert.Equal("Work", kept.Nickname);
+        Assert.Equal("sk-NEW", recovered.Accounts.Single(a => a.Id != lockedId).SessionKey);
+        Assert.Empty(recovered.DroppedAccountIds);
+    }
+
+    [Theory]
+    [InlineData("list")]
+    [InlineData("secret")]
+    public void AnEntryLockedAtLaunch_LeavesItsSettingsToTheSamePersonsNewEntry(string locked)
+    {
+        var first = NewStore(new CookieContainer());
+        var lockedId = first.UpsertAccount(
+            EntryOf("alice@example.com", "org-A", "sk-LOCKED") with { UserAgent = "UA/Stored" }).EntryId;
+        first.UpdateNickname(lockedId, "Work");
+        first.UpdateThreshold(lockedId, 35);
+        first.UpdateDidNotify(lockedId, true);
+
+        var store = LaunchWithLocked(locked, lockedId);
+        store.UpsertAccount(EntryOf("Alice@Example.com", "org-A", "sk-NEW")); // a paste knows no User-Agent
+
+        var entry = Assert.Single(NewStore(new CookieContainer()).Accounts);
+        Assert.NotEqual(lockedId, entry.Id);
+        Assert.Equal("sk-NEW", entry.SessionKey);
+        Assert.Equal("Work", entry.Nickname);
+        Assert.Equal(35, entry.NotificationThreshold);
+        Assert.True(entry.DidNotifyBelowThreshold); // or this week's alert would arrive a second time
+        Assert.Equal("UA/Stored", entry.UserAgent);
+        Assert.False(File.Exists(new SecretStore(_secretsDir).BlobPath(lockedId)));
+    }
+
+    [Fact]
+    public void WhatTheUserSetThisSession_WinsOverTheEntryThatWasLocked()
+    {
+        var first = NewStore(new CookieContainer());
+        var lockedId = first.UpsertAccount(
+            EntryOf("alice@example.com", "org-A", "sk-LOCKED") with { UserAgent = "UA/Stored" }).EntryId;
+        first.UpdateNickname(lockedId, "Old name");
+        first.UpdateThreshold(lockedId, 35);
+
+        // The list stays locked past the sign-in, so the two only meet at the first write after that.
+        AccountStore store;
+        Guid freshId;
+        using (new FileStream(_metadataPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store = NewStore(new CookieContainer());
+            freshId = store.UpsertAccount(
+                EntryOf("alice@example.com", "org-A", "sk-NEW") with { UserAgent = "UA/New" }).EntryId;
+            store.UpdateNickname(freshId, "New name");
+            store.UpdateThreshold(freshId, 10);
+        }
+        store.UpdateDidNotify(freshId, false);
+
+        var entry = Assert.Single(NewStore(new CookieContainer()).Accounts);
+        Assert.Equal(freshId, entry.Id);
+        Assert.Equal("New name", entry.Nickname);
+        Assert.Equal(10, entry.NotificationThreshold);
+        Assert.Equal("UA/New", entry.UserAgent);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnEntryLockedAtLaunch_StaysWhenNobodyIsNamed_AlsoBesideAnEntryWithTheSameAddress(bool asARepair)
+    {
+        // Two entries of one person are what an earlier locked file can leave. The session on the one that can be
+        // read has ended, so a sign-in without a name may go on it. That says nothing about the locked one.
+        var first = NewStore(new CookieContainer());
+        first.UpsertAccount(EntryOf("Account 1", "org-A", "sk-LOCKED"));
+        first.UpsertAccount(EntryOf("alice@example.com", "org-B", "sk-OTHER"));
+        var lockedId = first.Accounts[0].Id;
+        File.WriteAllText(_metadataPath, File.ReadAllText(_metadataPath)
+            .Replace("\"org-B\"", "\"org-A\"").Replace("\"Account 1\"", "\"alice@example.com\""));
+        var store = LaunchWithLocked("secret", lockedId);
+        var readable = Assert.Single(store.Accounts);
+
+        if (asARepair)
+        {
+            store.RepairFromSignIn(
+                readable, Array.Empty<Organization>(), "sk-NEW", cookieHeader: null, userAgent: null, resolvedEmail: null);
+        }
+        else
+        {
+            store.UpsertAccount(EntryOf("Account 2", "org-A", "sk-NEW"));
+        }
+
+        Assert.Equal(
+            new[] { "sk-LOCKED", "sk-NEW" },
+            NewStore(new CookieContainer()).Accounts.Select(a => a.SessionKey).Order());
+    }
+
+    [Theory]
+    [InlineData("list", false)]
+    [InlineData("secret", false)]
+    [InlineData("list", true)]
+    [InlineData("secret", true)]
+    public void AnEntryLockedAtLaunch_IsMergedOnceALaterSignInNamesThePerson(string locked, bool asARepair)
+    {
+        // Nobody was named the first time, so both entries were kept. The second sign-in settles it,
+        // whether it is to this organization or repairs it along with another. Unmerged, the person would
+        // keep two rows, because after that neither of them is in doubt.
+        var first = NewStore(new CookieContainer());
+        var lockedId = first.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-LOCKED")).EntryId;
+        first.UpdateNickname(lockedId, "Work");
+        var store = LaunchWithLocked(locked, lockedId);
+        var id = store.UpsertAccount(EntryOf("Account 1", "org-A", "sk-NEW")).EntryId;
+
+        if (asARepair)
+        {
+            store.RepairFromSignIn(
+                store.Accounts.Single(a => a.Id == id), Array.Empty<Organization>(), "sk-NEWER",
+                cookieHeader: null, userAgent: null, "alice@example.com");
+        }
+        else
+        {
+            store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-NEWER"));
+        }
+
+        var entry = Assert.Single(NewStore(new CookieContainer()).Accounts);
+        Assert.Equal("alice@example.com", entry.Email);
+        Assert.Equal("sk-NEWER", entry.SessionKey);
+        Assert.Equal("Work", entry.Nickname);
     }
 
     // ---- save failure: nothing changes in memory, the caller gets a typed exception ----
@@ -796,6 +1098,39 @@ public sealed class AccountStoreTests : IDisposable
         Assert.Equal("sk-B", bCookies["sessionKey"]!.Value);
         Assert.Equal("cf-B", bCookies["__cf_bm"]!.Value);
         Assert.Null(bCookies["lastActiveOrg"]); // A-only cookie did not leak into B's session
+    }
+
+    [Theory]
+    [InlineData("a switch", "sk-B")]
+    [InlineData("a removal", "sk-B")]
+    [InlineData("a removal of every account", null)]
+    [InlineData("a sign-in to the open account", "sk-A2")]
+    [InlineData("a repair of the open account", "sk-A2")]
+    public void AnAnswerThatArrivesBeforeThePollIsStopped_LeavesNoSessionInTheJar(string change, string? expected)
+    {
+        var jar = new CookieContainer();
+        var store = NewStore(jar);
+        var a = store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-A")).EntryId;
+        var b = store.UpsertAccount(EntryOf("bob@example.com", "org-B", "sk-B")).EntryId;
+        // The event is what stops the poll, so up to here its answer can arrive, with a new session key.
+        store.ActiveAccountChanged += () =>
+            jar.SetCookies(ClaudeUri, "sessionKey=sk-A-LATE; Domain=.claude.ai; Path=/; Secure");
+
+        switch (change)
+        {
+            case "a switch": store.SwitchTo(b); break;
+            case "a removal": store.RemoveAccount(a); break;
+            case "a removal of every account":
+                store.RemoveAccount(b);
+                store.RemoveAccount(a);
+                break;
+            case "a sign-in to the open account":
+                store.UpsertAccount(EntryOf("alice@example.com", "org-A", "sk-A2"));
+                break;
+            case "a repair of the open account": store.UpdateSession(a, "sk-A2"); break;
+        }
+
+        Assert.Equal(expected, SignInRig.SessionKeyIn(jar));
     }
 
     [Fact]

@@ -35,8 +35,8 @@ namespace ClaudeBatteryWin.Views;
 /// WebView2 control outside a visual tree never finishes initialising. It gets its OWN
 /// <c>NavigationStarting</c> handler enforcing the popup allowlist so it cannot wander after the
 /// bootstrap, and it is torn down when the page calls <c>window.close()</c> or the user closes it.</item>
-/// <item><b>UA capture.</b> After the first <c>NavigationCompleted</c>, the session UA is read from
-/// <c>CoreWebView2.Settings.UserAgent</c> and handed up for the U3 outbound poll UA.</item>
+/// <item><b>UA capture.</b> As soon as the browser is up, before any page is opened, the session UA is
+/// read from <c>CoreWebView2.Settings.UserAgent</c> and handed up for the app's own requests.</item>
 /// </list>
 ///
 /// The <see cref="AuthManager"/> drives the overlay surfaces (signing-in / error) via
@@ -48,6 +48,9 @@ public partial class LoginWindow : Window, ILoginWebView
 {
     private const string LoginUdfRoot = "login-udf";
     private static readonly TimeSpan CookiePollInterval = TimeSpan.FromMilliseconds(200);
+
+    /// How long Try again waits for the browser to delete the old session before it opens the login page.
+    private static readonly TimeSpan CookieRemovalLimit = TimeSpan.FromSeconds(2);
 
     private readonly string _userDataFolder;
     private readonly DispatcherTimer _cookiePollTimer;
@@ -65,11 +68,14 @@ public partial class LoginWindow : Window, ILoginWebView
     // hold the popup's cookies where the main view's CookieManager cannot see them.
     private CoreWebView2ControllerOptions? _controllerOptions;
     private OAuthPopupWindow? _popup;
-    private bool _hasCapturedUserAgent;
     private bool _disposed;
+
+    /// <inheritdoc />
+    public string? UserAgent { get; private set; }
 
     public event Func<string, bool>? NavigationStarting;
     public event Action<NavigationCompletedInfo>? NavigationCompleted;
+    public event Action<string, int>? PageLoadFailed;
     public event Action<IReadOnlyList<CapturedCookie>>? HistoryChanged;
     public event Action<IReadOnlyList<CapturedCookie>>? CookiesObserved;
     public event Func<string, NewWindowDecision>? NewWindowRequested;
@@ -92,6 +98,12 @@ public partial class LoginWindow : Window, ILoginWebView
     {
         add => NavigationCompleted += value;
         remove => NavigationCompleted -= value;
+    }
+
+    event Action<string, int> ILoginWebView.PageLoadFailed
+    {
+        add => PageLoadFailed += value;
+        remove => PageLoadFailed -= value;
     }
 
     event Action<IReadOnlyList<CapturedCookie>> ILoginWebView.HistoryChanged
@@ -127,6 +139,10 @@ public partial class LoginWindow : Window, ILoginWebView
     public LoginWindow()
     {
         InitializeComponent();
+
+        // Centering does not keep a window on the screen: one taller than the work area opens with its
+        // title bar above the top edge.
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
 
         _userDataFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -228,10 +244,13 @@ public partial class LoginWindow : Window, ILoginWebView
             await WebView.EnsureCoreWebView2Async(_environment, _controllerOptions).ConfigureAwait(true);
 
             var core = WebView.CoreWebView2;
+            // Kept here, because once the browser process has ended nothing can be asked of the core.
+            UserAgent = core.Settings.UserAgent;
             core.NavigationStarting += OnCoreNavigationStarting;
             core.NavigationCompleted += OnCoreNavigationCompleted;
             core.HistoryChanged += OnCoreHistoryChanged;
             core.NewWindowRequested += OnCoreNewWindowRequested;
+            core.ProcessFailed += OnCoreProcessFailed;
 
             // Replay any navigation requested before the core was ready - the PresentLogin initial load
             // (and any Retry issued during init). Routed through core.Navigate so it still passes the
@@ -255,8 +274,9 @@ public partial class LoginWindow : Window, ILoginWebView
     }
 
     /// <summary>
-    /// Raise <see cref="InitFailed"/> at most once. Both the WebView2 environment init failure and an
-    /// OAuth popup-host init failure (U8) route here, so a second failure cannot stack a second error.
+    /// Raise <see cref="InitFailed"/> at most once. The WebView2 environment init failure, an OAuth
+    /// popup-host init failure (U8) and a browser process that ended all route here, so a second failure
+    /// cannot stack a second error.
     /// </summary>
     private void RaiseInitFailed(string message)
     {
@@ -287,6 +307,25 @@ public partial class LoginWindow : Window, ILoginWebView
         _pendingNavigation.Set(url);
     }
 
+    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(
+        IReadOnlyCollection<string> names, CancellationToken cancellationToken)
+    {
+        // The same list the session is taken from, so what is gone from it cannot be taken again. Asked for
+        // anew each time, because the control throws once its browser has ended.
+        async Task<IReadOnlyCollection<CoreWebView2Cookie>> ReadAsync()
+        {
+            var all = await WebView.CoreWebView2.CookieManager.GetCookiesAsync(null).ConfigureAwait(true);
+            return all.Where(c => names.Contains(c.Name) && AuthManager.IsClaudeCookieDomain(c.Domain)).ToList();
+        }
+
+        // Each cookie goes back as it was read, because only its exact domain finds it. The session belongs
+        // to ".claude.ai", and DeleteCookies(name, uri) can pass it over: the address says "claude.ai".
+        var left = await CookieRemoval.RunAsync(
+            ReadAsync, cookie => WebView.CoreWebView2.CookieManager.DeleteCookie(cookie), CookieRemovalLimit,
+            cancellationToken).ConfigureAwait(true);
+        return left?.Select(c => c.Name).ToList();
+    }
+
     void ILoginWebView.Show() => Show();
 
     void ILoginWebView.Focus()
@@ -304,8 +343,13 @@ public partial class LoginWindow : Window, ILoginWebView
 
     // ---- Overlay surfaces (driven by AuthManager.LoginStateChanged) ----------------------------
 
+    // The browser is a child window of its own, so Windows paints it over anything WPF draws in the
+    // same place, whatever the order in the XAML. A card can only be seen while the browser is hidden.
+    // Hidden rather than Collapsed keeps the layout as it is, and cookies can still be read behind it.
+
     public void ShowSigningInOverlay()
     {
+        WebView.Visibility = Visibility.Hidden;
         ErrorOverlay.Visibility = Visibility.Collapsed;
         SigningInOverlay.Visibility = Visibility.Visible;
     }
@@ -314,13 +358,36 @@ public partial class LoginWindow : Window, ILoginWebView
     {
         SigningInOverlay.Visibility = Visibility.Collapsed;
         ErrorMessageText.Text = message;
+        WebView.Visibility = Visibility.Hidden;
         ErrorOverlay.Visibility = Visibility.Visible;
+
+        // The keyboard was inside the browser that was just hidden, so without this Enter would not
+        // reach the default button. Only in the active window: taking the focus would also bring this
+        // window in front of the one the user is in. OnActivated does it when they come back.
+        if (IsActive)
+        {
+            RetryButton.Focus();
+        }
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+
+        // WPF hands the keyboard back to the child window that last had it. When the error came up
+        // while the user was in another window, that is the hidden browser, and Enter would go to a
+        // page nobody can see. Someone who had already moved to the other button stays there.
+        if (ErrorOverlay.Visibility == Visibility.Visible && !ManualButton.IsFocused)
+        {
+            RetryButton.Focus();
+        }
     }
 
     public void HideOverlays()
     {
         SigningInOverlay.Visibility = Visibility.Collapsed;
         ErrorOverlay.Visibility = Visibility.Collapsed;
+        WebView.Visibility = Visibility.Visible;
     }
 
     /// <summary>The "Try again" affordance. Wired by the integration layer to <c>AuthManager.RetryLogin</c>.</summary>
@@ -346,22 +413,23 @@ public partial class LoginWindow : Window, ILoginWebView
         // async void: a COM throw escaping here would crash the process mid-login, so guard fully (U7).
         try
         {
-            string? ua = null;
-            if (!_hasCapturedUserAgent && WebView.CoreWebView2 is { } core)
-            {
-                ua = core.Settings.UserAgent;
-                if (!string.IsNullOrEmpty(ua))
-                {
-                    _hasCapturedUserAgent = true;
-                }
-            }
-
+            ReportFailedLoad(e);
+            var pageLoaded = e.IsSuccess
+                && WebView.CoreWebView2?.Source.StartsWith("about:", StringComparison.Ordinal) == false;
             var cookies = await ReadCookiesAsync().ConfigureAwait(true);
-            NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua });
+            NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, PageLoaded = pageLoaded });
         }
         catch (Exception ex)
         {
             DebugLog($"NavigationCompleted handler threw: {ex.GetType().Name}");
+        }
+    }
+
+    private void ReportFailedLoad(CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess)
+        {
+            PageLoadFailed?.Invoke(e.WebErrorStatus.ToString(), e.HttpStatusCode);
         }
     }
 
@@ -377,6 +445,21 @@ public partial class LoginWindow : Window, ILoginWebView
         {
             DebugLog($"HistoryChanged handler threw: {ex.GetType().Name}");
         }
+    }
+
+    private void OnCoreProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
+    {
+        // Every other process either comes back by itself or leaves a page that can be loaded again.
+        if (e.ProcessFailedKind != CoreWebView2ProcessFailedKind.BrowserProcessExited)
+        {
+            return;
+        }
+
+        // This control cannot be used again: from now on, even asking for its CoreWebView2 throws. Only a
+        // new window with a new browser can go on, which is also what a browser that never started needs.
+        _cookiePollTimer.Stop();
+        ClosePopup(); // it was a page of the same browser, and it would lie blank over the card
+        RaiseInitFailed(AuthManager.BrowserStoppedMessage);
     }
 
     private void OnCoreNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
@@ -419,6 +502,7 @@ public partial class LoginWindow : Window, ILoginWebView
         // from GetDeferral itself - can leave WebView2 awaiting an uncompleted deferral (U9). A null
         // deferral (GetDeferral threw before assignment) makes the finally a no-op.
         CoreWebView2Deferral? deferral = null;
+        OAuthPopupWindow? popupWindow = null;
         try
         {
             deferral = e.GetDeferral();
@@ -436,7 +520,7 @@ public partial class LoginWindow : Window, ILoginWebView
             // Host the popup control in a real, shown window FIRST: the WPF WebView2 is an HwndHost
             // whose EnsureCoreWebView2Async waits for the host HWND, so a control that is not in a
             // visual tree never finishes initialising (the await below would hang forever).
-            var popupWindow = new OAuthPopupWindow();
+            popupWindow = new OAuthPopupWindow();
             // Field assignment before any await so the catch's TeardownPopup disposes it on failure.
             _popup = popupWindow;
 
@@ -497,6 +581,12 @@ public partial class LoginWindow : Window, ILoginWebView
                 args.Cancel = !allowed;
             };
 
+            popupCore.NavigationCompleted += (_, args) => ReportFailedLoad(args);
+
+            // A window opened from inside the popup would be a browser window this app can neither limit
+            // nor close, so it is refused. The popup stays; its help and privacy links do nothing.
+            popupCore.NewWindowRequested += (_, args) => args.Handled = true;
+
             // OAuth pages call window.close() once the callback has posted back to the opener.
             // Tear the popup down then - off the COM callback frame (BeginInvoke), since disposing
             // a CoreWebView2 from inside its own event handler is re-entrant - and only if it is
@@ -524,8 +614,15 @@ public partial class LoginWindow : Window, ILoginWebView
             // (Handled = true), close the half-built popup window, and surface a retry error instead
             // of a silent no-op (U8).
             DebugLog($"OAuth popup host init failed: {ex.GetType().Name}");
-            TeardownPopup();
             e.Handled = true;
+            if (popupWindow is not null && !ReferenceEquals(_popup, popupWindow))
+            {
+                // The popup was closed while it was still starting, normally by the user, and that ends
+                // its start with an error too. It is a choice, not a failure, so the page simply stays.
+                return;
+            }
+
+            TeardownPopup();
             RaiseInitFailed("Could not open the sign-in popup. Please try again.");
         }
         finally
@@ -535,7 +632,19 @@ public partial class LoginWindow : Window, ILoginWebView
     }
 
     /// <inheritdoc />
-    public void ClosePopup() => TeardownPopup();
+    public void ClosePopup()
+    {
+        // Called from inside the popup's own navigation event, and disposing a browser from inside its
+        // own event is re-entrant. Close it once that event has returned, if it is still the popup.
+        var popup = _popup;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (ReferenceEquals(_popup, popup))
+            {
+                TeardownPopup();
+            }
+        });
+    }
 
     private void TeardownPopup()
     {
@@ -633,6 +742,7 @@ public partial class LoginWindow : Window, ILoginWebView
                 core.NavigationCompleted -= OnCoreNavigationCompleted;
                 core.HistoryChanged -= OnCoreHistoryChanged;
                 core.NewWindowRequested -= OnCoreNewWindowRequested;
+                core.ProcessFailed -= OnCoreProcessFailed;
             }
 
             WebView.Dispose();

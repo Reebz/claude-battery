@@ -74,10 +74,10 @@ public sealed class BlockedNavigationTests : IDisposable
         var message = AuthManager.SsoBlockedMessage;
 
         Assert.Equal(
-            "This sign-in window can't complete single sign-on (SSO). Choose \"Continue with email\" and "
-            + "enter the code Claude sends you, or use Sign in manually to paste your cookie header under Settings.",
+            "This sign-in window can't open that page. If your company uses single sign-on (SSO), choose "
+            + "Sign in manually to copy your session from your browser into Settings.",
             message);
-        Assert.DoesNotContain("okta", message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotMatch(@"\w\.\w", message); // a host has a dot inside it
     }
 
     [Fact]
@@ -99,6 +99,148 @@ public sealed class BlockedNavigationTests : IDisposable
 
         Assert.Equal(before, manager.LoginState);
         Assert.NotEqual(AuthManager.SsoBlockedMessage, manager.LoginState.Message);
+    }
+
+    // --- What ends a sign-in, and what does not -------------------------------------------------
+
+    private SignInRig NewRig()
+    {
+        var rig = new SignInRig(
+            new AccountStore(_jar, new SecretStore(Path.Combine(_root, "secrets")), Path.Combine(_root, "accounts.json")),
+            _jar);
+        rig.Server.Knows("sk-BOB", "bob@example.com", "org-b");
+        return rig;
+    }
+
+    private static void LoginPageLoads(SignInRig rig) =>
+        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
+
+    /// WebView2 also reports the end of a navigation the app cancelled.
+    private static void CancelledPageEnds(SignInRig rig) =>
+        rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), pageLoaded: false);
+
+    private static readonly string[] BobIsStored = { "org-b: bob@example.com with sk-BOB" };
+
+    [Theory]
+    [InlineData("https://support.claude.com/en/articles/9797557")]
+    [InlineData("https://claude.com/pricing")]
+    [InlineData("https://www.anthropic.com/legal/consumer-terms")]
+    [InlineData("https://claude.com/blog/app-unavailable-in-region-explained")] // not the region page itself
+    public async Task AnOrdinaryLink_LeavesTheWindowWaitingForASession(string link)
+    {
+        // The login page is still there behind a refused link. A card over it stopped the app from
+        // seeing the sign-in that followed.
+        var rig = NewRig();
+        rig.Manager.PresentLogin();
+        LoginPageLoads(rig);
+
+        Assert.False(rig.Window.RaiseNavigationStarting(link)); // still refused
+        CancelledPageEnds(rig);
+        Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        Assert.Equal(BobIsStored, rig.StoredEntries());
+    }
+
+    [Fact]
+    public async Task APopupThatIsSentToAnOrdinaryPage_ClosesWithoutAMessage()
+    {
+        var rig = NewRig();
+        rig.Manager.PresentLogin();
+        LoginPageLoads(rig);
+
+        // The status page's old address is allowed, and sends every visitor on to the new one.
+        var gate = rig.Window.RaiseNewWindowRequested("https://status.anthropic.com/").PopupNavigationGate!;
+        Assert.True(gate("https://status.anthropic.com/"));
+        Assert.False(gate("https://status.claude.com/"));
+
+        Assert.True(rig.Window.PopupClosed);
+        Assert.Equal(LoginState.Idle, rig.Manager.LoginState);
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        Assert.Equal(BobIsStored, rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("https://api.workos.com/sso/authorize?client_id=x")]
+    [InlineData("https://login.microsoftonline.com/common/oauth2/v2.0/authorize")]
+    [InlineData("https://acme.okta.com/app/x/sso/saml")]
+    public async Task ABlockedSignInPage_ShowsTheCard_AndASessionThatComesLaterIsSaved(string page)
+    {
+        var rig = NewRig();
+        rig.Manager.PresentLogin();
+        LoginPageLoads(rig);
+
+        Assert.False(rig.Window.RaiseNavigationStarting(page));
+        CancelledPageEnds(rig);
+        rig.Window.CheckCookies();
+        Assert.Equal(LoginState.ErrorWith(AuthManager.SsoBlockedMessage), rig.Manager.LoginState);
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        Assert.Equal(BobIsStored, rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("nothing has loaded")]
+    [InlineData("only the browser's blank first page has loaded")]
+    public void ALinkBeforeAnyPageHasLoaded_ShowsTheCard(string before)
+    {
+        // The login page was sent somewhere else before it was drawn, so without a card the window
+        // stays empty and says nothing.
+        var rig = NewRig();
+        rig.Manager.PresentLogin();
+        if (before != "nothing has loaded")
+        {
+            rig.Window.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), pageLoaded: false);
+        }
+
+        Assert.False(rig.Window.RaiseNavigationStarting("https://claude.com/product"));
+
+        Assert.Equal(LoginState.ErrorWith(AuthManager.SsoBlockedMessage), rig.Manager.LoginState);
+    }
+
+    [Fact]
+    public async Task ANewWindow_RemembersNothingOfTheLastOne()
+    {
+        // The last window had shown a page and had tried a session.
+        var rig = NewRig();
+        await rig.SignInThroughTheWindowAsync("sk-DEAD");
+        rig.Window.RaiseClosed();
+
+        rig.Manager.PresentLogin();
+        rig.Window.RaiseNavigationStarting("https://claude.com/product");
+        Assert.Equal(LoginState.ErrorWith(AuthManager.SsoBlockedMessage), rig.Manager.LoginState);
+
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        Assert.Equal(BobIsStored, rig.StoredEntries());
+    }
+
+    [Theory]
+    [InlineData("the window, before any page", "https://claude.com/app-unavailable-in-region")]
+    [InlineData("the window, after the login page", "https://www.anthropic.com/de/app-unavailable-in-region?from=login")]
+    [InlineData("a popup", "https://claude.com/app-unavailable-in-region")]
+    [InlineData("a new window", "https://claude.com/app-unavailable-in-region")]
+    public async Task TheRegionPage_NamesTheRegion_AndASessionThatComesLaterIsSaved(string where, string page)
+    {
+        var rig = NewRig();
+        rig.Manager.PresentLogin();
+        if (where != "the window, before any page")
+        {
+            LoginPageLoads(rig);
+        }
+
+        var allowed = where switch
+        {
+            "a popup" => rig.Window.RaiseNewWindowRequested("https://accounts.google.com/gsi").PopupNavigationGate!(page),
+            "a new window" => rig.Window.RaiseNewWindowRequested(page).Allowed,
+            _ => rig.Window.RaiseNavigationStarting(page),
+        };
+
+        Assert.False(allowed);
+        Assert.Equal(
+            LoginState.ErrorWith("Claude isn't available in your region. Check your VPN, then try again."),
+            rig.Manager.LoginState);
+        await rig.SignInThroughTheWindowAsync("sk-BOB");
+        Assert.Equal(BobIsStored, rig.StoredEntries());
     }
 
     // --- What is recorded ----------------------------------------------------------------------
@@ -206,6 +348,70 @@ public sealed class BlockedNavigationTests : IDisposable
         {
             logger.Dispose();
         }
+    }
+
+    // --- A page that does not load ---------------------------------------------------------------
+
+    [Fact]
+    public void AFailedPageLoad_IsRecordedOnceForEachError_AndChangesNothingElse()
+    {
+        using var log = new RecordingLog();
+        var (manager, web) = NewManager();
+        manager.PresentLogin();
+        var before = manager.LoginState;
+
+        for (var i = 0; i < 50; i++)
+        {
+            web.RaisePageLoadFailed("HostNameNotResolved");
+        }
+        web.RaisePageLoadFailed("Unknown", status: 403); // a Cloudflare check, say
+        web.RaisePageLoadFailed("Unknown", status: 500);
+
+        // The whole record: the address of a sign-in page can carry a code that signs somebody in.
+        Assert.Equal(
+            new[]
+            {
+                "code: HostNameNotResolved, domain: WebView2, status: null",
+                "code: Unknown, domain: WebView2, status: 403",
+                "code: Unknown, domain: WebView2, status: 500",
+            },
+            log.Records("nav-failed"));
+        Assert.Equal(before, manager.LoginState);
+    }
+
+    [Theory]
+    [InlineData("try again")]
+    [InlineData("a new window")]
+    [InlineData("a new window after signing in manually")]
+    public void TheNextTry_RecordsTheSameErrorsAgain(string next)
+    {
+        using var log = new RecordingLog();
+        var (manager, web) = NewManager();
+        manager.PresentLogin();
+        web.RaisePageLoadFailed("Timeout");
+        web.RaiseNavigationStarting("https://acme.okta.com/app/sso");
+
+        if (next == "try again")
+        {
+            manager.RetryLogin();
+        }
+        else
+        {
+            if (next == "a new window")
+            {
+                web.RaiseClosed();
+            }
+            else
+            {
+                manager.RequestManualSignIn();
+            }
+            manager.PresentLogin();
+        }
+        web.RaisePageLoadFailed("Timeout");
+        web.RaiseNavigationStarting("https://acme.okta.com/app/sso");
+
+        Assert.Equal(2, log.Records("nav-failed").Length);
+        Assert.Equal(2, log.Records("nav-decision").Length);
     }
 
     [Fact]

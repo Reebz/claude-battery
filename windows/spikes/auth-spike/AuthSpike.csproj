@@ -6,7 +6,7 @@
          with `dotnet run` on a real Windows box with a real claude.ai login and live network.
 
          It references the PRODUCTION project so the load-bearing poll is fired through the real
-         ClaudeApi transport and the real AccountStore.PrimeCookies jar-priming - the gate must test
+         ClaudeApi transport and the real AccountStore.CreateCookieJar - the gate must test
          the shipped code, not a copy that can drift. -->
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
@@ -15,7 +15,6 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
 
     <!-- Match the referenced project's self-contained win-x64 build so the ProjectReference is
          allowed (a non-self-contained app cannot reference a self-contained exe - NETSDK1151). No

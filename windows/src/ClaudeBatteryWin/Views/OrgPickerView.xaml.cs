@@ -38,8 +38,8 @@ public partial class OrgPickerView : Window
     /// by order of appearance. Pure + static so it is unit-testable without a window.
     /// </summary>
     /// <param name="storedOrgIds">
-    /// Organizations that already have an account. Those rows are marked, so a user adding a second
-    /// organization of the same login can see at a glance which one is the new one. The marking is a
+    /// Organizations this person already has an account for. Those rows are marked, so a user adding a
+    /// second organization of the same login can see at a glance which one is the new one. The marking is a
     /// label only: an already-stored row is still pickable, and picking it repairs that account.
     /// </param>
     public static IReadOnlyList<string> BuildDisambiguatedLabels(
@@ -111,26 +111,21 @@ public partial class OrgPickerView : Window
 public sealed class OrgPicker : IOrgPicker
 {
     private readonly Func<Window?> _ownerProvider;
-    private readonly Func<IReadOnlyCollection<string>>? _storedOrgIds;
     private OrgPickerView? _open;
 
     /// <param name="ownerProvider">
     /// Returns the window to center the picker over (the login window). May return null; the picker
     /// then centers on screen.
     /// </param>
-    /// <param name="storedOrgIds">
-    /// Reads which organizations already have an account, so the picker can mark those rows (R25).
-    /// Optional; without it nothing is marked.
-    /// </param>
-    public OrgPicker(Func<Window?> ownerProvider, Func<IReadOnlyCollection<string>>? storedOrgIds = null)
+    public OrgPicker(Func<Window?> ownerProvider)
     {
         _ownerProvider = ownerProvider ?? throw new ArgumentNullException(nameof(ownerProvider));
-        _storedOrgIds = storedOrgIds;
     }
 
-    public Task<Organization?> PickAsync(IReadOnlyList<Organization> orgs, CancellationToken cancellationToken)
+    public Task<Organization?> PickAsync(
+        IReadOnlyList<Organization> orgs, IReadOnlyCollection<string> storedOrgIds, CancellationToken cancellationToken)
     {
-        var view = new OrgPickerView(orgs, _storedOrgIds?.Invoke());
+        var view = new OrgPickerView(orgs, storedOrgIds);
         if (_ownerProvider() is { } owner)
         {
             view.Owner = owner;

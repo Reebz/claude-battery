@@ -30,6 +30,9 @@ public sealed class WebView2Runtime
     private readonly IWebView2RuntimeProbe _probe;
     private readonly IWebView2Bootstrapper _bootstrapper;
 
+    // The install that was started last, which can outlive the window that started it. UI-thread only.
+    private Task<RuntimeBootstrapResult>? _install;
+
     public WebView2Runtime(IWebView2RuntimeProbe? probe = null, IWebView2Bootstrapper? bootstrapper = null)
     {
         _probe = probe ?? new CoreWebView2RuntimeProbe();
@@ -51,10 +54,17 @@ public sealed class WebView2Runtime
     public string? AvailableVersion() => _probe.GetAvailableVersion();
 
     /// <summary>
+    /// True while an install is running. <see cref="EnsureRuntimeAsync"/> joins it, so a window that
+    /// opens now can show its progress without starting a second download.
+    /// </summary>
+    public bool IsInstalling => _install is { IsCompleted: false };
+
+    /// <summary>
     /// Ensure the runtime is present, installing it via the Evergreen bootstrapper if it is not.
     /// Idempotent: returns <see cref="RuntimeBootstrapResult.AlreadyInstalled"/> immediately when a
-    /// runtime is already available (so a retry after a successful install is a no-op), runs the
-    /// silent bootstrapper otherwise, and re-probes afterward to confirm.
+    /// runtime is already available (so a retry after a successful install is a no-op), joins an
+    /// install that is still running, runs the silent bootstrapper otherwise, and re-probes afterward
+    /// to confirm.
     ///
     /// Never throws for an install failure (an unobtainable bootstrapper, an offline download, a
     /// non-zero exit, or an OS error): those map to <see cref="RuntimeBootstrapResult.Failed"/> so the caller
@@ -67,6 +77,16 @@ public sealed class WebView2Runtime
             return RuntimeBootstrapResult.AlreadyInstalled;
         }
 
+        if (!IsInstalling)
+        {
+            _install = InstallAsync(cancellationToken);
+        }
+
+        return await _install!.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<RuntimeBootstrapResult> InstallAsync(CancellationToken cancellationToken)
+    {
         bool installed;
         try
         {
@@ -251,10 +271,16 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
     /// <summary>Upper bound on the whole stub download, headers plus the ~2 MB body.</summary>
     private static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(3);
 
+    /// <summary>
+    /// How long the stub may run. It downloads about 300 MB itself, which fits from 1.4 Mbit/s up.
+    /// </summary>
+    private static readonly TimeSpan InstallerDeadline = TimeSpan.FromMinutes(30);
+
     private readonly Func<string?> _locateBundled;
     private readonly Func<CancellationToken, Task<string?>> _download;
     private readonly IBootstrapperSignatureVerifier _verifier;
     private readonly Func<string, CancellationToken, Task<int>> _runInstaller;
+    private readonly TimeProvider _time;
 
     public EvergreenBootstrapper() : this(null, null, null, null)
     {
@@ -265,20 +291,23 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
     /// null when there is none; <paramref name="download"/> fetches a stub and returns its path
     /// (null = none obtainable, reported as a non-throwing false; a throw propagates);
     /// <paramref name="verifier"/> decides whether a file is Microsoft-signed and may be run;
-    /// <paramref name="runInstaller"/> runs it and returns the process exit code. Any null falls
-    /// back to the production behavior, which for <paramref name="locateBundled"/> is "none".
+    /// <paramref name="runInstaller"/> runs it and returns the process exit code;
+    /// <paramref name="time"/> measures how long that takes. Any null falls back to the production
+    /// behavior, which for <paramref name="locateBundled"/> is "none".
     /// </summary>
     public EvergreenBootstrapper(
         Func<string?>? locateBundled = null,
         Func<CancellationToken, Task<string?>>? download = null,
         IBootstrapperSignatureVerifier? verifier = null,
-        Func<string, CancellationToken, Task<int>>? runInstaller = null)
+        Func<string, CancellationToken, Task<int>>? runInstaller = null,
+        TimeProvider? time = null)
     {
         // Production has no stub beside the exe to find (review F5).
         _locateBundled = locateBundled ?? (() => null);
         _download = download ?? DownloadAsync;
         _verifier = verifier ?? new AuthenticodeSignatureVerifier();
         _runInstaller = runInstaller ?? RunInstallerAsync;
+        _time = time ?? TimeProvider.System;
     }
 
     public async Task<bool> InstallAsync(CancellationToken cancellationToken)
@@ -289,7 +318,10 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
         var bootstrapperPath = _locateBundled();
         if (bootstrapperPath is null || !await IsTrustedAsync(bootstrapperPath, cancellationToken).ConfigureAwait(false))
         {
-            bootstrapperPath = await _download(cancellationToken).ConfigureAwait(false);
+            // Off the calling thread for the same reason as the signature check: the request starts with Windows
+            // looking for a proxy, which can take seconds too.
+            bootstrapperPath = await Task.Run(() => _download(cancellationToken), cancellationToken)
+                .ConfigureAwait(false);
             if (bootstrapperPath is null)
             {
                 // Nothing to run: a recoverable failure, surfaced as a retry by the caller.
@@ -304,7 +336,13 @@ public sealed class EvergreenBootstrapper : IWebView2Bootstrapper
             }
         }
 
-        var exitCode = await _runInstaller(bootstrapperPath, cancellationToken).ConfigureAwait(false);
+        // Every later sign-in joins an install that still runs, so one that hangs would keep Retry and the
+        // link to Microsoft away until the app is started again. The installer is given up on and not ended,
+        // because on a slow line it can still be downloading. Retry then looks for the runtime first, and
+        // starts another installer beside this one only when it is not there yet.
+        var exitCode = await _runInstaller(bootstrapperPath, cancellationToken)
+            .WaitAsync(InstallerDeadline, _time, cancellationToken)
+            .ConfigureAwait(false);
         return exitCode == 0;
     }
 

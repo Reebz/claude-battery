@@ -34,10 +34,14 @@ public class IconRenderTests
         yield return ("battery-44-19", new TrayRenderState.Battery(Snapshot(44, 19)));
         yield return ("battery-10-5", new TrayRenderState.Battery(Snapshot(10, 5)));
         yield return ("battery-0-0", new TrayRenderState.Battery(Snapshot(0, 0)));
+        foreach (int weekly in new[] { 100, 40, 19, 5, 0 })
+        {
+            yield return ($"weekly-only-{weekly}", new TrayRenderState.Battery(WeeklyOnly(weekly)));
+        }
+        yield return ("nolimits", new TrayRenderState.NoPlanLimits());
         yield return ("unauthenticated", new TrayRenderState.Unauthenticated());
         yield return ("authfailed", new TrayRenderState.AuthFailed());
         yield return ("statuserror", new TrayRenderState.StatusError());
-        yield return ("statusstale", new TrayRenderState.StatusStale());
         yield return ("statusloading", new TrayRenderState.StatusLoading());
     }
 
@@ -71,6 +75,9 @@ public class IconRenderTests
             WeeklyRemaining = weekly,
             SessionResetDate = sessionReset
         };
+
+    /// <summary>A reading of an account without a 5-hour limit.</summary>
+    private static UsageSnapshot WeeklyOnly(double weekly) => Snapshot(100, weekly) with { HasSessionLimit = false };
 
     // --- Color thresholds: <20 red, <45 orange, else green (clamped 0-100) ---
 
@@ -213,13 +220,11 @@ public class IconRenderTests
         using Bitmap? unauth = renderer.Render(new TrayRenderState.Unauthenticated(), ThemeBucket.Dark, "");
         using Bitmap? authFailed = renderer.Render(new TrayRenderState.AuthFailed(), ThemeBucket.Dark, "");
         using Bitmap? error = renderer.Render(new TrayRenderState.StatusError(), ThemeBucket.Light, "");
-        using Bitmap? stale = renderer.Render(new TrayRenderState.StatusStale(), ThemeBucket.Light, "");
         using Bitmap? loading = renderer.Render(new TrayRenderState.StatusLoading(), ThemeBucket.Dark, "");
 
         Assert.NotNull(unauth);
         Assert.NotNull(authFailed);
         Assert.NotNull(error);
-        Assert.NotNull(stale);
         Assert.NotNull(loading);
     }
 
@@ -236,7 +241,6 @@ public class IconRenderTests
             new TrayRenderState.Unauthenticated(),
             new TrayRenderState.AuthFailed(),
             new TrayRenderState.StatusError(),
-            new TrayRenderState.StatusStale(),
             new TrayRenderState.StatusLoading(),
         };
 
@@ -576,7 +580,7 @@ public class IconRenderTests
     {
         // Every status state used to draw the same two faint rings, so an expired session gave no
         // cue in the tray. They now carry the Mac's glyphs: "!" faded for auth failed and error,
-        // "..." faded for stale, "..." solid for loading, none for signed out.
+        // "..." for loading, none for signed out.
         string Hash(TrayRenderState state)
         {
             using var renderer = new DualArcGaugeRenderer(); // fresh: the signature cache must not suppress
@@ -588,7 +592,6 @@ public class IconRenderTests
         string unauth = Hash(new TrayRenderState.Unauthenticated());
         string authFailed = Hash(new TrayRenderState.AuthFailed());
         string error = Hash(new TrayRenderState.StatusError());
-        string stale = Hash(new TrayRenderState.StatusStale());
         string loading = Hash(new TrayRenderState.StatusLoading());
 
         // The ones that need the user's attention differ from the ones that do not.
@@ -597,11 +600,7 @@ public class IconRenderTests
         Assert.NotEqual(unauth, error);
         Assert.NotEqual(loading, error);
 
-        // Stale and loading differ from each other and from signed out.
-        Assert.NotEqual(stale, loading);
-        Assert.NotEqual(unauth, stale);
         Assert.NotEqual(unauth, loading);
-        Assert.NotEqual(stale, authFailed);
     }
 
     [Theory]
@@ -639,6 +638,218 @@ public class IconRenderTests
             Assert.Null(renderer.Render(state, ThemeBucket.Dark, "31m"));
             Assert.Equal(1, renderer.SuppressedCount);
         }
+    }
+
+    // --- Only the limits Claude reports, and red when one is used up ---
+    // Only Windows CI can draw these pictures, so each message says what was found in them.
+
+    [Theory]
+    [MemberData(nameof(BothStylesBySize))]
+    public void NothingLeft_IsRed_AndAnIconWithoutAReadingNeverIs(TrayIconStyle style, int size)
+    {
+        // An empty side has no fill to turn red, so its outline or ring does. In the arcs style a
+        // used-up week was the same picture as signed out.
+        string[] empty = { "battery-0-0", "weekly-only-0" };
+        string[] neutral =
+        {
+            "unauthenticated", "authfailed", "statuserror", "statusloading", "nolimits",
+            "battery-75-40", "weekly-only-40",
+        };
+
+        foreach (ThemeBucket theme in new[] { ThemeBucket.Light, ThemeBucket.Dark })
+        {
+            foreach (string name in empty.Concat(neutral))
+            {
+                using Bitmap bitmap = Draw(style, StateNamed(name), theme, size);
+                bool expected = empty.Contains(name);
+                Assert.True(
+                    Pixels(bitmap).Any(p => IsRed(p.Color)) == expected,
+                    $"{style}, {size} px, {theme} taskbar: {name} should {(expected ? "" : "not ")}hold red. "
+                        + $"Found {Describe(bitmap)}.");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(24)]
+    [InlineData(32)]
+    public void StackedBars_WithoutAFiveHourLimit_DrawsOneBarInTheMiddle(int size)
+    {
+        // Halfway across the cell, a full bar is one unbroken run of painted rows.
+        List<(int First, int Last)> Bars(UsageSnapshot usage)
+        {
+            using Bitmap bitmap = Draw(TrayIconStyle.StackedBars, new TrayRenderState.Battery(usage), ThemeBucket.Dark, size);
+            var bars = new List<(int First, int Last)>();
+            foreach (int y in Pixels(bitmap).Where(p => p.X == size / 2 && p.Color.A > 0).Select(p => p.Y))
+            {
+                if (bars.Count > 0 && bars[^1].Last == y - 1)
+                {
+                    bars[^1] = (bars[^1].First, y);
+                }
+                else
+                {
+                    bars.Add((y, y));
+                }
+            }
+            return bars;
+        }
+
+        var both = Bars(Snapshot(100, 100));
+        var alone = Bars(WeeklyOnly(100));
+        string found = $"{size} px: rows {string.Join(", ", both)} with a session, {string.Join(", ", alone)} without";
+
+        Assert.True(both.Count == 2 && alone.Count == 1, "expected two bars, then one. " + found);
+        Assert.True(
+            alone[0].Last - alone[0].First == both[1].Last - both[1].First,
+            "the week should keep the height of its bar. " + found);
+        // Half a pixel, because GDI+ draws everything that much low.
+        Assert.True(
+            Math.Abs((alone[0].First + alone[0].Last) / 2.0 - (size - 1) / 2.0) <= 0.5,
+            "the bar should be in the middle. " + found);
+    }
+
+    [Theory]
+    [InlineData(16)]
+    [InlineData(24)]
+    [InlineData(32)]
+    public void DualArcGauge_WithoutAFiveHourLimit_LeavesTheInnerRingOut(int size)
+    {
+        // Everything up to the middle of where the inner ring goes, which the outer one never reaches.
+        int PaintedInside(Bitmap bitmap) => Pixels(bitmap).Count(p =>
+            p.Color.A > 0 && Math.Sqrt(Math.Pow(p.X - size / 2, 2) + Math.Pow(p.Y - size / 2, 2)) <= size * 5 / 20.0);
+
+        using Bitmap both = Draw(
+            TrayIconStyle.DualArcGauge, new TrayRenderState.Battery(Snapshot(100, 100)), ThemeBucket.Dark, size);
+        using Bitmap alone = Draw(
+            TrayIconStyle.DualArcGauge, new TrayRenderState.Battery(WeeklyOnly(100)), ThemeBucket.Dark, size);
+        Color onOuter = alone.GetPixel(size / 2, size / 2 - (int)Math.Round(size * 8 / 20.0));
+        string found = $"{size} px: {PaintedInside(both)} painted inside with a session, {PaintedInside(alone)} without, "
+            + $"outer ring opacity {onOuter.A}. Without it: {Describe(alone)}";
+
+        Assert.True(PaintedInside(both) > 0, "the session ring is not where this test looks for it. " + found);
+        Assert.True(PaintedInside(alone) == 0, "something is drawn where the session ring was. " + found);
+        Assert.True(onOuter.A > 127, "the weekly ring is missing. " + found);
+    }
+
+    [Theory]
+    [MemberData(nameof(BothStylesBySize))]
+    public void NoLimits_CanBeToldFromTheOtherIcons(TrayIconStyle style, int size)
+    {
+        foreach (ThemeBucket theme in new[] { ThemeBucket.Light, ThemeBucket.Dark })
+        {
+            using Bitmap noLimits = Draw(style, new TrayRenderState.NoPlanLimits(), theme, size);
+            using Bitmap signedOut = Draw(style, new TrayRenderState.Unauthenticated(), theme, size);
+
+            // The "-": a solid block in the middle, twice as wide as high at least. As text it was three
+            // faint pixels in a 16 px cell.
+            Color ink = theme == ThemeBucket.Dark ? Color.White : Color.Black;
+            var dash = Pixels(noLimits).Zip(Pixels(signedOut))
+                .Where(p => p.First.Color != p.Second.Color).Select(p => p.First).ToList();
+            Assert.True(dash.Count > 0, $"{style}, {size} px, {theme} taskbar: nothing tells it from signed out.");
+            int left = dash.Min(p => p.X), right = dash.Max(p => p.X), top = dash.Min(p => p.Y), bottom = dash.Max(p => p.Y);
+            int width = right - left + 1, height = bottom - top + 1;
+            string found = $"{style}, {size} px, {theme} taskbar: {dash.Count} pixels in columns {left}-{right} and rows "
+                + $"{top}-{bottom}, faintest {dash.Min(p => p.Color.A)}.";
+            Assert.True(
+                dash.Count == width * height && dash.All(p => p.Color.ToArgb() == ink.ToArgb()),
+                "the dash should be one solid block in the colour of the icon. " + found);
+            Assert.True(
+                width >= size * 5 / 16 && width <= size / 2 && height >= size / 8 && width >= 2 * height,
+                "the dash is too small to read, or not a dash. " + found);
+            Assert.True(
+                Math.Abs(left + right - (size - 1)) <= 2 && Math.Abs(top + bottom - (size - 1)) <= 2,
+                "the dash should be in the middle. " + found);
+
+            foreach (string other in new[] { "unauthenticated", "statusloading", "authfailed", "weekly-only-0" })
+            {
+                using Bitmap bitmap = Draw(style, StateNamed(other), theme, size);
+                int different = Pixels(noLimits).Zip(Pixels(bitmap))
+                    .Count(p => Math.Abs(p.First.Color.A - p.Second.Color.A) > 60 || IsRed(p.Second.Color));
+                Assert.True(
+                    different >= 8,
+                    $"{style}, {size} px, {theme} taskbar: only {different} pixels differ clearly from {other}. "
+                        + $"No limits: {Describe(noLimits)}. {other}: {Describe(bitmap)}.");
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(BothStylesBySize))]
+    public void AFailure_ShowsAMarkThatCanBeRead(TrayIconStyle style, int size)
+    {
+        foreach (ThemeBucket theme in new[] { ThemeBucket.Light, ThemeBucket.Dark })
+        {
+            foreach (string failure in new[] { "authfailed", "statuserror" })
+            {
+                using Bitmap bitmap = Draw(style, StateNamed(failure), theme, size);
+
+                // The "!": in the two middle columns, a stem, a gap and a dot, in the full colour. As text at
+                // half strength it was a grey line one pixel wide.
+                int ink = (theme == ThemeBucket.Dark ? Color.White : Color.Black).ToArgb();
+                var rows = Enumerable.Range(0, size)
+                    .Where(y => bitmap.GetPixel(size / 2 - 1, y).ToArgb() == ink && bitmap.GetPixel(size / 2, y).ToArgb() == ink)
+                    .ToList();
+                string found = $"{style}, {size} px, {theme} taskbar, {failure}: full colour in rows {string.Join(' ', rows)}.";
+                Assert.True(rows.Count >= size / 4, "the mark is too small to read. " + found);
+
+                var gaps = rows.Zip(rows.Skip(1)).Where(p => p.Second > p.First + 1).ToList();
+                Assert.True(gaps.Count == 1, "the mark should be a stem and a dot. " + found);
+                int stem = gaps[0].First - rows[0] + 1, dot = rows[^1] - gaps[0].Second + 1;
+                Assert.True(stem >= 2 * dot, "the dot should be under the stem, and smaller. " + found);
+                Assert.True(Math.Abs(rows[0] + rows[^1] - (size - 1)) <= 2, "the mark should be in the middle. " + found);
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(BothStyles))]
+    public void LosingTheFiveHourLimit_RedrawsTheIcon_EvenWithEqualNumbers(TrayIconStyle style)
+    {
+        using var renderer = TrayIconStyles.Create(style);
+        using Bitmap? pro = renderer.Render(new TrayRenderState.Battery(Snapshot(100, 60)), ThemeBucket.Dark, "");
+        using Bitmap? ultra = renderer.Render(new TrayRenderState.Battery(WeeklyOnly(60)), ThemeBucket.Dark, "");
+
+        Assert.NotNull(pro);
+        Assert.NotNull(ultra);
+        Assert.NotEqual(PixelHash(pro!), PixelHash(ultra!));
+        Assert.Null(renderer.Render(new TrayRenderState.Battery(WeeklyOnly(60)), ThemeBucket.Dark, ""));
+    }
+
+    private static Bitmap Draw(TrayIconStyle style, TrayRenderState state, ThemeBucket theme, int size)
+    {
+        using var renderer = TrayIconStyles.Create(style); // fresh: the signature cache must not suppress
+        Bitmap? bitmap = renderer.Render(state, theme, "", size);
+        Assert.NotNull(bitmap);
+        return bitmap!;
+    }
+
+    private static IEnumerable<(int X, int Y, Color Color)> Pixels(Bitmap bitmap)
+    {
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            for (int x = 0; x < bitmap.Width; x++)
+            {
+                yield return (x, y, bitmap.GetPixel(x, y));
+            }
+        }
+    }
+
+    /// <summary>Red at any opacity. Everything else in an icon is white, black or grey.</summary>
+    private static bool IsRed(Color px) => px.A > 0 && px.R > 128 && px.G < 96 && px.B < 96;
+
+    /// <summary>What is in a picture, for the message of a test that failed.</summary>
+    private static string Describe(Bitmap bitmap)
+    {
+        var painted = Pixels(bitmap).Where(p => p.Color.A > 0).ToList();
+        if (painted.Count == 0)
+        {
+            return "an empty picture";
+        }
+
+        return $"{painted.Count} painted pixels in columns {painted.Min(p => p.X)}-{painted.Max(p => p.X)} and rows "
+            + $"{painted.Min(p => p.Y)}-{painted.Max(p => p.Y)}, {painted.Count(p => IsRed(p.Color))} of them red, "
+            + $"highest opacity {painted.Max(p => p.Color.A)}";
     }
 
     // --- Choosing a style (R39) ---

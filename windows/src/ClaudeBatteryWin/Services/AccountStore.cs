@@ -6,6 +6,29 @@ using ClaudeBatteryWin.Models;
 
 namespace ClaudeBatteryWin.Services;
 
+/// <summary>What <see cref="AccountStore.UpsertAccount"/> did with a sign-in.</summary>
+/// <param name="EntryId">The entry that holds the session now. Empty when nothing was written.</param>
+public readonly record struct UpsertResult(UpsertOutcome Outcome, Guid EntryId = default);
+
+/// <summary>See <see cref="UpsertResult"/>.</summary>
+public enum UpsertOutcome
+{
+    /// This person had no entry for the organization and has one now.
+    Added,
+
+    /// The entry this person already had holds the new session.
+    Updated,
+
+    /// A new entry would exceed <see cref="AccountStore.MaxAccounts"/>. Nothing was written.
+    LimitReached,
+
+    /// It is not known whose entry this would change: nobody was named and several people are stored in
+    /// the organization, or claude.ai did not say whose the entry there is
+    /// (<see cref="EntryOwnerCheck"/>). Nothing was written, because it could end somebody else's
+    /// session here.
+    CannotChoose,
+}
+
 /// <summary>
 /// Multi-account state, the Windows port of the Mac <c>AccountStore</c>
 /// (Services/AccountStore.swift) plus the cookie-jar priming the Mac kept in
@@ -13,7 +36,8 @@ namespace ClaudeBatteryWin.Services;
 ///
 /// Responsibilities:
 /// <list type="bullet">
-/// <item>Hold up to <see cref="MaxAccounts"/> accounts with organization-id uniqueness on add.</item>
+/// <item>Hold up to <see cref="MaxAccounts"/> accounts, one for each person in each organization
+/// (<see cref="AccountOwner"/>).</item>
 /// <item>Encrypt each account's secrets through <see cref="SecretStore"/> (DPAPI); persist the
 /// non-secret metadata as plaintext JSON.</item>
 /// <item>Own the account-activation boundary: clear the prior account's <c>.claude.ai</c> cookies
@@ -25,10 +49,11 @@ namespace ClaudeBatteryWin.Services;
 /// </list>
 ///
 /// <para>
-/// <b>Re-auth updates in place.</b> Adding an account whose org id already exists is NOT a
-/// rejection: it updates that account's session (sessionKey + cookie header) in place. The Mac's
+/// <b>Re-auth updates in place.</b> Adding an account a person already has in an organization is NOT
+/// a rejection: it updates that account's session (sessionKey + cookie header) in place. The Mac's
 /// <c>addAccount</c> rejected a duplicate org id outright, which permanently locked a user out of
-/// re-login for an org they already had. <see cref="UpsertAccount"/> is the corrected path.
+/// re-login for an org they already had. <see cref="UpsertAccount"/> is the corrected path. A
+/// different person in the same organization gets an account of their own (issue #64).
 /// </para>
 ///
 /// <para>
@@ -90,6 +115,9 @@ public sealed class AccountStore
     /// in-flight request, re-read <see cref="CurrentGeneration"/>, and restart (or stop, when
     /// <see cref="ActiveAccount"/> is null). This is the Windows analog of the Mac calling
     /// <c>ClaudeAPI.activateCookies</c> then letting the next poll pick up the new jar.
+    ///
+    /// The jar still holds the cookies from before (<see cref="ChangeSession"/>). So a handler stops the poll
+    /// at once and starts the next one later, as the app does through its dispatcher.
     /// </summary>
     public event Action? ActiveAccountChanged;
 
@@ -130,6 +158,21 @@ public sealed class AccountStore
     /// </summary>
     public static CookieContainer CreateCookieJar() => new() { PerDomainCapacity = CookieJarPerDomainCapacity };
 
+    /// <summary>
+    /// A jar that holds one session and nothing else, for a question about that session alone. Filled
+    /// the way <see cref="ActivateCookies"/> fills the shared one.
+    /// </summary>
+    public static CookieContainer CreateCookieJar(string sessionKey, string? cookieHeader)
+    {
+        var jar = CreateCookieJar();
+        InjectCookies(jar, CookieHeaderFor(sessionKey, cookieHeader));
+        return jar;
+    }
+
+    /// <summary>What a session sends: every cookie captured with it, or its key alone when none was.</summary>
+    internal static string CookieHeaderFor(string sessionKey, string? cookieHeader) =>
+        string.IsNullOrEmpty(cookieHeader) ? $"sessionKey={sessionKey}" : cookieHeader;
+
     // MARK: - Observable state
 
     public IReadOnlyList<Account> Accounts => _accounts;
@@ -162,35 +205,43 @@ public sealed class AccountStore
     // MARK: - Mutations
 
     /// <summary>
-    /// Add a new account or, when its organization id already exists, update that existing account's
-    /// session in place. Returns false only when a genuinely new account would exceed
-    /// <see cref="MaxAccounts"/>; an in-place update of an existing org always succeeds (it does not
-    /// consume a slot). This is the corrected Mac <c>addAccount</c> + re-auth path: the Mac rejected
-    /// a duplicate org, locking out re-login.
+    /// Add a new account or, when this person already has one in the organization, update that
+    /// account's session in place (<see cref="AccountOwner.FindEntry"/>). Only a genuinely new account
+    /// can exceed <see cref="MaxAccounts"/>; an in-place update does not consume a slot. This is the
+    /// corrected Mac <c>addAccount</c> + re-auth path: the Mac rejected a duplicate org, locking out
+    /// re-login.
     /// </summary>
-    /// <returns>
-    /// <c>true</c> when the account was added or an existing org was updated; <c>false</c> when a
-    /// new account was rejected for hitting the account limit.
-    /// </returns>
+    /// <param name="account">
+    /// The account as it was just signed in to. Its <see cref="Account.Email"/> says who signed in: the
+    /// address <c>GET /api/account</c> gave, or an "Account N" label when nobody was named. Never the
+    /// organization's own address, which would read as one more person.
+    /// </param>
     /// <exception cref="AccountPersistenceException">
     /// The secret blob could not be written. The secret is saved BEFORE the in-memory list is
     /// touched, so on this exception nothing changed: no phantom account, no activation, no jar
     /// re-prime, no generation bump. Callers surface a "could not save sign-in data" message; the
-    /// <c>false</c> return stays reserved for the account limit so the two cannot be confused.
+    /// outcomes that write nothing are separate, so they cannot be confused with it.
     /// </exception>
-    public bool UpsertAccount(Account account)
+    public UpsertResult UpsertAccount(Account account)
     {
-        var existingIndex = _accounts.FindIndex(a => a.OrganizationId == account.OrganizationId);
-        if (existingIndex >= 0)
+        var existing = AccountOwner.FindEntry(
+            _accounts, account.OrganizationId, AccountOwner.PersonOn(account), out var cannotChoose);
+        if (cannotChoose)
         {
-            // Re-auth to an org we already track: update the session in place, preserving the
+            DebugLog("Cannot save the sign-in - nobody was named and the organization has several accounts");
+            return new UpsertResult(UpsertOutcome.CannotChoose);
+        }
+
+        if (existing is not null)
+        {
+            // Re-auth to an account we already track: update the session in place, preserving the
             // existing id, nickname, threshold, and added date. Only the credentials are refreshed.
-            var existing = _accounts[existingIndex];
+            var existingIndex = _accounts.IndexOf(existing);
             var updated = existing with
             {
-                // A later sign-in never renames a row that already has a real address (R21). Two
-                // logins can share an organization, and the row belongs to whoever added it first;
-                // only the app's own "Account N" placeholders get replaced.
+                // A later sign-in never renames a row that already has a real address (R21): it is
+                // either the same address, or nobody was named this time. Only the app's own
+                // "Account N" placeholders get replaced.
                 Email = AuthManager.IsPlaceholderEmail(existing.Email) && !AuthManager.IsPlaceholderEmail(account.Email)
                     ? account.Email
                     : existing.Email,
@@ -220,34 +271,27 @@ public sealed class AccountStore
             // account (and its still-valid jar) exactly as it was.
             SaveSecret(updated);
             _accounts[existingIndex] = updated;
+            if (AccountOwner.PersonOn(account) is not null)
+            {
+                SupersedeLockedEntries(existingIndex);
+            }
             PersistMetadata();
 
             // If the re-authed account is the active one, re-prime the jar with the fresh cookies
             // and bump the generation so any in-flight poll on stale cookies is discarded.
             if (_activeAccountId == updated.Id)
             {
-                ActivateCookies(updated);
-                BumpGenerationAndNotify();
+                ChangeSession(updated);
             }
 
-            DebugLog($"Updated existing org account in place: {updated.Id:N}");
-            return true;
+            DebugLog($"Updated existing account in place: {updated.Id:N}");
+            return new UpsertResult(UpsertOutcome.Updated, updated.Id);
         }
 
         if (_accounts.Count >= MaxAccounts)
         {
             DebugLog($"Cannot add account - limit of {MaxAccounts} reached");
-            return false;
-        }
-
-        // A deferred (unreadable-at-launch) entry for the same org is superseded by this fresh
-        // sign-in. Its plan and its measurement are carried onto the survivor first: a locked
-        // accounts.json at launch followed by a re-sign-in would otherwise throw away weeks of
-        // accumulated measurement for no reason the user could see.
-        var superseded = _deferredMetadata.Where(a => a.OrganizationId == account.OrganizationId).ToList();
-        foreach (var stale in superseded)
-        {
-            account = CarryPlanFields(from: stale, onto: account);
+            return new UpsertResult(UpsertOutcome.LimitReached);
         }
 
         // Write-then-commit: persist the secret first so a save failure never leaves a phantom
@@ -255,13 +299,7 @@ public sealed class AccountStore
         // re-auth branch and failing the same way).
         SaveSecret(account);
         _accounts.Add(account);
-
-        foreach (var stale in superseded)
-        {
-            _deferredMetadata.Remove(stale);
-            _secretStore.Delete(stale.Id);
-        }
-
+        SupersedeLockedEntries(_accounts.Count - 1);
         PersistMetadata();
 
         // First account becomes active (mirrors the Mac: accounts.count == 1 → switchTo).
@@ -271,7 +309,7 @@ public sealed class AccountStore
         }
 
         DebugLog($"Added account: {account.Id:N}");
-        return true;
+        return new UpsertResult(UpsertOutcome.Added, account.Id);
     }
 
     /// <summary>
@@ -294,18 +332,7 @@ public sealed class AccountStore
         if (wasActive)
         {
             _activeAccountId = _accounts.Count > 0 ? _accounts[0].Id : (Guid?)null;
-            if (ActiveAccount is { } newActive)
-            {
-                ActivateCookies(newActive);
-            }
-            else
-            {
-                ClearClaudeCookies();
-            }
-
-            // Either way the active session changed: bump so a late poll from the removed account is
-            // discarded, and notify so the poller restarts (or stops, when no account remains).
-            BumpGenerationAndNotify();
+            ChangeSession(ActiveAccount);
         }
 
         PersistMetadata();
@@ -327,8 +354,7 @@ public sealed class AccountStore
 
         _activeAccountId = id;
         PersistMetadata();
-        ActivateCookies(account);
-        BumpGenerationAndNotify();
+        ChangeSession(account);
         DebugLog($"Switched to account {id:N}");
     }
 
@@ -376,8 +402,7 @@ public sealed class AccountStore
 
         if (_activeAccountId == id)
         {
-            ActivateCookies(updated);
-            BumpGenerationAndNotify();
+            ChangeSession(updated);
         }
     }
 
@@ -387,6 +412,7 @@ public sealed class AccountStore
     /// name from this response's entry for it (R9, R20), and a real address in place of an "Account N"
     /// placeholder (R21). The one repair write shared by the sign-in window's repair-all and sibling
     /// paths and the manual paste's; the callers differ only in the cookie header and UA they pass.
+    /// Which accounts may be written is for <see cref="EntryOwnerCheck.EntriesToRepair"/> to say.
     /// </summary>
     /// <param name="orgs">The organizations response; the account's own entry is looked up by id.</param>
     /// <param name="userAgent">
@@ -406,6 +432,13 @@ public sealed class AccountStore
             UpdateOrganizationName(account.Id, org.DisplayName);
         }
         AuthManager.RepairPlaceholderEmail(this, account, resolvedEmail);
+
+        var index = _accounts.FindIndex(a => a.Id == account.Id);
+        if (index >= 0 && resolvedEmail is not null)
+        {
+            SupersedeLockedEntries(index);
+            PersistMetadata();
+        }
     }
 
     /// <summary>
@@ -420,6 +453,9 @@ public sealed class AccountStore
     /// Pairs are split on a bare semicolon, since a semicolon with no trailing space is valid and
     /// must not swallow the pair after it, and a value containing "=" is never re-split. A header
     /// with no session key at all gets one appended.
+    ///
+    /// <c>sessionKeyV2</c> and <c>sessionKeyV3</c> hold the old key too, so they are dropped. Kept,
+    /// they would ask claude.ai for the old session beside the new one.
     /// </summary>
     internal static string HeaderReplacingSessionKey(string header, string sessionKey)
     {
@@ -428,7 +464,9 @@ public sealed class AccountStore
         var pairs = header
             .Split(';')
             .Select(p => p.Trim())
-            .Where(p => p.Length > 0)
+            .Where(p => p.Length > 0
+                && !p.StartsWith("sessionKeyV2=", StringComparison.Ordinal)
+                && !p.StartsWith("sessionKeyV3=", StringComparison.Ordinal))
             .ToList();
 
         var replaced = false;
@@ -466,6 +504,79 @@ public sealed class AccountStore
 
         _accounts[index] = _accounts[index] with { Email = email };
         PersistMetadata();
+    }
+
+    /// <summary>
+    /// Writes the address claude.ai gave for a session on the entries that hold it, whatever the label
+    /// said before. An entry that was given another session since claude.ai was asked no longer holds
+    /// this one, so a late answer cannot rename it.
+    ///
+    /// A person has one entry for each organization. When they have one there already, it takes over the
+    /// session just checked and the duplicate is removed. An earlier beta could leave somebody else's
+    /// session on that one (issue #64), and it would be lost, so while that is not ruled out both stay as
+    /// they are. This is decided for each entry, and those in other organizations do not wait for it.
+    ///
+    /// For the same reason an entry that could not be read at launch is left alone, even when it has this
+    /// address too. Nobody can say whose session it holds before the next start. When the whole list could
+    /// not be read, no address is written until it can be: one that is here by then counts as a sign-in of
+    /// that person, and their entry in the list is dropped for it.
+    ///
+    /// A nickname the user gave while the entry showed another person's address goes with that address. It
+    /// was meant for that person, and a list shows the nickname instead of the address.
+    /// </summary>
+    /// <param name="mayReplace">Whether this stored session is known to be that person's own, or to have
+    /// ended (<see cref="AccountOwner.MayReplace"/>).</param>
+    /// <returns>True when an entry was changed. One that stayed as it is may then have its turn.</returns>
+    /// <exception cref="AccountPersistenceException">The session could not be saved on the entry that
+    /// takes it over. Both entries are as they were.</exception>
+    public bool NameSessionOwner(string sessionKey, string email, Func<string, bool> mayReplace)
+    {
+        bool IsMisnamed(Account a) =>
+            a.SessionKey == sessionKey && AccountOwner.Compare(a, email) != OwnerMatch.Same;
+
+        // Only when there is something to write: a try to read a locked file takes 0.2 seconds, on the thread
+        // of the windows.
+        if (_metadataUnreadable && _accounts.Any(IsMisnamed))
+        {
+            PersistMetadata(); // reads the list, unless it is still locked
+            if (_metadataUnreadable)
+            {
+                return false;
+            }
+        }
+
+        var changed = false;
+        var misnamed = _accounts.Where(IsMisnamed).ToList();
+        foreach (var entry in misnamed)
+        {
+            var nickname = AccountOwner.PersonOn(entry) is null ? entry.Nickname : null;
+            var own = _accounts.FirstOrDefault(a => a.OrganizationId == entry.OrganizationId
+                && AccountOwner.Compare(a, email) == OwnerMatch.Same);
+            if (own is null)
+            {
+                _accounts[_accounts.IndexOf(entry)] = entry with { Email = email, Nickname = nickname };
+                PersistMetadata();
+                changed = true;
+                continue;
+            }
+
+            if (!mayReplace(own.SessionKey))
+            {
+                continue;
+            }
+
+            UpdateSession(own.Id, entry.SessionKey, entry.AllCookieHeader, entry.UserAgent);
+            var index = _accounts.FindIndex(a => a.Id == own.Id);
+            _accounts[index] = CarryOver(from: entry with { Nickname = nickname }, onto: _accounts[index]);
+            if (_activeAccountId == entry.Id)
+            {
+                SwitchTo(own.Id); // the user stays on this account, not on the first one in the list
+            }
+            RemoveAccount(entry.Id);
+            changed = true;
+        }
+
+        return changed;
     }
 
     /// <summary>
@@ -572,12 +683,46 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Moves the plan fields and the ratio measurement off an entry that is about to be dropped, onto
+    /// Drops the entries that could not be read at launch and that a sign-in this session has replaced:
+    /// the same person in the same organization, both named. What they held moves onto the new entry
+    /// first, or a file that was locked for a moment would cost the user a nickname, an alert level and
+    /// weeks of measurement for no reason they could see.
+    ///
+    /// Without a name on both sides the locked entry stays, with its secret file, as an account of its
+    /// own. It may be somebody else's, and nothing here can ask claude.ai whose it is. The name has to come
+    /// from the sign-in: when nobody was named, the address on the entry it went on is only what was there.
+    /// </summary>
+    private void SupersedeLockedEntries(int index)
+    {
+        var superseded = _deferredMetadata.Where(locked =>
+            locked.OrganizationId == _accounts[index].OrganizationId
+            && AccountOwner.Compare(_accounts[index], AccountOwner.PersonOn(locked)) == OwnerMatch.Same).ToList();
+
+        foreach (var locked in superseded)
+        {
+            _accounts[index] = CarryOver(from: locked, onto: _accounts[index]);
+            _deferredMetadata.Remove(locked);
+            _secretStore.Delete(locked.Id);
+            DebugLog($"Dropped superseded entry {locked.Id:N} - its account was signed into again this session");
+        }
+    }
+
+    /// <summary>
+    /// Moves what the user set and what the app learned off an entry that is about to be dropped, onto
     /// the record that survives it. Only fills what the survivor is missing, so a value the current
     /// session just learned is never overwritten by an older one.
     /// </summary>
-    private static Account CarryPlanFields(Account from, Account onto) => onto with
+    private static Account CarryOver(Account from, Account onto) => onto with
     {
+        Nickname = onto.Nickname ?? from.Nickname,
+        // Every new entry starts at the default, so any other value was chosen for it.
+        NotificationThreshold = onto.NotificationThreshold == Account.DefaultNotificationThreshold
+            ? from.NotificationThreshold
+            : onto.NotificationThreshold,
+        // An alert that already went out must not go out again.
+        DidNotifyBelowThreshold = onto.DidNotifyBelowThreshold || from.DidNotifyBelowThreshold,
+        // A paste knows no User-Agent, and the next launch polls with the stored one.
+        UserAgent = onto.UserAgent ?? from.UserAgent,
         OrganizationName = onto.OrganizationName ?? from.OrganizationName,
         RateLimitTier = onto.RateLimitTier ?? from.RateLimitTier,
         Capabilities = onto.Capabilities ?? from.Capabilities,
@@ -632,48 +777,20 @@ public sealed class AccountStore
 
     // MARK: - Generation
 
-    private void BumpGenerationAndNotify()
+    /// <summary>
+    /// Opens another session, or none. The order matters. The new generation discards what a poll that is
+    /// still running finds out, and the event stops that poll. Only then is the jar filled. The cookies of an
+    /// answer go into it too, a new session key among them, and an answer that came after the jar was filled
+    /// would put the session from before back. One whose cookies are being stored at this very moment still
+    /// can, because it no longer notices that its poll was stopped.
+    /// </summary>
+    private void ChangeSession(Account? account)
     {
         _generation++;
         ActiveAccountChanged?.Invoke();
-    }
-
-    // MARK: - Cookie jar management (ported from Mac ClaudeAPI)
-
-    /// <summary>
-    /// Prime the shared jar with a captured credential set BEFORE any account exists, so the U7
-    /// org-discovery request carries the full captured cookie set (including HttpOnly <c>__cf_bm</c>),
-    /// not <c>sessionKey</c> alone. This is the Windows analog of the Mac
-    /// <c>ClaudeAPI.activateCookies(sessionKey:cookieHeader:)</c> the auth flow calls right after
-    /// capture: clear every claude.ai cookie first, then inject from <paramref name="cookieHeader"/>,
-    /// falling back to <c>sessionKey=&lt;value&gt;</c> when no header was captured. No account or
-    /// generation state is touched - only the jar.
-    /// </summary>
-    public void PrimeCookies(string sessionKey, string? cookieHeader)
-    {
-        ClearClaudeCookies();
-        if (!string.IsNullOrEmpty(cookieHeader))
+        if (account is not null)
         {
-            InjectCookies(cookieHeader!);
-        }
-        else
-        {
-            InjectCookies($"sessionKey={sessionKey}");
-        }
-    }
-
-    /// <summary>
-    /// Re-prime the shared jar from the CURRENT active account, or clear all claude.ai cookies when
-    /// there is none. Used to undo a transient <see cref="PrimeCookies"/> done for an operation that
-    /// then failed - e.g. manual sign-in primes the pasted credential for org discovery, and on a
-    /// failed discovery the healthy active account's cookies must be restored rather than left
-    /// clobbered by the (possibly invalid) pasted credential.
-    /// </summary>
-    public void RestoreActiveCookies()
-    {
-        if (ActiveAccount is { } active)
-        {
-            ActivateCookies(active);
+            ActivateCookies(account);
         }
         else
         {
@@ -681,30 +798,29 @@ public sealed class AccountStore
         }
     }
 
+    // MARK: - Cookie jar management (ported from Mac ClaudeAPI)
+
     /// <summary>
     /// Replace any claude.ai cookies in the shared jar with the given account's captured set.
     /// Called at every account-becomes-active moment (load, switch, re-auth). Mirrors the Mac
-    /// <c>ClaudeAPI.activateCookies</c>: clear first, then inject from <see cref="Account.AllCookieHeader"/>,
-    /// falling back to <c>sessionKey=&lt;value&gt;</c> when no header was captured.
+    /// <c>ClaudeAPI.activateCookies</c>: clear first, then inject what the session sends
+    /// (<see cref="CookieHeaderFor"/>).
+    ///
+    /// A sign-in that is still being checked never fills this jar. The active account's newest cookies are
+    /// only here, so putting its stored ones back afterwards would lose them.
     /// </summary>
     private void ActivateCookies(Account account)
     {
         ClearClaudeCookies();
-        if (!string.IsNullOrEmpty(account.AllCookieHeader))
-        {
-            InjectCookies(account.AllCookieHeader!);
-        }
-        else
-        {
-            InjectCookies($"sessionKey={account.SessionKey}");
-        }
+        InjectCookies(_cookieJar, CookieHeaderFor(account.SessionKey, account.AllCookieHeader));
     }
 
     /// <summary>
     /// Restore-only variant of <see cref="ActivateCookies"/>, called SOLELY by <see cref="Load"/>: it
-    /// primes the active account's captured set but DROPS a stored <c>__cf_bm</c> at injection time so
+    /// primes the active account's captured set but DROPS a stored <c>__cf_bm</c>
+    /// (<see cref="CookiesAsARestartSendsThem"/>) so
     /// Cloudflare re-issues a fresh one on the first cold-start exchange (the persisted token is
-    /// commonly past its ~30-min TTL). A sibling method - not a shared flag threaded through the five
+    /// commonly past its ~30-min TTL). A sibling method - not a shared flag threaded through the
     /// full-set <see cref="ActivateCookies"/> callers - so a future edit cannot silently start
     /// dropping <c>__cf_bm</c> on a switch/re-auth (KTD5). <see cref="Account.AllCookieHeader"/> stays
     /// stored verbatim; the drop happens only here, at injection.
@@ -712,15 +828,18 @@ public sealed class AccountStore
     private void ActivateCookiesForRestore(Account account)
     {
         ClearClaudeCookies();
-        if (!string.IsNullOrEmpty(account.AllCookieHeader))
-        {
-            InjectCookies(account.AllCookieHeader!, skipCfBm: true);
-        }
-        else
-        {
-            InjectCookies($"sessionKey={account.SessionKey}");
-        }
+        InjectCookies(_cookieJar, CookieHeaderFor(account.SessionKey, CookiesAsARestartSendsThem(account)));
     }
+
+    /// <summary>
+    /// An entry's own cookies as a restart sends them, also for a question about its session: without
+    /// <c>__cf_bm</c>, which lives for about half an hour and which Cloudflare replaces. Null when only its
+    /// session key is known.
+    /// </summary>
+    internal static string? CookiesAsARestartSendsThem(Account entry) =>
+        entry.AllCookieHeader is { } header
+            ? string.Join(";", header.Split(';').Where(pair => pair.Split('=', 2)[0].Trim() != "__cf_bm"))
+            : null;
 
     /// <summary>
     /// Remove every claude.ai-scoped cookie from the shared jar. <see cref="CookieContainer"/> has no
@@ -742,13 +861,13 @@ public sealed class AccountStore
     }
 
     /// <summary>
-    /// Parse a <c>"name1=value1; name2=value2"</c> cookie header and add each pair to the shared jar
+    /// Parse a <c>"name1=value1; name2=value2"</c> cookie header and add each pair to a jar
     /// scoped to <c>.claude.ai</c>. Ported verbatim from the Mac <c>injectCookies</c>:
     /// split on <c>";"</c> (not <c>"; "</c> - a bare semicolon is valid per RFC 6265 and must not
     /// drop later cookies), trim, split on the first <c>"="</c> only, and skip a pair whose name or
     /// value is empty.
     /// </summary>
-    private void InjectCookies(string headerString, bool skipCfBm = false)
+    private static void InjectCookies(CookieContainer jar, string headerString)
     {
         foreach (var rawPair in headerString.Split(';'))
         {
@@ -772,18 +891,9 @@ public sealed class AccountStore
                 continue;
             }
 
-            // Cold-start restore drops a stored __cf_bm so Cloudflare issues a FRESH one on the first
-            // exchange (the persisted token is commonly past its ~30-min TTL). Exact-match only, never
-            // a suffix/contains (mirrors the ClearClaudeCookies discipline at :391). Restore-only:
-            // every other caller leaves skipCfBm=false and keeps injecting the full set (KTD5/U5).
-            if (skipCfBm && name == "__cf_bm")
-            {
-                continue;
-            }
-
             try
             {
-                _cookieJar.Add(new Cookie(name, value, "/", ".claude.ai")
+                jar.Add(new Cookie(name, value, "/", ".claude.ai")
                 {
                     Secure = true,
                 });
@@ -968,9 +1078,8 @@ public sealed class AccountStore
     /// session does not know about into <see cref="_deferredMetadata"/>, so the write carries it and
     /// the next launch restores it. An on-disk entry is only ever deferred, never promoted to
     /// <see cref="_accounts"/>: no secret was loaded for it, the same rule <see cref="Load"/> applies
-    /// to an Unreadable blob. An entry whose org was signed into again this session is superseded
-    /// (the fresh sign-in already holds that org) and its orphaned blob is deleted, exactly as
-    /// <see cref="UpsertAccount"/> does for a stale deferred entry.
+    /// to an Unreadable blob. An entry the same person signed into again this session is superseded
+    /// (<see cref="SupersedeLockedEntries"/>), exactly as <see cref="UpsertAccount"/> does.
     /// </summary>
     /// <returns>
     /// <c>true</c> when the caller may write: the on-disk entries were merged, the file is gone, or
@@ -1007,21 +1116,14 @@ public sealed class AccountStore
                 continue;
             }
 
-            var survivorIndex = _accounts.FindIndex(a => a.OrganizationId == entry.OrganizationId);
-            if (survivorIndex >= 0)
-            {
-                // Signed into this org again under a fresh id this session: the on-disk entry is
-                // superseded, and carrying it would load two accounts for one org next launch. Its
-                // plan and measurement move onto the survivor first, so the relaunch does not cost
-                // the account everything it had learned about its own conversion.
-                _accounts[survivorIndex] = CarryPlanFields(from: entry, onto: _accounts[survivorIndex]);
-                _secretStore.Delete(entry.Id);
-                DebugLog($"Dropped superseded on-disk entry {entry.Id:N} - its org was signed into again this session");
-                continue;
-            }
-
             _deferredMetadata.Add(entry);
             DebugLog($"Adopted on-disk account {entry.Id:N} as deferred - metadata was unreadable at launch");
+        }
+
+        // Everything in the list was signed into this session, because the launch read nothing.
+        for (var index = 0; index < _accounts.Count; index++)
+        {
+            SupersedeLockedEntries(index);
         }
 
         return true;

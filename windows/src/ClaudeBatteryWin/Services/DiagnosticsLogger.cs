@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -121,6 +122,15 @@ public sealed class DiagnosticsLogger : IDiagnosticsLogger, IDisposable
             WriteLineLocked(line);
         }
     }
+
+    /// <summary>
+    /// What a record says about an exception: what kind it is, as in "NameResolutionError". Never its
+    /// message, which can quote a path, an address or the name of a company's proxy.
+    /// </summary>
+    internal static string NameOf(Exception error) =>
+        error is HttpRequestException { HttpRequestError: not HttpRequestError.Unknown } request
+            ? request.HttpRequestError.ToString()
+            : error.GetType().Name;
 
     public void Flush()
     {

@@ -9,12 +9,15 @@ namespace ClaudeBatteryWin.Icons;
 /// square cell size). The <see cref="Battery"/> branch's usage participates through the
 /// rounded session/weekly percents, not the whole snapshot, so failure-count churn or a
 /// sub-percent drift that does not move the fill by a whole percent cannot force a re-render.
+/// An account without a 5-hour limit has no session side, so its key differs even when the
+/// numbers are equal.
 /// The countdown string is NOT a key: the square icon draws no countdown cell, so a per-minute
 /// tick on any branch (battery included) must be suppressed.
 /// </summary>
 internal readonly struct RenderSignature : IEquatable<RenderSignature>
 {
-    // 0 unauth, 1 authFailed, 2 statusError, 3 statusStale, 4 statusLoading, 5 battery.
+    private const int NoSessionSide = -1;
+
     private readonly int _branch;
     private readonly int _sessionPercent;
     private readonly int _weeklyPercent;
@@ -37,11 +40,11 @@ internal readonly struct RenderSignature : IEquatable<RenderSignature>
             TrayRenderState.Unauthenticated => new RenderSignature(0, 0, 0, theme, size),
             TrayRenderState.AuthFailed => new RenderSignature(1, 0, 0, theme, size),
             TrayRenderState.StatusError => new RenderSignature(2, 0, 0, theme, size),
-            TrayRenderState.StatusStale => new RenderSignature(3, 0, 0, theme, size),
             TrayRenderState.StatusLoading => new RenderSignature(4, 0, 0, theme, size),
+            TrayRenderState.NoPlanLimits => new RenderSignature(6, 0, 0, theme, size),
             TrayRenderState.Battery battery => new RenderSignature(
                 5,
-                (int)battery.Reading.SessionDisplayRemaining,
+                battery.Usage.HasSessionLimit ? (int)battery.Reading.SessionDisplayRemaining : NoSessionSide,
                 (int)battery.Usage.WeeklyRemaining,
                 theme,
                 size),

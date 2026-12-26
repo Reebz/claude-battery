@@ -66,7 +66,7 @@ public sealed class AuthManagerTests : IDisposable
         Assert.Equal(LoginStateKind.Idle, manager.LoginState.Kind);
 
         // First navigation: no session cookie yet (still on the login page).
-        web.RaiseNavigationCompleted(new[] { Cookie("__cf_bm", "cf"), }, ua: "UA/Test");
+        web.RaiseNavigationCompleted(new[] { Cookie("__cf_bm", "cf"), });
         Assert.False(manager.HasCapturedSession);
 
         // SPA route change after auth: the HttpOnly sessionKey now appears. HistoryChanged is the
@@ -176,11 +176,11 @@ public sealed class AuthManagerTests : IDisposable
         Assert.NotNull(first);
 
         // Each navigation re-arms: a fresh timeout task supersedes the prior one (which is cancelled).
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "UA/Test");
+        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
         var second = manager.LastTimeoutTask;
         Assert.NotSame(first, second);
 
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "UA/Test");
+        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>());
         var third = manager.LastTimeoutTask;
         Assert.NotSame(second, third);
     }
@@ -306,21 +306,6 @@ public sealed class AuthManagerTests : IDisposable
         Assert.False(AuthManager.ShouldAllow("https://evil-claude.ai/"));
     }
 
-    [Fact]
-    public void ExtractEmail_PrefersFirstNonEmptyOrgEmail_SharedByBothPaths()
-    {
-        // R9: the WebView and manual-paste paths share AuthManager.ExtractEmail (no duplicate). It
-        // returns the first non-empty org email, or null when none carries one.
-        Assert.Equal("b@x.com", AuthManager.ExtractEmail(new[]
-        {
-            Org("org-1", email: null),
-            Org("org-2", email: "b@x.com"),
-            Org("org-3", email: "c@x.com"),
-        }));
-        Assert.Null(AuthManager.ExtractEmail(new[] { Org("o1", email: null), Org("o2", email: "") }));
-        Assert.Null(AuthManager.ExtractEmail(Array.Empty<Organization>()));
-    }
-
     // ---- localized Google accounts host match parity (U7 / R13) --------------------------------
 
     [Fact]
@@ -340,33 +325,15 @@ public sealed class AuthManagerTests : IDisposable
     // ---- UA capture ----------------------------------------------------------------------------
 
     [Fact]
-    public void UserAgent_CapturedOnceAfterFirstNavigationCompleted()
-    {
-        var (manager, web, _, _, _) = NewManager();
-        manager.PresentLogin();
-        Assert.Null(manager.CapturedUserAgent);
-
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "Mozilla/5.0 Edge/Test");
-        Assert.Equal("Mozilla/5.0 Edge/Test", manager.CapturedUserAgent);
-
-        // A later navigation with a different UA does not overwrite the first captured one.
-        web.RaiseNavigationCompleted(Array.Empty<CapturedCookie>(), ua: "Mozilla/5.0 Other");
-        Assert.Equal("Mozilla/5.0 Edge/Test", manager.CapturedUserAgent);
-    }
-
-    [Fact]
     public async Task UserAgent_CapturedAtLogin_IsPersistedOnTheAccount()
     {
-        // R1 capture->persist: the session UA captured at NavigationCompleted must ride through
-        // UpsertAccount onto the stored account, so a later cold start can seed the poll transport
-        // with it (U1/U2). CapturedUserAgent is set ONLY by NavigationCompleted - a cookies-only
-        // capture never sets a UA - so seed it via a navigation first, THEN drive discovery via the
-        // SPA history-changed sessionKey (the nav-then-history idiom).
+        // The window's own UA must ride through UpsertAccount onto the stored account, so a later cold
+        // start can seed the poll transport with it.
         var api = new FakeClaudeApi { Orgs = new[] { Org("org-1") } };
         var (manager, web, _, _, store) = NewManager(api);
         manager.PresentLogin();
 
-        web.RaiseNavigationCompleted(new[] { Cookie("__cf_bm", "cf") }, ua: "UA/Test");
+        web.UserAgent = "UA/Test";
         web.RaiseHistoryChanged(new[] { Cookie("sessionKey", "sk-live"), Cookie("__cf_bm", "cf") });
         await manager.LastDiscoveryTask!;
 
@@ -419,9 +386,27 @@ public sealed class AuthManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task ABrowserThatStopsBehindACard_LeavesTheReasonUp_AndTryAgainOpensANewWindow()
+    {
+        var web = new FakeLoginWebView();
+        var factory = new FakeLoginWebViewFactory(web);
+        var api = new FakeClaudeApi { OrganizationsThrows = new ClaudeAuthException(403, AuthFailureKind.RegionUnavailable) };
+        var manager = new AuthManager(api, NewStore(), factory, new FakeOrgPicker());
+        manager.PresentLogin();
+        web.RaiseCookiesObserved(new[] { Cookie("sessionKey", "sk") });
+        await manager.LastDiscoveryTask!;
+
+        web.RaiseInitFailed("The sign-in browser stopped working. Please try again.");
+
+        Assert.Equal(LoginState.ErrorWith(AuthManager.RegionUnavailableMessage), manager.LoginState);
+        manager.RetryLogin();
+        Assert.Equal(2, factory.CreateCount);
+    }
+
+    [Fact]
     public void RetryLogin_WithNoLiveWindow_RePresents_InsteadOfSilentNoOp()
     {
-        // "Try again" can arrive with no window alive (the user closed it: OnWindowClosed runs the
+        // "Try again" can arrive with no window alive (the user closed it: AbandonSignIn runs the
         // teardown). The old `_loginWebView?.Navigate` was a silent no-op; retry must re-present.
         var web = new FakeLoginWebView();
         var factory = new FakeLoginWebViewFactory(web);
@@ -540,8 +525,7 @@ public sealed class AuthManagerTests : IDisposable
             IsHttpOnly = isHttpOnly,
         };
 
-    internal static Organization Org(string uuid, string? name = null, string? email = null) =>
-        new() { Uuid = uuid, Name = name, EmailAddress = email };
+    internal static Organization Org(string uuid, string? name = null) => new() { Uuid = uuid, Name = name };
 }
 
 // ================================================================================================
@@ -557,8 +541,12 @@ internal sealed class FakeLoginWebView : ILoginWebView
     public bool PollingStarted { get; private set; }
     public string? LastNavigatedUrl { get; private set; }
 
+    /// The browser is up from the start, and with it its own name.
+    public string? UserAgent { get; set; } = SignInRig.WindowUserAgent;
+
     public event Func<string, bool>? NavigationStarting;
     public event Action<NavigationCompletedInfo>? NavigationCompleted;
+    public event Action<string, int>? PageLoadFailed;
     public event Action<IReadOnlyList<CapturedCookie>>? HistoryChanged;
     public event Action<IReadOnlyList<CapturedCookie>>? CookiesObserved;
     public event Func<string, NewWindowDecision>? NewWindowRequested;
@@ -575,6 +563,12 @@ internal sealed class FakeLoginWebView : ILoginWebView
     {
         add => NavigationCompleted += value;
         remove => NavigationCompleted -= value;
+    }
+
+    event Action<string, int> ILoginWebView.PageLoadFailed
+    {
+        add => PageLoadFailed += value;
+        remove => PageLoadFailed -= value;
     }
 
     event Action<IReadOnlyList<CapturedCookie>> ILoginWebView.HistoryChanged
@@ -613,7 +607,50 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public void Focus() => FocusCount++;
 
-    public void Navigate(string url) => LastNavigatedUrl = url;
+    /// The cookies in the window's own browser profile.
+    public List<CapturedCookie> Profile { get; } = new();
+
+    /// The names of the cookies the last page load went out with.
+    public string[] CookiesSentWithNavigation { get; private set; } = Array.Empty<string>();
+
+    /// How many pages the window was told to open.
+    public int NavigationCount { get; private set; }
+
+    /// The browser process has ended. Its own event, <see cref="RaiseInitFailed"/>, comes later.
+    public bool BrowserHasEnded { get; set; }
+
+    public void Navigate(string url)
+    {
+        if (BrowserHasEnded)
+        {
+            throw new InvalidOperationException();
+        }
+
+        NavigationCount++;
+        LastNavigatedUrl = url;
+        CookiesSentWithNavigation = Profile.Select(c => c.Name).ToArray();
+    }
+
+    /// How long the browser takes to delete cookies. None unless a test says so.
+    public Task Deleting { get; set; } = Task.CompletedTask;
+
+    /// The browser is told to delete cookies and still has them afterwards.
+    public bool KeepsItsCookies { get; set; }
+
+    public async Task<IReadOnlyCollection<string>?> DeleteClaudeCookiesAsync(
+        IReadOnlyCollection<string> names, CancellationToken cancellationToken)
+    {
+        await Task.WhenAny(Deleting, Task.Delay(Timeout.Infinite, cancellationToken));
+        if (BrowserHasEnded)
+        {
+            return null;
+        }
+        if (!KeepsItsCookies && !cancellationToken.IsCancellationRequested)
+        {
+            Profile.RemoveAll(c => names.Contains(c.Name));
+        }
+        return Profile.Select(c => c.Name).Where(names.Contains).ToArray();
+    }
 
     /// True once a blocked popup navigation retired the popup.
     public bool PopupClosed { get; private set; }
@@ -622,16 +659,28 @@ internal sealed class FakeLoginWebView : ILoginWebView
 
     public void StartCookiePolling() => PollingStarted = true;
 
-    public void Dispose() => Disposed = true;
+    /// The browser and its profile end with the window. A test has only this one object, so the next window
+    /// starts here with new ones.
+    public void Dispose()
+    {
+        Disposed = true;
+        Profile.Clear();
+        BrowserHasEnded = false;
+    }
 
     public bool RaiseNavigationStarting(string url) => NavigationStarting!.Invoke(url);
 
-    public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, string? ua) =>
-        NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, UserAgent = ua });
+    public void RaiseNavigationCompleted(IReadOnlyList<CapturedCookie> cookies, bool pageLoaded = true) =>
+        NavigationCompleted?.Invoke(new NavigationCompletedInfo { Cookies = cookies, PageLoaded = pageLoaded });
+
+    public void RaisePageLoadFailed(string error, int status = 0) => PageLoadFailed?.Invoke(error, status);
 
     public void RaiseHistoryChanged(IReadOnlyList<CapturedCookie> cookies) => HistoryChanged?.Invoke(cookies);
 
     public void RaiseCookiesObserved(IReadOnlyList<CapturedCookie> cookies) => CookiesObserved?.Invoke(cookies);
+
+    /// The next look at the profile. The real window takes one five times a second.
+    public void CheckCookies() => RaiseCookiesObserved(Profile.ToArray());
 
     public NewWindowDecision RaiseNewWindowRequested(string url) => NewWindowRequested!.Invoke(url);
 
@@ -668,14 +717,26 @@ internal sealed class FakeOrgPicker : IOrgPicker
     public TaskCompletionSource<Organization?>? Gate { get; set; }
 
     public bool WasAsked { get; private set; }
+
+    /// Completes once the picker is up. A sign-in does nothing more until it is answered.
+    public Task Asked => _asked.Task;
+
+    private readonly TaskCompletionSource _asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     public IReadOnlyList<Organization>? PresentedOrgs { get; private set; }
+
+    /// The organizations the picker was told to mark as already added.
+    public IReadOnlyCollection<string>? MarkedOrgIds { get; private set; }
 
     private TaskCompletionSource<Organization?>? _pending;
 
-    public Task<Organization?> PickAsync(IReadOnlyList<Organization> orgs, CancellationToken cancellationToken)
+    public Task<Organization?> PickAsync(
+        IReadOnlyList<Organization> orgs, IReadOnlyCollection<string> storedOrgIds, CancellationToken cancellationToken)
     {
         WasAsked = true;
+        _asked.TrySetResult();
         PresentedOrgs = orgs;
+        MarkedOrgIds = storedOrgIds;
 
         if (Gate is not null)
         {
@@ -704,7 +765,8 @@ internal sealed class FakeClaudeApi : IClaudeApi
 
     public bool LastOrganizationsCallSeen { get; private set; }
 
-    public async Task<IReadOnlyList<Organization>> GetOrganizationsAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<Organization>> GetOrganizationsAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
         LastOrganizationsCallSeen = true;
 
@@ -728,21 +790,29 @@ internal sealed class FakeClaudeApi : IClaudeApi
     public Task<Credits?> GetCreditsAsync(string organizationId, CancellationToken cancellationToken) =>
         Task.FromResult<Credits?>(null);
 
-    /// The address GET /api/account returns, or null when the endpoint gives nothing usable.
-    public string? AccountEmail { get; set; }
+    /// Who GET /api/account says is signing in. Refused unless a test says otherwise.
+    public SessionOwner Person { get; set; } = new(SessionOwnerKind.Refused);
 
-    /// When set, the account-email lookup throws it, the way a blocked or timed-out request would.
-    public Exception? AccountEmailThrows { get; set; }
+    public int PersonLookups { get; private set; }
 
-    public int AccountEmailCalls { get; private set; }
-
-    public Task<string?> GetAccountEmailAsync(CancellationToken cancellationToken)
+    public Task<SessionOwner> GetSessionOwnerAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, CancellationToken cancellationToken)
     {
-        AccountEmailCalls++;
-        if (AccountEmailThrows is not null)
-        {
-            throw AccountEmailThrows;
-        }
-        return Task.FromResult(AccountEmail);
+        PersonLookups++;
+        return Task.FromResult(Person);
+    }
+
+    /// Every stored session has ended, which is what lets a sign-in repair its entry. A test that holds
+    /// the answers back replaces this.
+    public Task<SessionOwner> StoredSession { get; set; } = Task.FromResult(new SessionOwner(SessionOwnerKind.Refused));
+
+    public List<string> StoredSessionsAsked { get; } = new();
+
+    public Task<SessionOwner> GetStoredSessionOwnerAsync(
+        string sessionKey, string? cookieHeader, string? userAgent, bool accountEndpointRefusesEveryone,
+        CancellationToken cancellationToken)
+    {
+        StoredSessionsAsked.Add(sessionKey);
+        return StoredSession;
     }
 }
