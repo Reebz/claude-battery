@@ -86,6 +86,18 @@ final class OrganizationTests: XCTestCase {
         XCTAssertEqual(orgs[1].capabilities, ["claude_pro", "chat"])
     }
 
+    // MARK: - API organizations have no usage to show
+
+    func testIsAPIOnly_needsAPIAndNoChat() {
+        XCTAssertTrue(Organization.isAPIOnly(["api"]))
+        XCTAssertTrue(Organization.isAPIOnly(["api", "api_individual"]))
+        XCTAssertTrue(Organization.isAPIOnly(["customer_terms:standard", "api"]))
+        XCTAssertFalse(Organization.isAPIOnly(["api", "chat"]))
+        XCTAssertFalse(Organization.isAPIOnly(["claude_max", "chat"]))
+        XCTAssertFalse(Organization.isAPIOnly([]), "no sign of an API organization")
+        XCTAssertFalse(Organization.isAPIOnly(nil), "an entry stored before the app kept this")
+    }
+
     // MARK: - sanitizedName (stored on Account for disambiguation, issue #32)
 
     func testSanitizedName_nilWhenNoName() {

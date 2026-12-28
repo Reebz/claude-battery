@@ -415,7 +415,8 @@ private struct ManualSignInSection: View {
                                                         viewedAccountRepaired: activeAccountRefreshed)
             pasted = ""
             orgChoices = []
-        case .invalidInput, .authFailed, .noOrganizations, .accountLimitReached, .connectionError, .entryNotChecked:
+        case .invalidInput, .authFailed, .regionUnavailable, .connectionBlocked, .noOrganizations,
+             .accountLimitReached, .connectionError, .entryNotChecked:
             statusIsError = true
             statusText = AuthManager.failureMessage(result)
         }

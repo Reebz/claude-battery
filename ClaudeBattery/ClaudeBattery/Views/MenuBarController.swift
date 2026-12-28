@@ -129,7 +129,7 @@ class MenuBarController: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] combined, pollError in
                 let (usage, _, activeId) = combined
-                self?.updateIcon(usage, isAuthenticated: activeId != nil, authFailed: pollError == .sessionExpired)
+                self?.updateIcon(usage, isAuthenticated: activeId != nil, pollError: pollError)
             }
             .store(in: &cancellables)
 
@@ -140,7 +140,7 @@ class MenuBarController: NSObject {
         iconStyleObservation = UserDefaults.standard.observe(\.iconStyle, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, authFailed: self.usageService.pollError == .sessionExpired)
+                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
             }
         }
 
@@ -151,7 +151,7 @@ class MenuBarController: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.syncCountdownTimer()
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, authFailed: self.usageService.pollError == .sessionExpired)
+                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
             }
         }
 
@@ -171,7 +171,7 @@ class MenuBarController: NSObject {
                 // The countdown cell is composed into button.image, so a normal updateIcon
                 // re-render (different isMenuBarDark -> different signature) repaints the cell in
                 // the new color too. No separate title-color refresh needed.
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, authFailed: self.usageService.pollError == .sessionExpired)
+                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
             }
         }
 
@@ -186,7 +186,7 @@ class MenuBarController: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastRenderedSignature = nil
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, authFailed: self.usageService.pollError == .sessionExpired)
+                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
             }
         }
 
@@ -196,7 +196,7 @@ class MenuBarController: NSObject {
         stalenessTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, authFailed: self.usageService.pollError == .sessionExpired)
+                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
             }
         }
         stalenessTimer?.tolerance = 30
@@ -371,7 +371,7 @@ class MenuBarController: NSObject {
 
     // MARK: - Icon Rendering
 
-    private func updateIcon(_ usage: UsageData?, isAuthenticated: Bool, authFailed: Bool = false) {
+    private func updateIcon(_ usage: UsageData?, isAuthenticated: Bool, pollError: UsagePollError? = nil) {
         // If the button has disappeared, invalidate the cache so a returning button
         // starts from a clean state rather than inheriting a suppressed signature.
         guard let button = statusItem.button else {
@@ -383,7 +383,7 @@ class MenuBarController: NSObject {
         let style = IconStyle(rawValue: iconStyleRaw) ?? .dualHorizontal
         let render = Self.renderState(
             isAuthenticated: isAuthenticated,
-            authFailed: authFailed,
+            pollError: pollError,
             usage: usage,
             consecutiveFailures: usageService.consecutiveFailures,
             isStale: usageService.isStale
@@ -572,7 +572,7 @@ class MenuBarController: NSObject {
             let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, authFailed: self.usageService.pollError == .sessionExpired)
+                    self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
                 }
             }
             timer.tolerance = 30
@@ -660,7 +660,7 @@ extension UserDefaults {
 /// do not trigger spurious re-renders.
 enum RenderState: Equatable {
     case unauthenticated
-    case authFailed        // "!" at alpha 0.5 — session expired
+    case authFailed        // "!" at alpha 0.5: a refusal only the user can clear
     case battery(UsageData)
     case statusError       // "!" at alpha 0.5
     case statusStale       // "..." at alpha 0.5
@@ -716,6 +716,19 @@ extension MenuBarController {
         if consecutiveFailures >= 10 { return .statusError }
         if consecutiveFailures >= 3 && isStale { return .statusStale }
         return .statusLoading
+    }
+
+    /// The same mapping from the reason the last poll failed. Only a refusal that needs the user draws
+    /// the mark of an expired session.
+    nonisolated static func renderState(
+        isAuthenticated: Bool,
+        pollError: UsagePollError?,
+        usage: UsageData?,
+        consecutiveFailures: Int,
+        isStale: Bool
+    ) -> RenderState {
+        renderState(isAuthenticated: isAuthenticated, authFailed: pollError?.needsUser ?? false, usage: usage,
+                    consecutiveFailures: consecutiveFailures, isStale: isStale)
     }
 
     /// Decide whether an `effectiveAppearance` KVO fire represents a real light/dark

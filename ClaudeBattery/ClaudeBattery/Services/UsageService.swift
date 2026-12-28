@@ -5,21 +5,33 @@ import os
 
 private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.claudebattery.app", category: "Usage")
 
-/// Why the usage poll is failing, for the failures that change what the user has to do. Network
+/// Why claude.ai refused a request, for the refusals that change what the user has to do. Network
 /// errors, 5xx and bad JSON are not here: they only feed `consecutiveFailures` and its backoff.
 /// The strings are what the popover shows for each case.
 enum UsagePollError: LocalizedError, Equatable {
-    /// 401, or a 403 that is not a region refusal (claude.ai's `account_session_invalid`). Polling
+    /// 401, or a 403 that is none of the others (claude.ai's `account_session_invalid`). Polling
     /// stops until the user signs in again.
     case sessionExpired
     /// 403 `region_unavailable`: claude.ai refuses the region, which here means the VPN dropped.
     /// Polling keeps going on the failure backoff and recovers on its own.
     case regionUnavailable
+    /// 403 that Cloudflare answered in claude.ai's place, usually for a VPN or a shared network. Polling
+    /// keeps going on the failure backoff.
+    case connectionBlocked
+    /// 403 for an API (Console) organization, which has no usage to show. Polling keeps going, but it
+    /// takes another sign-in or another account to see numbers.
+    case noPlanUsage
+    /// 404 `not_found_error`: the session works and does not have this organization any more. Polling
+    /// keeps going, in case the user is let back in.
+    case organizationNotVisible
 
     var errorDescription: String? {
         switch self {
         case .sessionExpired: "Session expired"
         case .regionUnavailable: "Claude isn't available in your region"
+        case .connectionBlocked: "Claude is blocking this connection"
+        case .noPlanUsage: "This organization has no plan usage"
+        case .organizationNotVisible: "This sign-in can no longer see this organization"
         }
     }
 
@@ -27,14 +39,32 @@ enum UsagePollError: LocalizedError, Equatable {
         switch self {
         case .sessionExpired: "Please sign in again to continue."
         case .regionUnavailable: "Check your VPN. Retrying automatically."
+        case .connectionBlocked: "This can happen on a VPN or shared network. Retrying automatically."
+        case .noPlanUsage: "It is an API organization. Sign in with your Pro or Max account, or remove this one in Settings."
+        case .organizationNotVisible: "Sign in again if you still belong to it, or remove this account in Settings."
         }
     }
 
-    /// The error a non-2xx usage answer means, or nil when it is an ordinary failure.
-    static func from(statusCode: Int, body: Data) -> UsagePollError? {
+    /// Whether the numbers come back only when the user does something. The menu bar icon shows "!" for
+    /// these. The others pass without the user, so the icon follows the failure count.
+    var needsUser: Bool {
+        switch self {
+        case .sessionExpired, .noPlanUsage, .organizationNotVisible: true
+        case .regionUnavailable, .connectionBlocked: false
+        }
+    }
+
+    /// The error a non-2xx answer means, or nil when it is an ordinary failure. The first match wins,
+    /// because a Cloudflare check and a region block come before claude.ai looks at the session.
+    /// `account` is the entry whose usage was asked for. Leave it out for a request that names no
+    /// organization: the answer is then not about one.
+    static func from(statusCode: Int, body: Data, isCloudflareBlock: Bool = false, usageOf account: Account? = nil) -> UsagePollError? {
         switch statusCode {
+        case 403 where isCloudflareBlock: .connectionBlocked
         case 403 where isRegionUnavailable(body): .regionUnavailable
+        case 403 where Organization.isAPIOnly(account?.capabilities): .noPlanUsage
         case 401, 403: .sessionExpired
+        case 404 where account != nil && isNotFound(body): .organizationNotVisible
         default: nil
         }
     }
@@ -47,6 +77,15 @@ enum UsagePollError: LocalizedError, Equatable {
         }
         return (try? JSONDecoder().decode(Body.self, from: data))?.error?.details?.error_code == "region_unavailable"
     }
+
+    /// True for claude.ai's `{"error":{"type":"not_found_error"}}` body.
+    private static func isNotFound(_ data: Data) -> Bool {
+        struct Body: Decodable {
+            struct Err: Decodable { let type: String? }
+            let error: Err?
+        }
+        return (try? JSONDecoder().decode(Body.self, from: data))?.error?.type == "not_found_error"
+    }
 }
 
 @MainActor
@@ -55,8 +94,8 @@ class UsageService: NSObject, ObservableObject {
     @Published var lastSuccessfulFetch: Date?
     @Published private(set) var consecutiveFailures: Int = 0
     /// Set by a failed poll whose reason the user can act on; cleared by a successful poll and by
-    /// an account switch. `.regionUnavailable` is also cleared by any other HTTP answer, so a VPN
-    /// that came back to a 500 stops blaming the VPN.
+    /// an account switch. Every reason but `.sessionExpired` is also cleared by any other HTTP answer,
+    /// so a VPN that came back to a 500 stops blaming the VPN.
     @Published private(set) var pollError: UsagePollError?
 
     private enum Constants {
@@ -267,29 +306,24 @@ class UsageService: NSObject, ObservableObject {
                 return
             }
 
-            // claude.ai answers 403 both for an expired session (`account_session_invalid`) and for
-            // a request from an unsupported region (`region_unavailable`, e.g. the VPN dropped).
-            // Only the first is a sign-out; the second backs off like any other failed poll.
-            let error = UsagePollError.from(statusCode: httpResponse.statusCode, body: data)
-            if pollError == .regionUnavailable, error != .regionUnavailable { pollError = nil }
+            // claude.ai answers 403 for an expired session (`account_session_invalid`) and for several
+            // things that are not one, e.g. a dropped VPN. Only the first is a sign-out; the others
+            // back off like any other failed poll.
+            let error = UsagePollError.from(statusCode: httpResponse.statusCode, body: data,
+                                            isCloudflareBlock: Self.isCloudflareBlock(httpResponse), usageOf: account)
+            // An expired session stays expired: the region block and the Cloudflare check come first
+            // on the server, so they say nothing about whether the session recovered.
+            if pollError != .sessionExpired, pollError != error { pollError = error }
 
-            if error == .regionUnavailable {
+            if let error {
                 consecutiveFailures += 1
-                // An expired session stays expired: the region check comes first on the server, so
-                // this answer says nothing about whether the session recovered.
-                if pollError == nil { pollError = .regionUnavailable }
-                logger.warning("Region unavailable (HTTP 403), backing off")
-                return
-            }
-
-            if error == .sessionExpired {
-                consecutiveFailures += 1
-                pollError = .sessionExpired
-                latestUsage = nil
+                // The numbers stay up through a refusal that says nothing about them. These two mean
+                // this sign-in can no longer read them.
+                if error == .sessionExpired || error == .organizationNotVisible { latestUsage = nil }
                 // Non-PII account id, not displayName (= email by default): os_log lines can be
                 // read off-device, so never emit an email here.
-                logger.warning("Auth failure (HTTP \(httpResponse.statusCode)) for \(account.id.uuidString)")
-                onAuthFailure?()
+                logger.warning("Usage refused (HTTP \(httpResponse.statusCode), \(String(describing: error))) for \(account.id.uuidString)")
+                if error == .sessionExpired { onAuthFailure?() }
                 return
             }
 

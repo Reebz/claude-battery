@@ -1131,6 +1131,26 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(choices.map(\.uuid), ["org-a", "org-b"])
     }
 
+    func testSelectOrg_leavesOutAPIOnlyOrganizations() {
+        func org(_ id: String, _ capabilities: [String]?) -> Organization {
+            Organization(uuid: id, name: nil, billingType: nil, emailAddress: nil, capabilities: capabilities)
+        }
+        let api = org("org-api", ["api"]), max = org("org-max", ["claude_max", "chat"]), team = org("org-team", ["chat", "api"])
+        guard case .single(let only) = AuthManager.selectOrg(orgs: [api, max], accounts: []) else {
+            return XCTFail("one organization has a plan, so there is nothing to choose")
+        }
+        XCTAssertEqual(only.uuid, "org-max")
+        guard case .needsChoice(let choices) = AuthManager.selectOrg(orgs: [api, max, team, org("org-old", nil)], accounts: []) else {
+            return XCTFail("several organizations with a plan are still a choice")
+        }
+        XCTAssertEqual(choices.map(\.uuid), ["org-max", "org-team", "org-old"])
+        let stored = ["org-api", "org-max", "org-team"].map { Account(email: "me@x.com", sessionKey: "sk", organizationId: $0) }
+        guard case .allAlreadyAdded(let added) = AuthManager.selectOrg(orgs: [api, max, team], accounts: stored) else {
+            return XCTFail("every organization is stored")
+        }
+        XCTAssertEqual(added.map(\.uuid), ["org-max", "org-team"])
+    }
+
     // MARK: - matchedAccounts (the set one sign-in repairs, R1/KTD1, issue #41)
     // The plural sibling of `matchedAccount`: that one picks the single entry the WebView path
     // switches to, this one names every stored entry the fresh credentials are good for. Pure, so
@@ -2975,6 +2995,149 @@ final class AuthManagerTests: XCTestCase {
                        "polling was suspended while the jar still held the old cookies, so the suspend came FIRST")
         XCTAssertEqual(jarSessionKey(), "sk-fresh",
                        "and the prime really did happen afterwards, so the assertion above is not vacuous")
+    }
+
+    // MARK: - A refusal that is not about the credentials, and API organizations
+
+    private static let regionRefusal = (status: 403, body: Data(#"{"type":"error","error":{"type":"permission_error","message":"Claude isn't available in your region.","details":{"error_code":"region_unavailable"}}}"#.utf8),
+                                        headers: [String: String]?.none, message: "Claude isn't available in your region. Check your VPN, then try again.")
+    private static let cloudflareRefusal = (status: 403, body: Data("<!DOCTYPE html><title>Just a moment...</title>".utf8),
+                                            headers: Optional(["cf-mitigated": "challenge", "Content-Type": "text/html; charset=UTF-8"]),
+                                            message: "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")
+
+    @MainActor
+    func testSignIn_regionBlockOrCloudflareCheck_isNamedAndLeavesTheActiveAccountsCookies() async {
+        for refusal in [Self.regionRefusal, Self.cloudflareRefusal] {
+            mockSession.responseStatusCode = refusal.status
+            mockSession.responseData = refusal.body
+            mockSession.responseHeaders = refusal.headers
+            for route in Route.allCases {
+                let auth = appStoring(("me@x.com", "org-old", "sk-old"))
+
+                let outcome = await signIn(auth, key: "sk-new", by: route)
+
+                XCTAssertEqual(outcome, .stopped(refusal.message), "\(route)")
+                XCTAssertEqual(jarSessionKey(), "sk-old", "\(route)")
+                XCTAssertEqual(rows(auth), ["me@x.com org-old sk-old"], "\(route)")
+            }
+        }
+    }
+
+    @MainActor
+    func testWindowSignIn_tryAgainAfterARegionBlockOrCloudflareCheck_reusesTheCapturedSession() async {
+        answer("sk-new", account: .email("me@x.com"))
+        for refusal in [Self.regionRefusal, Self.cloudflareRefusal] {
+            let auth = appStoring()
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let webView = LoadRecordingWebView(frame: .zero, configuration: config)
+            let cookies = config.websiteDataStore.httpCookieStore
+            await cookies.setCookie(makeCookie(value: "sk-new"))
+            auth.loginWebView = webView
+            mockSession.responseStatusCode = refusal.status
+            mockSession.responseData = refusal.body
+            mockSession.responseHeaders = refusal.headers
+            auth.captureSessionCookie(from: await cookies.allCookies())
+            await waitUntil { auth.loginState.isError }
+            XCTAssertEqual(auth.loginState, .error(refusal.message))
+
+            // The VPN is back. After Try Again the cookie timer reads the window's cookies again.
+            mockSession.responseStatusCode = 200
+            mockSession.responseData = orgList("org-new")
+            mockSession.responseHeaders = nil
+            auth.retryLogin()
+            auth.captureSessionCookie(from: await cookies.allCookies())
+
+            let finished = await waitUntil { !auth.accountStore.accounts.isEmpty }
+            XCTAssertTrue(finished, refusal.message)
+            XCTAssertEqual(rows(auth), ["me@x.com org-new sk-new"])
+        }
+    }
+
+    @MainActor
+    func testManualSignIn_bareKeyRefused_isToldTheRegionButStillAskedForTheFullHeaderByACloudflareCheck() async {
+        let auth = makeAuthManager()
+        mockSession.responseStatusCode = 403
+        mockSession.responseHeaders = Self.cloudflareRefusal.headers
+        mockSession.responseData = Self.cloudflareRefusal.body
+        let blocked = await auth.manualSignIn("sk-ant-bare-key")
+        XCTAssertEqual(blocked, .authFailed(suggestFullHeader: true), "the missing cookies are what Cloudflare stopped it for")
+
+        mockSession.responseHeaders = nil
+        mockSession.responseData = Self.regionRefusal.body
+        let region = await auth.manualSignIn("sk-ant-bare-key")
+        XCTAssertEqual(region, .regionUnavailable, "the full header would be refused in the same way")
+    }
+
+    @MainActor
+    func testSignIn_organizationsListAnswers404_isAConnectionError() async {
+        // "Not found" only means a lost organization where one organization was asked for.
+        mockSession.responseStatusCode = 404
+        mockSession.responseData = Data(#"{"type":"error","error":{"type":"not_found_error","message":"Not found"}}"#.utf8)
+        for route in Route.allCases {
+            let outcome = await signIn(appStoring(), key: "sk-new", by: route)
+            XCTAssertEqual(outcome, Self.connectionError, "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_onlyAPIOnlyOrganizations_saysSoAndStoresNothing() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-api-2","capabilities":["api","api_individual"]}]"#.utf8)
+        for route in Route.allCases {
+            let auth = appStoring()
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+            XCTAssertEqual(outcome, .stopped("No Claude organizations were found for this account. A Pro or Max plan may be required."), "\(route)")
+            XCTAssertEqual(rows(auth), [], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_planOrganizationBesideAnAPIOnlyOne_storesThePlanOneWithoutAPicker() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-max","capabilities":["claude_max","chat"]}]"#.utf8)
+        answer("sk-new", account: .email("me@x.com"))
+        for route in Route.allCases {
+            let auth = appStoring()
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@x.com org-max sk-new"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testWindowSignIn_activeEntryIsAPIOnly_endsOnAPlanOrganization() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-max","capabilities":["claude_max","chat"]},{"uuid":"org-pro","capabilities":["claude_pro","chat"]}]"#.utf8)
+        answer("sk-new", account: .email("me@x.com"))
+        let auth = appStoring(("me@x.com", "org-api", "sk-old"), ("me@x.com", "org-max", "sk-old"), ("me@x.com", "org-pro", "sk-old"))
+
+        let outcome = await signIn(auth, key: "sk-new", by: .window)
+
+        XCTAssertEqual(outcome, .done)
+        XCTAssertEqual(auth.accountStore.activeAccount?.organizationId, "org-max")
+        XCTAssertEqual(jarSessionKey(), "sk-new")
+        XCTAssertEqual(rows(auth), ["me@x.com org-api sk-new", "me@x.com org-max sk-new", "me@x.com org-pro sk-new"],
+                       "one sign-in repairs every entry this person has, the API one included")
+        XCTAssertEqual(auth.accountStore.accounts.first?.capabilities, ["api"], "so the next poll of that entry can say why it has no numbers")
+    }
+
+    @MainActor
+    func testSignIn_onePlanOrganizationBesideAStoredAPIOnlyOne_repairsBothEntries() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-max","capabilities":["claude_max","chat"]}]"#.utf8)
+        answer("sk-new", account: .email("me@x.com"))
+        for route in Route.allCases {
+            let auth = appStoring(("me@x.com", "org-api", "sk-old"), ("me@x.com", "org-max", "sk-old"))
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@x.com org-api sk-new", "me@x.com org-max sk-new"], "\(route)")
+            XCTAssertEqual(auth.accountStore.accounts.first?.capabilities, ["api"], "\(route)")
+            XCTAssertEqual(auth.accountStore.activeAccount?.organizationId, "org-max", "\(route)")
+            XCTAssertEqual(jarSessionKey(), "sk-new", "\(route)")
+        }
+
+        let auth = appStoring(("me@x.com", "org-api", "sk-old"), ("me@x.com", "org-max", "sk-old"))
+        guard case .success(_, let refreshed) = await auth.manualSignIn("sessionKey=sk-new; __cf_bm=cf-new") else {
+            return XCTFail("one organization has a plan, so there is nothing to choose")
+        }
+        XCTAssertEqual(refreshed, 2, "the paste box counts both")
     }
 
     // MARK: - Polling and account removal cannot disturb a sign-in in progress

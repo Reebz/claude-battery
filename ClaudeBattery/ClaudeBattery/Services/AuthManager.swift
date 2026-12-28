@@ -54,9 +54,13 @@ enum ManualSignInResult: Equatable {
     case alreadySignedInAllOrgs(refreshedCount: Int, activeAccountRefreshed: Bool)
     /// The paste did not contain a usable `sessionKey`.
     case invalidInput
-    /// 401/403 from claude.ai. `suggestFullHeader` is true when only a bare key was pasted,
+    /// claude.ai refused the session. `suggestFullHeader` is true when only a bare key was pasted,
     /// so the likely cause is a missing HttpOnly `__cf_bm` (Cloudflare block).
     case authFailed(suggestFullHeader: Bool)
+    /// claude.ai refused the request for the region, or Cloudflare stopped it. Neither says anything
+    /// about the pasted credentials.
+    case regionUnavailable
+    case connectionBlocked
     case noOrganizations
     case accountLimitReached
     case connectionError
@@ -910,7 +914,8 @@ class AuthManager: NSObject, ObservableObject {
     enum OrgSelection {
         case single(Organization)
         case needsChoice([Organization])
-        /// Every org on the account is already stored for this person: refresh, do not add.
+        /// Every org on the account that has a plan is already stored for this person: refresh, do not
+        /// add. Carries those orgs, one of which is the one to view.
         case allAlreadyAdded([Organization])
     }
 
@@ -918,7 +923,10 @@ class AuthManager: NSObject, ObservableObject {
     // unit-tested (and called from any context) directly.
     // "Stored" means stored for `person`, the address signing in: an org that only somebody else has
     // stored can still be added.
-    nonisolated static func selectOrg(orgs: [Organization], accounts: [Account], person: String? = nil) -> OrgSelection {
+    // API organizations are left out, because the app has nothing to show for them. Both callers have
+    // already stopped a sign-in that lists nothing else.
+    nonisolated static func selectOrg(orgs listed: [Organization], accounts: [Account], person: String? = nil) -> OrgSelection {
+        let orgs = listed.filter { !Organization.isAPIOnly($0.capabilities) }
         if orgs.count == 1 {
             return .single(orgs[0])
         }
@@ -1046,10 +1054,15 @@ class AuthManager: NSObject, ObservableObject {
         return .refused
     }
 
-    /// The Cloudflare check comes first: it is also a 403, and it says nothing about the session.
     private static func isSessionRefused(_ response: HTTPURLResponse, body: Data) -> Bool {
-        !UsageService.isCloudflareBlock(response)
-            && UsagePollError.from(statusCode: response.statusCode, body: body) == .sessionExpired
+        refusal(response, body: body) == .sessionExpired
+    }
+
+    /// Why claude.ai refused a sign-in's request, or nil when it did not refuse it. None of these
+    /// requests asks about one organization.
+    private static func refusal(_ response: HTTPURLResponse, body: Data) -> UsagePollError? {
+        UsagePollError.from(statusCode: response.statusCode, body: body,
+                            isCloudflareBlock: UsageService.isCloudflareBlock(response))
     }
 
     /// Why this sign-in must stop with nothing changed, or nil when it is settled for every listed
@@ -1102,6 +1115,10 @@ class AuthManager: NSObject, ObservableObject {
     /// The entry limit, as the sign-in window says it. The paste box is already in Settings.
     static let accountLimitMessage = "You can have up to \(AccountStore.maxAccounts) accounts. Remove one first in Settings, then try again."
 
+    /// The two refusals that say nothing about the credentials. Both routes use these texts.
+    static let regionUnavailableMessage = "Claude isn't available in your region. Check your VPN, then try again."
+    static let connectionBlockedMessage = "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again."
+
     /// What the paste box says when a sign-in failed, or nil for a result that is not a failure. Here
     /// and not in `SettingsView`, which no test can reach.
     static func failureMessage(_ result: ManualSignInResult) -> String? {
@@ -1114,6 +1131,10 @@ class AuthManager: NSObject, ObservableObject {
             return suggestFullHeader
                 ? "Couldn't verify. A bare sessionKey is usually blocked by Cloudflare, so paste the full Cookie header instead."
                 : "Couldn't verify those cookies. They may have expired. Sign in to claude.ai again and copy a fresh header."
+        case .regionUnavailable:
+            return regionUnavailableMessage
+        case .connectionBlocked:
+            return connectionBlockedMessage
         case .noOrganizations:
             return "No Claude organizations were found for this account. A Pro or Max plan may be required."
         case .accountLimitReached:
@@ -1330,12 +1351,16 @@ class AuthManager: NSObject, ObservableObject {
                 "path": "webview"
             ])
 
-            if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+            if let refusal = Self.refusal(httpResponse, body: data) {
                 #if DEBUG
                 let body = String(data: data, encoding: .utf8) ?? "(non-utf8)"
                 logger.warning("Auth failure during org discovery (HTTP \(httpResponse.statusCode)): \(body.prefix(500))")
                 #endif
-                handleOrgDiscoveryFailure("Sign-in failed. Please try again.")
+                switch refusal {
+                case .regionUnavailable: handleOrgDiscoveryFailure(Self.regionUnavailableMessage)
+                case .connectionBlocked: handleOrgDiscoveryFailure(Self.connectionBlockedMessage)
+                default: handleOrgDiscoveryFailure("Sign-in failed. Please try again.")
+                }
                 return
             }
 
@@ -1348,8 +1373,9 @@ class AuthManager: NSObject, ObservableObject {
 
             guard !Task.isCancelled else { return }
 
-            if orgs.isEmpty {
-                logger.info("No organizations found — user may not have Pro/Max subscription")
+            // Also true for an empty list.
+            if orgs.allSatisfy({ Organization.isAPIOnly($0.capabilities) }) {
+                logger.info("No organizations with a plan found, user may not have Pro/Max subscription")
                 handleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.")
                 return
             }
@@ -1392,7 +1418,7 @@ class AuthManager: NSObject, ObservableObject {
             switch Self.selectOrg(orgs: orgs, accounts: accountStore.accounts, person: resolvedEmail) {
             case .single(let org):
                 chosenOrg = org
-            case .allAlreadyAdded:
+            case .allAlreadyAdded(let planOrgs):
                 // Every org on this account is already stored. This is a foreground sign-in the
                 // user just completed, so refresh EVERY stored entry these credentials list, not
                 // only the one being viewed (R1, issue #41), and switch to the matched one (KTD-3
@@ -1404,7 +1430,9 @@ class AuthManager: NSObject, ObservableObject {
                 // active account when its org is listed, which is the active-preference rule issue
                 // #32 recorded as mandatory. Do NOT replace it with the loop's first entry: that is
                 // stored order, so it would switch to whichever org happens to sit first (KTD1).
-                guard let matched = matchedAccount(in: orgs, person: resolvedEmail) else {
+                // `planOrgs` and not `orgs`, or it would go back to an active API entry, which has no
+                // numbers to show.
+                guard let matched = matchedAccount(in: planOrgs, person: resolvedEmail) else {
                     handleOrgDiscoveryFailure(Self.accountLimitMessage)
                     return
                 }
@@ -1517,8 +1545,8 @@ class AuthManager: NSObject, ObservableObject {
         // The same credentials that repair (or add) the chosen org are good for every OTHER stored
         // org they enumerate, so repair those in the same sign-in instead of making the user sign in
         // again per org (R1, R2, issue #41). The chosen org is skipped because the route calling this
-        // has already written it. On the single-org route this is a no-op by construction: `orgs`
-        // holds one entry and it is the chosen one.
+        // has already written it. On the single-org route the only possible siblings are API entries,
+        // which `selectOrg` leaves out of the choice.
         //
         // Called ONLY from the two success routes below, never before the limit-reached exit (KTD3):
         // picking an un-stored org while at the entry limit must report the limit having rewritten
@@ -1906,16 +1934,21 @@ class AuthManager: NSObject, ObservableObject {
                 "path": "manual"
             ])
 
-            if http.statusCode == 401 || http.statusCode == 403 {
-                // 403 with only a bare key is most often a Cloudflare block (missing HttpOnly
-                // `__cf_bm`) — steer the user to paste the full header. Pattern #5: the server is
-                // authoritative; we do not guess validity client-side.
+            if let refusal = Self.refusal(http, body: data) {
                 restoreActiveJar()
-                return .authFailed(suggestFullHeader: cookieHeader == nil)
+                switch refusal {
+                case .regionUnavailable: return .regionUnavailable
+                case .connectionBlocked where cookieHeader != nil: return .connectionBlocked
+                // 403 with only a bare key is most often a Cloudflare block (missing HttpOnly
+                // `__cf_bm`), so steer the user to paste the full header. Pattern #5: the server is
+                // authoritative; we do not guess validity client-side.
+                default: return .authFailed(suggestFullHeader: cookieHeader == nil)
+                }
             }
 
             let orgs = try JSONDecoder().decode([Organization].self, from: data)
-            guard !orgs.isEmpty else {
+            // Also true for an empty list.
+            guard !orgs.allSatisfy({ Organization.isAPIOnly($0.capabilities) }) else {
                 restoreActiveJar()
                 return .noOrganizations
             }
@@ -1948,13 +1981,13 @@ class AuthManager: NSObject, ObservableObject {
                 // credentials list, not only the one being viewed (R1, issue #41): before this, a
                 // user with two orgs on one email had to switch org in Settings and paste the same
                 // credentials a second time. Early-return here so this bypasses the trailing
-                // `if case .success = result {} else { restoreActiveJar() }` guard below - Branch A
+                // `guard case .success` below, which restores the jar on its way out - Branch A
                 // must NOT restore, or it would undo the refresh it just primed into the jar.
                 let toRefresh = storedEntries(in: orgs, person: email)
                 guard !toRefresh.isEmpty else {
-                    // Unreachable by construction: `.allAlreadyAdded` is returned only when every
-                    // org in `orgs` is already stored, and `orgs` is non-empty by the check above,
-                    // so at least one stored entry always matches. Kept as a defensive exit instead
+                    // Unreachable by construction: `.allAlreadyAdded` is returned only when every org
+                    // with a plan is already stored, and there is one by the check above, so at least
+                    // one stored entry always matches. Kept as a defensive exit instead
                     // of a force-unwrap; it is not a real terminal anyone is expected to hit.
                     restoreActiveJar()
                     return .accountLimitReached
@@ -1998,11 +2031,22 @@ class AuthManager: NSObject, ObservableObject {
                                                activeAccountRefreshed: activeAccountRefreshed)
             }
 
+            // This person's stored API entries, which `selectOrg` left out. The session is good for them
+            // too. Read before the write and refreshed after it, as in `completeManualSignIn`.
+            let siblings = storedEntries(in: orgs, person: email).filter { $0.organizationId != selectedOrg.uuid }
             let result = addOrReactivateManualAccount(org: selectedOrg, sessionKey: sessionKey, cookieHeader: cookieHeader, email: email)
             // Only a successful add/reactivate (which re-primes the jar to the new account via
             // switchTo) should leave the jar mutated; a limit-reached result must restore.
-            if case .success = result {} else { restoreActiveJar() }
-            return result
+            guard case .success(let name, let refreshedCount) = result else {
+                restoreActiveJar()
+                return result
+            }
+            for sibling in siblings {
+                accountStore.updateSessionKey(sibling.id, sessionKey, cookieHeader: cookieHeader)
+                refreshStoredPlan(for: sibling, from: orgs)
+                repairPlaceholderEmail(for: sibling, with: email)
+            }
+            return .success(name, refreshedCount: refreshedCount + siblings.count)
         } catch {
             logger.error("Manual sign-in org discovery failed: \(error.localizedDescription)")
             restoreActiveJar()
@@ -2033,8 +2077,8 @@ class AuthManager: NSObject, ObservableObject {
             logger.info("Manual sign-in reactivated an existing account")
             onAuthSuccess?()
             // An existing entry rewritten with fresh credentials IS a repair, so it counts as one.
-            // `completeManualSignIn` replaces this count with its own total once it has added the
-            // siblings the pick also rescued.
+            // Both callers report their own total instead once they have refreshed the siblings the
+            // same sign-in also rescued.
             //
             // Re-read the entry for the confirmation instead of naming `existing`: `Account` is a
             // struct, so that copy still carries the label the repair above has just replaced, and
@@ -2615,6 +2659,13 @@ struct Organization: Codable, Equatable {
         self.emailAddress = emailAddress
         self.rateLimitTier = rateLimitTier
         self.capabilities = capabilities
+    }
+
+    /// True for an API (Console) organization: it has "api" and not "chat", and claude.ai has no usage
+    /// for it. Missing capabilities say nothing either way.
+    static func isAPIOnly(_ capabilities: [String]?) -> Bool {
+        guard let capabilities else { return false }
+        return capabilities.contains("api") && !capabilities.contains("chat")
     }
 
     /// The org's real name, sanitized (newline/RTL-mark strip, 100-char cap), or nil when the org

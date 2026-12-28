@@ -109,6 +109,29 @@ final class RenderStateTests: XCTestCase {
         XCTAssertEqual(state, .statusStale)
     }
 
+    // MARK: - Only a refusal that needs the user draws "!"
+
+    func testRefusal_thatNeedsTheUser_drawsTheSameMarkAsAnExpiredSession() {
+        let reading = Self.makeUsage(weeklyUtilization: 25.0)
+        for error in [UsagePollError.sessionExpired, .noPlanUsage, .organizationNotVisible] {
+            for usage in [nil, reading] {
+                XCTAssertEqual(MenuBarController.renderState(isAuthenticated: true, pollError: error, usage: usage,
+                                                             consecutiveFailures: 1, isStale: false),
+                               .authFailed, "\(error)")
+            }
+        }
+        for error in [UsagePollError.regionUnavailable, .connectionBlocked] {
+            func state(_ usage: UsageData?, failures: Int) -> RenderState {
+                MenuBarController.renderState(isAuthenticated: true, pollError: error, usage: usage,
+                                              consecutiveFailures: failures, isStale: true)
+            }
+            XCTAssertEqual(state(reading, failures: 12), .battery(reading), "\(error)")
+            XCTAssertEqual(state(nil, failures: 1), .statusLoading, "\(error)")
+            XCTAssertEqual(state(nil, failures: 3), .statusStale, "\(error)")
+            XCTAssertEqual(state(nil, failures: 10), .statusError, "\(error)")
+        }
+    }
+
     // MARK: - Error branch supersedes stale
 
     func testErrorBranch_atThreshold_returnsError() {

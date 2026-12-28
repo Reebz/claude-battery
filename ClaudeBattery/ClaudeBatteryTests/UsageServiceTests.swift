@@ -1021,6 +1021,157 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertFalse(UsagePollError.isRegionUnavailable(Data()))
     }
 
+    // MARK: - Every refusal has its own reason
+
+    private static let expiredBody = Data(#"{"type":"error","error":{"type":"permission_error","message":"Invalid authorization","details":{"error_code":"account_session_invalid"}}}"#.utf8)
+    private static let apiOrganizationBody = Data(#"{"type":"error","error":{"type":"permission_error","message":"Invalid authorization for organization"}}"#.utf8)
+    private static let notFoundBody = Data(#"{"type":"error","error":{"type":"not_found_error","message":"Not found"}}"#.utf8)
+    private static let challengePage = Data("<!DOCTYPE html><title>Just a moment...</title>".utf8)
+
+    private func answerUsage(_ status: Int, _ body: Data = Data(), headers: [String: String]? = nil) {
+        mockSession.responseStatusCode = status
+        mockSession.responseData = body
+        mockSession.responseHeaders = headers
+    }
+
+    func testPollError_fromEveryRefusal() {
+        let plan = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org", capabilities: ["claude_max", "chat"])
+        let api = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org", capabilities: ["api"])
+        func reason(_ status: Int, _ body: Data, cloudflare: Bool = false, of account: Account? = nil) -> UsagePollError? {
+            UsagePollError.from(statusCode: status, body: body, isCloudflareBlock: cloudflare, usageOf: account)
+        }
+        XCTAssertEqual(reason(403, Self.challengePage, cloudflare: true, of: api), .connectionBlocked)
+        XCTAssertEqual(reason(403, regionUnavailableBody, of: api), .regionUnavailable)
+        XCTAssertEqual(reason(403, Self.apiOrganizationBody, of: api), .noPlanUsage)
+        XCTAssertEqual(reason(403, Self.apiOrganizationBody, of: plan), .sessionExpired)
+        XCTAssertEqual(reason(401, Data(), of: api), .sessionExpired, "a 401 is always about the session")
+        XCTAssertEqual(reason(404, Self.notFoundBody, of: plan), .organizationNotVisible)
+        XCTAssertNil(reason(404, Self.challengePage, of: plan), "only claude.ai's own answer says that")
+        XCTAssertNil(reason(404, Self.notFoundBody), "no organization was asked about")
+        XCTAssertNil(reason(500, Self.notFoundBody, of: api))
+    }
+
+    /// None of these is about the session, so the last reading stays up and polling carries on.
+    @MainActor
+    func testScheduledPoll_refusedForAnotherReasonThanTheSession_keepsTheReadingAndBacksOff() async throws {
+        let refusals: [(name: String, reason: UsagePollError, body: Data, headers: [String: String]?, capabilities: [String])] = [
+            ("challenge header", .connectionBlocked, Data(), ["cf-mitigated": "challenge"], ["chat"]),
+            ("HTML body", .connectionBlocked, Self.challengePage, ["Content-Type": "text/html; charset=UTF-8"], ["chat"]),
+            ("region", .regionUnavailable, regionUnavailableBody, nil, ["chat"]),
+            ("API organization", .noPlanUsage, Self.apiOrganizationBody, nil, ["customer_terms:standard", "api"]),
+        ]
+        for (name, reason, body, headers, capabilities) in refusals {
+            accountStore.updatePlan(testAccount.id, rateLimitTier: nil, capabilities: capabilities)
+            answerUsage(200)
+            let (service, scheduled) = try await serviceWithAScheduledPoll()
+            defer { service.stopPolling() }
+
+            answerUsage(403, body, headers: headers)
+            scheduled.fire()
+            let rearmed = await waitUntil { service.consecutiveFailures == 1 && service.timer !== scheduled }
+            XCTAssertTrue(rearmed)
+
+            XCTAssertEqual(service.pollError, reason, name)
+            XCTAssertNotNil(service.latestUsage, "\(name): the last reading stays up")
+            XCTAssertNotNil(service.timer, "\(name): the next poll is scheduled")
+            await service.pollUsage()
+            await service.pollUsage()
+            XCTAssertEqual(service.pollInterval, 300, "\(name): and it backs off")
+
+            answerUsage(200, fixtureData("usage_full"))
+            service.retryIfFailing()
+            let recovered = await waitUntil { service.pollError == nil && service.consecutiveFailures == 0 }
+            XCTAssertTrue(recovered, "\(name): Retry Now asks again")
+        }
+    }
+
+    @MainActor
+    func testScheduledPoll_organizationNotVisible_clearsTheReadingAndKeepsPolling() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+
+        answerUsage(404, Self.notFoundBody)
+        scheduled.fire()
+        let rearmed = await waitUntil { service.consecutiveFailures == 1 && service.timer !== scheduled }
+        XCTAssertTrue(rearmed)
+
+        XCTAssertEqual(service.pollError, .organizationNotVisible)
+        XCTAssertNil(service.latestUsage, "numbers of an organization this sign-in has left")
+        XCTAssertNotNil(service.timer, "polling carries on, in case the user is let back in")
+    }
+
+    @MainActor
+    func testPoll404_thatIsNotAboutTheOrganization_isAnOrdinaryFailure() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        // The credits path answers 404 for an organization that has no balance.
+        mockSession.urlOverrides["/prepaid/credits"] = (Self.notFoundBody, 404)
+        answerUsage(200, fixtureData("usage_full"))
+        await service.pollUsage()
+        XCTAssertNil(service.pollError)
+        XCTAssertNotNil(service.latestUsage)
+
+        answerUsage(404, Data("<html>404</html>".utf8))
+        await service.pollUsage()
+        XCTAssertNil(service.pollError)
+        XCTAssertEqual(service.consecutiveFailures, 1)
+        XCTAssertNotNil(service.latestUsage)
+    }
+
+    @MainActor
+    func testPoll403JSON_withNoKnownCode_expiresTheSession() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: nil, capabilities: ["claude_max", "chat"])
+        for body in [Self.expiredBody, Self.apiOrganizationBody, Data("{}".utf8)] {
+            let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+            answerUsage(200, fixtureData("usage_full"))
+            await service.pollUsage()
+            answerUsage(403, body, headers: ["Content-Type": "application/json"])
+            await service.pollUsage()
+            XCTAssertEqual(service.pollError, .sessionExpired)
+            XCTAssertNil(service.latestUsage)
+        }
+    }
+
+    /// Claude sends the region block and the Cloudflare check before it looks at the session.
+    @MainActor
+    func testSessionExpired_staysThroughARegionBlockAndACloudflareCheck() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answerUsage(403, Self.expiredBody)
+        await service.pollUsage()
+        XCTAssertEqual(service.pollError, .sessionExpired)
+
+        answerUsage(403, regionUnavailableBody)
+        await service.pollUsage()
+        XCTAssertEqual(service.pollError, .sessionExpired)
+
+        answerUsage(403, Self.challengePage, headers: ["cf-mitigated": "challenge"])
+        await service.pollUsage()
+        XCTAssertEqual(service.pollError, .sessionExpired)
+    }
+
+    /// No reason but an expired session outlives the next answer.
+    @MainActor
+    func testPollError_isReplacedByTheNextAnswer() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: nil, capabilities: ["api"])
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        let answers: [(status: Int, body: Data, headers: [String: String]?, reason: UsagePollError?)] = [
+            (403, Data(), ["cf-mitigated": "challenge"], .connectionBlocked),
+            (500, Data(), nil, nil),
+            (403, Self.apiOrganizationBody, nil, .noPlanUsage),
+            (403, regionUnavailableBody, nil, .regionUnavailable),
+            (404, Self.notFoundBody, nil, .organizationNotVisible),
+            (403, Data(), ["cf-mitigated": "challenge"], .connectionBlocked),
+            (200, fixtureData("usage_full"), nil, nil),
+            (404, Self.notFoundBody, nil, .organizationNotVisible),
+            (500, Data(), nil, nil),
+            (401, Data(), nil, .sessionExpired),
+        ]
+        for (index, answer) in answers.enumerated() {
+            answerUsage(answer.status, answer.body, headers: answer.headers)
+            await service.pollUsage()
+            XCTAssertEqual(service.pollError, answer.reason, "answer \(index)")
+        }
+    }
+
     // MARK: - 500 server error
 
     @MainActor

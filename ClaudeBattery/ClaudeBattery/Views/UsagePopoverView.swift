@@ -103,11 +103,14 @@ struct UsagePopoverView: View {
                 unauthenticatedContent
             } else if let usage = usageService.latestUsage {
                 authenticatedContent(usage: usage)
-            } else if usageService.pollError == .sessionExpired {
-                reauthContent
-            } else if usageService.pollError == .regionUnavailable {
-                regionUnavailableCard()
-                    .padding(16)
+            } else if let error = usageService.pollError {
+                switch error {
+                case .sessionExpired, .organizationNotVisible:
+                    reauthContent(error)
+                case .regionUnavailable, .connectionBlocked, .noPlanUsage:
+                    refusedCard(error)
+                        .padding(16)
+                }
             } else if usageService.consecutiveFailures >= 10 {
                 errorContent
             } else {
@@ -137,10 +140,11 @@ struct UsagePopoverView: View {
             // Renders nothing when no update is available, leaving the usual layout untouched.
             updateBanner()
 
-            // A dropped VPN keeps the last numbers on screen, so say plainly that they are stale
-            // and why, instead of leaving only the footer's "Usage updated N minutes ago".
-            if usageService.pollError == .regionUnavailable {
-                regionUnavailableCard()
+            // A refusal that is not about the session keeps the last numbers on screen, so say plainly
+            // that they are stale and why, instead of leaving only the footer's "Usage updated N
+            // minutes ago". The other reasons clear the numbers, so they never get here.
+            if let error = usageService.pollError {
+                refusedCard(error)
             }
 
             // An account with no 5-hour limit has no Session card, so the Weekly card takes the
@@ -819,14 +823,17 @@ struct UsagePopoverView: View {
         .padding(16)
     }
 
-    private var reauthContent: some View {
+    /// The session is refused, or it no longer has this organization. There are no numbers to show, and
+    /// only a sign-in or another account brings them back.
+    private func reauthContent(_ error: UsagePollError) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "key.slash")
                 .font(PopoverTextSize.font(32, offset: textOffset))
                 .foregroundColor(.secondary)
-            Text(UsagePollError.sessionExpired.errorDescription ?? "")
+            Text(error.errorDescription ?? "")
                 .font(PopoverTextSize.font(11, offset: textOffset))
-            Text(UsagePollError.sessionExpired.recoverySuggestion ?? "")
+                .multilineTextAlignment(.center)
+            Text(error.recoverySuggestion ?? "")
                 .font(PopoverTextSize.font(10, offset: textOffset))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -837,32 +844,46 @@ struct UsagePopoverView: View {
             }
             .buttonStyle(.borderedProminent)
         }
+        // Without it the hosting view can settle on a height that cuts these texts to one line.
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, minHeight: 120)
         .padding(16)
     }
 
-    /// claude.ai refused the request for the region (`region_unavailable`): Claude only works here
-    /// through a VPN, and the VPN dropped. Polling keeps going on its own backoff; Retry Now skips
-    /// the wait once the VPN is back. Shown above stale numbers, or alone when there are none.
-    private func regionUnavailableCard() -> some View {
+    /// A refusal that says nothing about the session: the region (Claude only works here through a VPN,
+    /// and the VPN dropped), a Cloudflare check, or an API organization. Polling keeps going on its own
+    /// backoff. Retry Now skips the wait, and Sign In Again is there where new cookies or another
+    /// account can help. Shown above stale numbers, or alone when there are none.
+    private func refusedCard(_ error: UsagePollError) -> some View {
         VStack(spacing: 8) {
-            Image(systemName: "network.slash")
+            Image(systemName: error == .noPlanUsage ? "exclamationmark.triangle" : "network.slash")
                 .font(PopoverTextSize.font(24, offset: textOffset))
                 .foregroundColor(.orange)
-            Text(UsagePollError.regionUnavailable.errorDescription ?? "")
+            Text(error.errorDescription ?? "")
                 .font(PopoverTextSize.font(11, weight: .semibold, offset: textOffset))
                 .multilineTextAlignment(.center)
-            Text(UsagePollError.regionUnavailable.recoverySuggestion ?? "")
+            Text(error.recoverySuggestion ?? "")
                 .font(PopoverTextSize.font(10, offset: textOffset))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
-            // Label closure for the reason the "Try Again" button above spells out.
-            Button { usageService.retryIfFailing() } label: {
-                Text("Retry Now")
-                    .font(PopoverTextSize.font(13, offset: textOffset))
+            // Label closures for the reason the "Try Again" button above spells out.
+            HStack(spacing: 8) {
+                if error != .noPlanUsage {
+                    Button { usageService.retryIfFailing() } label: {
+                        Text("Retry Now")
+                            .font(PopoverTextSize.font(13, offset: textOffset))
+                    }
+                }
+                if error != .regionUnavailable {
+                    Button { onSignIn() } label: {
+                        Text("Sign In Again")
+                            .font(PopoverTextSize.font(13, offset: textOffset))
+                    }
+                }
             }
             .buttonStyle(.borderedProminent)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(12)
         .frame(maxWidth: .infinity)
         .background(Color.orange.opacity(0.12))
