@@ -86,6 +86,18 @@ enum ClaudeAPI {
         }
     }
 
+    /// Build a request that carries its own cookies and leaves the shared jar alone in both
+    /// directions: the jar is not read for the `Cookie` header, and the answer's `Set-Cookie` is not
+    /// written to it. For questions about a session that may not be the active account's, such as
+    /// whose session a sign-in just captured. The jar can change hands while such a request waits.
+    static func makeIsolatedRequest(path: String, sessionKey: String, cookieHeader: String?) -> URLRequest? {
+        guard var request = makeRequest(path: path, sessionKey: sessionKey) else { return nil }
+        request.httpShouldHandleCookies = false
+        let header = cookieHeader.flatMap { $0.isEmpty ? nil : $0 } ?? "sessionKey=\(sessionKey)"
+        request.setValue(header, forHTTPHeaderField: "Cookie")
+        return request
+    }
+
     /// Build a request for a claude.ai endpoint. URLSession constructs the `Cookie` header
     /// from the per-session jar on dispatch - do not set one explicitly here, since an
     /// explicit header would suppress the jar's rotation-updated cookies.

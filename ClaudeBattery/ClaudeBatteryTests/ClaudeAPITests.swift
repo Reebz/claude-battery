@@ -24,6 +24,28 @@ final class ClaudeAPITests: XCTestCase {
         XCTAssertEqual(request?.url?.absoluteString, "https://claude.ai/api/organizations/uuid-123/usage")
     }
 
+    // MARK: - Isolated requests
+
+    func testMakeIsolatedRequest_carriesOnlyTheSuppliedHeaderAndLeavesTheJarAlone() {
+        ClaudeAPI.activateCookies(sessionKey: "sk-active", cookieHeader: "sessionKey=sk-active; __cf_bm=active")
+
+        let request = ClaudeAPI.makeIsolatedRequest(path: "/api/account", sessionKey: "sk-new",
+                                                    cookieHeader: "sessionKey=sk-new; __cf_bm=new")
+
+        XCTAssertEqual(request?.url?.absoluteString, "https://claude.ai/api/account")
+        XCTAssertEqual(request?.value(forHTTPHeaderField: "Cookie"), "sessionKey=sk-new; __cf_bm=new")
+        XCTAssertEqual(request?.httpShouldHandleCookies, false)
+        let jar = ClaudeAPI.session.configuration.httpCookieStorage?.cookies(for: URL(string: "https://claude.ai")!) ?? []
+        XCTAssertEqual(jar.first { $0.name == "sessionKey" }?.value, "sk-active")
+    }
+
+    func testMakeIsolatedRequest_withoutAHeaderSendsTheSessionKey() {
+        for header in [nil, ""] as [String?] {
+            let request = ClaudeAPI.makeIsolatedRequest(path: "/api/account", sessionKey: "sk-new", cookieHeader: header)
+            XCTAssertEqual(request?.value(forHTTPHeaderField: "Cookie"), "sessionKey=sk-new")
+        }
+    }
+
     // MARK: - Cookie jar behavior
     // makeRequest only primes the jar when cookieHeader is explicitly provided.
     // With nil or empty cookieHeader, callers must prime via activateCookies at

@@ -304,6 +304,56 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertFalse(webView.isLoading, "a test must not open the real login page")
     }
 
+    // MARK: - Whose address a new account gets
+
+    @MainActor
+    private func jarSessionKey() -> String? {
+        HTTPCookieStorage.shared.cookies(for: URL(string: "https://claude.ai")!)?.first { $0.name == "sessionKey" }?.value
+    }
+
+    @MainActor
+    func testPaste_switchingAccountMeanwhileStillSavesThePastedPersonsAddress() async {
+        let store = AccountStore(storage: StorageService(defaults: defaults, prefix: "cb_"))
+        let server = SessionKeyedServer(jarKey: { MainActor.assumeIsolated { self.jarSessionKey() } })
+        let auth = AuthManager(storage: StorageService(defaults: defaults, prefix: "cb_"), accountStore: store, session: server)
+        let c = Account(email: "c@test.com", sessionKey: "sk-C", organizationId: "org-C", allCookieHeader: "sessionKey=sk-C")
+        let d = Account(email: "d@test.com", sessionKey: "sk-D", organizationId: "org-D", allCookieHeader: "sessionKey=sk-D")
+        _ = store.addAccount(c)
+        _ = store.addAccount(d)
+        server.hold(path: "/api/organizations", key: "sk-A")
+
+        let paste = Task { await auth.manualSignIn("sessionKey=sk-A; __cf_bm=cfA") }
+        let parked = await waitUntil { server.parked == 1 }
+        XCTAssertTrue(parked)
+        store.switchTo(d.id)
+        server.releaseAll()
+        _ = await paste.value
+
+        XCTAssertEqual(store.accounts.first { $0.organizationId == "org-A" }?.email, "a@test.com")
+    }
+
+    @MainActor
+    func testPaste_twoOverlappingPastesEachSaveTheirOwnAddress() async {
+        let store = AccountStore(storage: StorageService(defaults: defaults, prefix: "cb_"))
+        let server = SessionKeyedServer(jarKey: { MainActor.assumeIsolated { self.jarSessionKey() } })
+        let auth = AuthManager(storage: StorageService(defaults: defaults, prefix: "cb_"), accountStore: store, session: server)
+        server.hold(path: "/api/organizations", key: "sk-A")
+
+        let first = Task { await auth.manualSignIn("sessionKey=sk-A; __cf_bm=cfA") }
+        let firstParked = await waitUntil { server.parked == 1 }
+        XCTAssertTrue(firstParked)
+        server.hold(path: "/api/account", key: "sk-B")
+        let second = Task { await auth.manualSignIn("sessionKey=sk-B; __cf_bm=cfB") }
+        let bothParked = await waitUntil { server.parked == 2 }
+        XCTAssertTrue(bothParked)
+        server.releaseAll()
+        _ = await first.value
+        _ = await second.value
+
+        XCTAssertEqual(store.accounts.first { $0.organizationId == "org-A" }?.email, "a@test.com")
+        XCTAssertEqual(store.accounts.first { $0.organizationId == "org-B" }?.email, "b@test.com")
+    }
+
     // MARK: - Test host
 
     /// The tests run inside the app, under the app's own bundle id, so its launch path would open the
@@ -4299,5 +4349,52 @@ private final class LoadRecordingWebView: WKWebView {
     override func load(_ request: URLRequest) -> WKNavigation? {
         loads.append(request)
         return nil
+    }
+}
+
+/// Stands in for claude.ai when it matters WHOSE session a request carries. Each answer is decided by
+/// the session key the request goes out with: its own `Cookie` header when it ignores the shared jar,
+/// the jar's key otherwise, which is how URLSession builds the header. Session `sk-X` belongs to
+/// `x@test.com` in organization `org-X`. Requests can be held by path and key, then released.
+private final class SessionKeyedServer: HTTPDataFetching, @unchecked Sendable {
+    private let jarKey: () -> String?
+    private let lock = NSLock()
+    private var holds: [(path: String, key: String)] = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(jarKey: @escaping () -> String?) { self.jarKey = jarKey }
+
+    var parked: Int { lock.withLock { waiting.count } }
+
+    func hold(path: String, key: String) { lock.withLock { holds.append((path, key)) } }
+
+    func releaseAll() {
+        let released = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            defer { waiting = []; holds = [] }
+            return waiting
+        }
+        released.forEach { $0.resume() }
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = request.url!
+        let key: String
+        if request.httpShouldHandleCookies {
+            key = await MainActor.run { jarKey() } ?? ""
+        } else {
+            key = (request.value(forHTTPHeaderField: "Cookie") ?? "").components(separatedBy: "; ")
+                .first { $0.hasPrefix("sessionKey=") }.map { String($0.dropFirst("sessionKey=".count)) } ?? ""
+        }
+        if lock.withLock({ holds.contains { $0.path == url.path && $0.key == key } }) {
+            await withCheckedContinuation { continuation in lock.withLock { waiting.append(continuation) } }
+        }
+        let person = key.replacingOccurrences(of: "sk-", with: "")
+        let body: String
+        switch url.path {
+        case "/api/organizations": body = "[{\"uuid\":\"org-\(person)\",\"name\":\"Org \(person)\"}]"
+        case "/api/account": body = "{\"email_address\":\"\(person.lowercased())@test.com\"}"
+        default: body = "{}"
+        }
+        return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: person.isEmpty ? 403 : 200, httpVersion: nil, headerFields: nil)!)
     }
 }

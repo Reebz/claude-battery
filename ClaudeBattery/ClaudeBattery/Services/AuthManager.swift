@@ -1171,7 +1171,7 @@ class AuthManager: NSObject, ObservableObject {
             // switch, rather than at the add site below: the all-already-stored branch returns
             // without ever reaching that line, and that branch is exactly where an existing user's
             // placeholder gets repaired. One extra request per sign-in, never on the poll (KTD7).
-            let resolvedEmail = await resolveEmail(sessionKey: sessionKey, orgs: orgs, rawData: data)
+            let resolvedEmail = await resolveEmail(sessionKey: sessionKey, cookieHeader: capturedCookieHeader, orgs: orgs, rawData: data)
             // Another suspension point, so another cancellation check before anything is written:
             // the login timeout and the window-close teardown both cancel this task, and a write
             // past either of them is a write on behalf of a sign-in the user has already left.
@@ -1476,8 +1476,8 @@ class AuthManager: NSObject, ObservableObject {
     /// `extractEmail` is kept underneath rather than deleted with the bug it failed to catch. It
     /// costs one pass over data already in hand, it is the only thing standing between a future
     /// `/api/account` change and the placeholder coming back, and its branches are pinned by tests.
-    private func resolveEmail(sessionKey: String, orgs: [Organization], rawData: Data) async -> String? {
-        if let email = await fetchAccountEmail(sessionKey: sessionKey) {
+    private func resolveEmail(sessionKey: String, cookieHeader: String?, orgs: [Organization], rawData: Data) async -> String? {
+        if let email = await fetchAccountEmail(sessionKey: sessionKey, cookieHeader: cookieHeader) {
             return email
         }
         return extractEmail(from: orgs, rawData: rawData)
@@ -1492,14 +1492,12 @@ class AuthManager: NSObject, ObservableObject {
     /// `/api/account` and not `/api/bootstrap`: both carry `email_address` and bootstrap is about
     /// 15x the bytes for it. It runs on the two sign-in routes only, never on the two-minute poll.
     ///
-    /// No `cookieHeader` is passed to `makeRequest`, deliberately. Both callers have just primed the
-    /// shared jar for this sign-in - the browser path through `makeRequest`, the paste path through
-    /// `activateCookies` - and handing a header in again would re-prime it, throwing away whatever
-    /// Cloudflare cookie the organizations response rotated in. Nil means "use the jar as it stands",
-    /// which is what `UsageService.pollUsage` does too.
+    /// The request carries the sign-in's own cookies instead of using the shared jar. The jar can
+    /// change hands while the sign-in is still waiting (the user clicks another account, or a second
+    /// sign-in starts), and the answer would then be someone else's address, saved for good.
     // internal for @testable access in AuthManagerTests
-    func fetchAccountEmail(sessionKey: String) async -> String? {
-        guard let request = ClaudeAPI.makeRequest(path: "/api/account", sessionKey: sessionKey) else {
+    func fetchAccountEmail(sessionKey: String, cookieHeader: String?) async -> String? {
+        guard let request = ClaudeAPI.makeIsolatedRequest(path: "/api/account", sessionKey: sessionKey, cookieHeader: cookieHeader) else {
             return nil
         }
         do {
@@ -1749,7 +1747,7 @@ class AuthManager: NSObject, ObservableObject {
             // Same lookup and same fallback as the browser path (R7, KTD7): `/api/account` answers
             // 200 under a bare `sessionKey` cookie, so a paste with no full header still gets a real
             // address rather than "Account N".
-            let email = await resolveEmail(sessionKey: sessionKey, orgs: orgs, rawData: data) ?? "Account \(accountStore.accounts.count + 1)"
+            let email = await resolveEmail(sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, rawData: data) ?? "Account \(accountStore.accounts.count + 1)"
 
             // Org choice via the same pure `Self.selectOrg` rule as the WebView path; this site
             // returns a ManualSignInResult for the SwiftUI picker instead of driving an NSAlert.
