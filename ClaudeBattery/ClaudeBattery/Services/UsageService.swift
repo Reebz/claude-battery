@@ -86,24 +86,19 @@ class UsageService: NSObject, ObservableObject {
     private let storage: StorageService
     private let accountStore: AccountStore
     private let session: any HTTPDataFetching
-    private var timer: Timer?
+    // internal for @testable access in UsageServicePollTests (a test fires the scheduled poll)
+    private(set) var timer: Timer?
     private var isPolling = false
     private var currentPollTask: Task<Void, Never>?
-    /// True between `suspendPolling()` and `resumePolling()` (R11, issue #41). Bookkeeping only -
-    /// nothing gates on it, so an explicit `startPolling`/`switchAccount` during the window still
-    /// polls, which is what lets a sign-in that repaired the active account fetch immediately.
+    /// True between `suspendPolling()` and `resumePolling()` (issue #41). An explicit
+    /// `startPolling`/`switchAccount` during the window ignores it and still polls, which is what
+    /// lets a sign-in that repaired the active account fetch immediately. A wake and an opened
+    /// popover do wait for it: see `retryNowOrOnResume`.
     private var isSuspended = false
     /// Whether `resumePolling` puts polling back: true when a timer was armed or a poll task
     /// existed at suspend time, so a resume restores what the suspend interrupted rather than
-    /// starting polling that was not running (no account yet, or a stop that stuck).
-    ///
-    /// This is timer state, not intent, and the difference is real: when a poll driven by
-    /// `scheduleNextPoll` gets a 401/403, `onAuthFailure` runs `stopPolling`, and then the closure
-    /// still awaiting that poll reaches its trailing `scheduleNextPoll()` and arms a fresh timer.
-    /// So an account already known expired reads as "was running" here, and a resume fires one more
-    /// poll at it. That poll 403s and stops the chain for real, so it costs one request. The stated
-    /// guarantee is the other direction and it holds: a resume never leaves polling dead, which is
-    /// what R11 is for (review finding: the earlier wording claimed the flag knew about intent).
+    /// starting polling that was not running (no account yet, or an expired session, which leaves
+    /// neither). A wake or an opened popover during the pause sets it too.
     private var resumeShouldRestart = false
 
     init(storage: StorageService, accountStore: AccountStore, session: any HTTPDataFetching = ClaudeAPI.session) {
@@ -151,7 +146,17 @@ class UsageService: NSObject, ObservableObject {
     /// than wait out a backoff of up to 30 minutes, so a VPN that came back shows fresh numbers.
     func retryIfFailing() {
         guard consecutiveFailures > 0, pollError != .sessionExpired, accountStore.activeAccount != nil else { return }
-        restartPolling()
+        retryNowOrOnResume()
+    }
+
+    /// Restart polling now, or leave it to `resumePolling` while a sign-in has its own cookies in
+    /// the shared jar: a poll sent then would ask about the active account as somebody else.
+    private func retryNowOrOnResume() {
+        if isSuspended {
+            resumeShouldRestart = true
+        } else {
+            restartPolling()
+        }
     }
 
     /// Pause polling for the network window of a sign-in (R11, issue #41). `AuthManager` calls this
@@ -219,14 +224,17 @@ class UsageService: NSObject, ObservableObject {
 
     private func scheduleNextPoll() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: false) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: false) { [weak self] fired in
             Task { @MainActor in
-                guard let self else { return }
-                self.currentPollTask = Task {
-                    await self.pollUsage()
-                }
-                _ = await self.currentPollTask?.value
-                self.scheduleNextPoll()
+                // Polling can be stopped, paused or restarted after the timer fires and before this
+                // runs. Each of those drops the timer, so a poll queued by a dropped one is not sent.
+                guard let self, self.timer === fired else { return }
+                let poll = Task { await self.pollUsage() }
+                self.currentPollTask = poll
+                await poll.value
+                // A cancelled poll means polling was stopped (an expired session does that), paused
+                // or restarted while it ran, so the next one is not this timer's to schedule.
+                if !poll.isCancelled { self.scheduleNextPoll() }
             }
         }
         timer?.tolerance = 30
@@ -470,7 +478,7 @@ class UsageService: NSObject, ObservableObject {
 
     @objc private func handleWake() {
         guard accountStore.activeAccount != nil, pollError != .sessionExpired else { return }
-        restartPolling()
+        retryNowOrOnResume()
     }
 }
 

@@ -1396,6 +1396,139 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertNotEqual(service.pollError, .sessionExpired)
     }
 
+    // MARK: - The scheduled poll, and what else may poll during a sign-in
+
+    /// A service whose first poll succeeded, so the next one is scheduled. A test fires that timer
+    /// instead of waiting two minutes for it.
+    @MainActor
+    private func serviceWithAScheduledPoll() async throws -> (service: UsageService, scheduled: Timer) {
+        mockSession.responseData = fixtureData("usage_full")
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        service.onAuthFailure = { [weak service] in service?.stopPolling() }  // the app's wiring
+        service.startPolling()
+        let polled = await waitUntil { service.latestUsage != nil }
+        XCTAssertTrue(polled, "precondition: the first poll succeeded")
+        return (service, try XCTUnwrap(service.timer))
+    }
+
+    @MainActor
+    func testScheduledPoll_schedulesTheNextOneUntilTheSessionExpires() async throws {
+        let (service, first) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+
+        first.fire()
+        let rearmed = await waitUntil { service.timer !== first }
+        XCTAssertTrue(rearmed, "an ordinary poll schedules the next one")
+        let second = try XCTUnwrap(service.timer)
+
+        mockSession.responseStatusCode = 401
+        second.fire()
+        let expired = await waitUntil { service.pollError == .sessionExpired }
+        XCTAssertTrue(expired)
+
+        let rearmedAgain = await waitUntil(timeout: 0.5) { service.timer != nil }
+        XCTAssertFalse(rearmedAgain, "polling stopped with the session, so the poll that found it out must not schedule another")
+    }
+
+    @MainActor
+    func testScheduledPoll_interruptedByASignIn_doesNotRearmDuringThePause() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+        var answered = false
+        mockSession.beforeAnswer = { _ in
+            service.suspendPolling()
+            answered = true
+        }
+
+        scheduled.fire()
+        let interrupted = await waitUntil { answered }
+        XCTAssertTrue(interrupted, "the sign-in began while the scheduled poll was out")
+
+        let rearmed = await waitUntil(timeout: 0.5) { service.timer != nil }
+        XCTAssertFalse(rearmed, "a timer armed now would poll inside the pause")
+    }
+
+    @MainActor
+    func testScheduledPoll_overtakenByAPauseOrAStop_neitherPollsNorRearms() async throws {
+        let interruptions: [(String, (UsageService) -> Void)] = [
+            ("pause", { $0.suspendPolling() }),
+            ("stop", { $0.stopPolling() }),
+        ]
+        for (name, interrupt) in interruptions {
+            let (service, scheduled) = try await serviceWithAScheduledPoll()
+            defer { service.stopPolling() }
+            let before = usageRequestCount()
+
+            // The timer only queues its poll, so the interruption lands before that poll has started.
+            scheduled.fire()
+            interrupt(service)
+
+            let polled = await waitUntil(timeout: 0.3) { usageRequestCount() > before }
+            XCTAssertFalse(polled, "\(name): the queued poll went out anyway")
+            XCTAssertNil(service.timer, "\(name): the queued poll scheduled another")
+        }
+    }
+
+    @MainActor
+    func testScheduledPoll_overtakenByAWake_staysStoppedWhenTheSessionExpired() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+        mockSession.responseStatusCode = 401
+
+        // An overdue timer and the wake arrive together when the Mac has been asleep.
+        scheduled.fire()
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        let expired = await waitUntil { service.pollError == .sessionExpired }
+        XCTAssertTrue(expired)
+
+        let rearmed = await waitUntil(timeout: 0.5) { service.timer != nil }
+        XCTAssertFalse(rearmed, "the poll that found the session expired must be the one that stopPolling cancels")
+    }
+
+    @MainActor
+    func testWake_afterTheSessionExpired_staysStopped() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+        mockSession.responseStatusCode = 401
+        scheduled.fire()
+        let expired = await waitUntil { service.pollError == .sessionExpired }
+        XCTAssertTrue(expired)
+        let before = usageRequestCount()
+
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+        XCTAssertNil(service.timer, "a wake must not re-arm an expired session")
+        let polled = await waitUntil(timeout: 0.3) { usageRequestCount() > before }
+        XCTAssertFalse(polled, "an expired session must not be polled again")
+    }
+
+    @MainActor
+    func testPopoverOrWake_duringASignIn_pollsOnlyOnTheResume() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        defer { service.stopPolling() }
+        mockSession.responseStatusCode = 500
+        let triggers: [(String, () -> Void)] = [
+            ("popover", { service.retryIfFailing() }),
+            ("wake", { NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil) }),
+        ]
+        for (name, trigger) in triggers {
+            service.stopPolling()
+            await service.pollUsage()
+            XCTAssertGreaterThan(service.consecutiveFailures, 0, "\(name): the popover only retries failing polls")
+            let before = usageRequestCount()
+
+            service.suspendPolling()
+            trigger()
+            let polled = await waitUntil(timeout: 0.3) { usageRequestCount() > before }
+            XCTAssertFalse(polled, "\(name): the shared jar holds the signing-in person's cookies")
+
+            // Nothing was running when the sign-in began, so only the recorded retry can poll here.
+            service.resumePolling()
+            let resumed = await waitUntil { usageRequestCount() > before }
+            XCTAssertTrue(resumed, "\(name): the retry runs once the jar is the active account's again")
+        }
+    }
+
     // MARK: - The active account's plan reaching the dial (R1, R3)
 
     @MainActor

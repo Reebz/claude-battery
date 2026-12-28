@@ -91,9 +91,10 @@ class AuthManager: NSObject, ObservableObject {
     // internal for @testable access in AuthManagerTests (funnel has no other test seam)
     var orgPickerContinuation: CheckedContinuation<Organization?, Never>?
     /// Stands in for the org-picker sheet in tests, which have no window to hang it on. Takes the
-    /// organizations and the titles the sheet would list, and returns the pick. Nil in the app.
+    /// organizations and the titles the sheet would list, and returns the pick. Async so a test can
+    /// keep the picker open while something else happens. Nil in the app.
     // internal for @testable access in AuthManagerTests
-    var orgPickerStandIn: (([Organization], [String]) -> Organization?)?
+    var orgPickerStandIn: (@MainActor ([Organization], [String]) async -> Organization?)?
     private var cookieEnumerationTask: Task<Void, Never>?
     private var cookiePollTimer: Timer?
     private var urlObservation: NSKeyValueObservation?
@@ -1633,7 +1634,7 @@ class AuthManager: NSObject, ObservableObject {
             }
             titles.append(title)
         }
-        if let orgPickerStandIn { return orgPickerStandIn(orgs, titles) }
+        if let orgPickerStandIn { return await orgPickerStandIn(orgs, titles) }
 
         guard let window = loginWindowController?.window else { return nil }
 
@@ -2047,34 +2048,15 @@ class AuthManager: NSObject, ObservableObject {
 
     // MARK: - Sign Out
 
+    /// Leaves the login state alone: it belongs to whatever sign-in is open, and a user at the entry
+    /// limit removes one account while signing in to another.
     func signOut(accountId: UUID) {
         accountStore.removeAccount(accountId)
-        hasCapturedSession = false
-        loginState = .idle
         WKWebsiteDataStore.default().removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
         ) { }
         logger.info("Signed out account \(accountId.uuidString)")
-    }
-
-    func signOutAll() {
-        let ids = accountStore.accounts.map(\.id)
-        for id in ids { accountStore.removeAccount(id) }
-        hasCapturedSession = false
-        loginState = .idle
-        WKWebsiteDataStore.default().removeData(
-            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-            modifiedSince: .distantPast
-        ) { }
-        logger.info("Signed out all accounts")
-    }
-
-    func handleAuthFailure() {
-        // Mark the active account as failed — user switches manually
-        hasCapturedSession = false
-        loginState = .idle
-        logger.info("Auth failure for active account")
     }
 
     // MARK: - Allowed Domains

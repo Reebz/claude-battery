@@ -2977,6 +2977,130 @@ final class AuthManagerTests: XCTestCase {
                        "and the prime really did happen afterwards, so the assertion above is not vacuous")
     }
 
+    // MARK: - Polling and account removal cannot disturb a sign-in in progress
+
+    /// A polling service on `auth`'s accounts, wired to it the way the app delegate wires the two.
+    @MainActor
+    private func makePolling(for auth: AuthManager) -> UsageService {
+        let usage = UsageService(storage: StorageService(defaults: defaults, prefix: "cb_"),
+                                 accountStore: auth.accountStore, session: mockSession)
+        usage.onAuthFailure = { [weak usage] in usage?.stopPolling() }
+        auth.onAuthSuccess = { [weak usage] in usage?.switchAccount() }
+        auth.onSuspendPolling = { [weak usage] in usage?.suspendPolling() }
+        auth.onResumePolling = { [weak usage] in usage?.resumePolling() }
+        return usage
+    }
+
+    private func requestCount(_ pathSuffix: String) -> Int {
+        mockSession.capturedRequests.filter { $0.url?.path.hasSuffix(pathSuffix) ?? false }.count
+    }
+
+    @MainActor
+    func testPollFindsTheSessionExpired_whileThePickerIsOpen_startsNoSecondSignIn() async {
+        let auth = appStoring(("me@x.com", "org-old", "sk-old"))
+        let usage = makePolling(for: auth)
+        defer { usage.stopPolling() }
+        mockSession.urlOverrides["/usage"] = (Data(#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.utf8), 200)
+        mockSession.responseData = orgList("org-old", "org-new")
+        answer("sk-new", account: .email("me@x.com"))
+        usage.startPolling()
+        let polled = await waitUntil { usage.latestUsage != nil }
+        XCTAssertTrue(polled, "precondition: the stored session still worked when the sign-in began")
+        mockSession.urlOverrides["/usage"] = (Data("{}".utf8), 403)
+        var pollKeys: [String?] = []
+        mockSession.beforeAnswer = { request in
+            if request.url?.path.hasSuffix("/usage") ?? false { pollKeys.append(self.jarSessionKey()) }
+        }
+
+        var pickers = 0
+        var stateAtThePicker: LoginState?
+        auth.orgPickerStandIn = { orgs, _ in
+            pickers += 1
+            // Polling runs again while the picker waits for the user, and that poll is refused.
+            let expired = await self.waitUntil { usage.pollError == .sessionExpired }
+            XCTAssertTrue(expired)
+            XCTAssertEqual(pollKeys, ["sk-old"], "the shared jar holds the stored account's cookies again by now")
+            stateAtThePicker = stateAtThePicker ?? auth.loginState
+            auth.captureSessionCookie(from: [self.makeCookie(value: "sk-new")])  // the next cookie timer tick
+            await self.waitUntil(timeout: 0.5) { pickers > 1 }
+            return orgs.first { $0.uuid == "org-new" }
+        }
+        auth.pendingCookieHeader = "sessionKey=sk-new; __cf_bm=cf-new"
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+
+        let finished = await waitUntil { auth.accountStore.activeAccount?.organizationId == "org-new" }
+        XCTAssertTrue(finished, "the pick still finishes the sign-in")
+        XCTAssertEqual(stateAtThePicker, .signingIn, "the refused poll was about the stored account, not this sign-in")
+        XCTAssertEqual(pickers, 1)
+        XCTAssertEqual(requestCount("/api/organizations"), 1)
+    }
+
+    @MainActor
+    func testSignOutOfAnotherAccount_duringASignIn_leavesTheSignInAlone() async {
+        let auth = appStoring(("c@x.com", "org-c", "sk-c"), ("d@x.com", "org-d", "sk-d"))
+        let other = auth.accountStore.accounts[1].id
+        mockSession.responseData = orgList("org-new")
+        answer("sk-new", account: .email("me@x.com"))
+        var stateAfterRemoval: LoginState?
+        mockSession.beforeAnswer = { request in
+            guard request.url?.path == "/api/organizations", stateAfterRemoval == nil else { return }
+            auth.signOut(accountId: other)
+            stateAfterRemoval = auth.loginState
+            auth.captureSessionCookie(from: [self.makeCookie(value: "sk-new")])  // the next cookie timer tick
+        }
+        auth.pendingCookieHeader = "sessionKey=sk-new; __cf_bm=cf-new"
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+
+        let finished = await waitUntil { auth.accountStore.activeAccount?.organizationId == "org-new" }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(stateAfterRemoval, .signingIn, "removing one account says nothing about the sign-in for another")
+        await waitUntil(timeout: 0.3) { requestCount("/api/organizations") > 1 }
+        XCTAssertEqual(requestCount("/api/organizations"), 1, "one sign-in, one organization request")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationId), ["org-c", "org-new"])
+        XCTAssertEqual(auth.loginState, .idle)
+    }
+
+    @MainActor
+    func testPopoverAndWake_whileTheOrganizationRequestIsOut_neverPollWithTheSignInsCookies() async {
+        let url = URL(string: "https://claude.ai")!
+        func jarSessionKey() -> String? {
+            ClaudeAPI.session.configuration.httpCookieStorage?.cookies(for: url)?.first { $0.name == "sessionKey" }?.value
+        }
+        for route in Route.allCases {
+            let auth = appStoring(("me@x.com", "org-old", "sk-old"))
+            let usage = makePolling(for: auth)
+            defer { usage.stopPolling() }
+            mockSession.urlOverrides["/usage"] = (Data(), 500)
+            mockSession.responseData = orgList("org-old", "org-new")
+            answer("sk-new", account: .email("me@x.com"))
+            await usage.pollUsage()
+            XCTAssertEqual(usage.consecutiveFailures, 1, "the popover only retries failing polls")
+
+            var pollKeys: [String?] = []
+            var pollsDuringTheRequest = -1
+            mockSession.beforeAnswer = { request in
+                // The cookies a request goes out with are whatever the shared jar holds at that moment.
+                if request.url?.path.hasSuffix("/usage") ?? false { pollKeys.append(jarSessionKey()) }
+                guard request.url?.path == "/api/organizations", pollsDuringTheRequest < 0 else { return }
+                XCTAssertEqual(jarSessionKey(), "sk-new", "precondition: the jar is the sign-in's by now")
+                usage.retryIfFailing()
+                NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+                await self.waitUntil(timeout: 0.3) { !pollKeys.isEmpty }
+                pollsDuringTheRequest = pollKeys.count
+            }
+
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+
+            XCTAssertEqual(outcome, .picker, "\(route)")
+            XCTAssertEqual(pollsDuringTheRequest, 0, "\(route)")
+            // Its answer and not its request, so it is over before the next route posts another wake.
+            let resumed = await waitUntil { usage.consecutiveFailures == 2 }
+            XCTAssertTrue(resumed, "\(route): the retry runs once the sign-in's request is answered")
+            XCTAssertEqual(Set(pollKeys), ["sk-old"], "\(route)")
+            mockSession.beforeAnswer = nil
+        }
+    }
+
     // MARK: - Plan tier: decoding the organizations response (S1, R4)
     // `rate_limit_tier` is the only field on this response that names a plan, and the decoder that
     // reads it is a plain JSONDecoder with no snake-case strategy, so these tests are what stands

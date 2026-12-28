@@ -71,15 +71,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         authManager = AuthManager(storage: storage, accountStore: accountStore)
         usageService = UsageService(storage: storage, accountStore: accountStore)
 
-        // Wire auth failure callback
+        // Wire auth failure callback. It stops polling and nothing else: a failed poll is about the
+        // stored account and says nothing about a sign-in that is open.
         usageService.onAuthFailure = { [weak self] in
             self?.usageService.stopPolling()
-            self?.authManager.handleAuthFailure()
         }
 
-        // Wire auth success callback — restarts polling after any successful
-        // authentication, including re-auth to the same org where $activeAccountId
-        // doesn't change and the Combine subscriber below won't fire.
+        // Wire auth success callback, which restarts polling after any successful
+        // authentication. The Combine subscriber below also fires when the account already
+        // active is made active again, but not when a paste refreshes that account in place.
         authManager.onAuthSuccess = { [weak self] in
             self?.usageService.switchAccount()
         }
