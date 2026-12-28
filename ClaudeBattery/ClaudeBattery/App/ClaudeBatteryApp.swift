@@ -71,30 +71,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         authManager = AuthManager(storage: storage, accountStore: accountStore)
         usageService = UsageService(storage: storage, accountStore: accountStore)
 
-        // Wire auth failure callback. It stops polling and nothing else: a failed poll is about the
-        // stored account and says nothing about a sign-in that is open.
-        usageService.onAuthFailure = { [weak self] in
-            self?.usageService.stopPolling()
-        }
-
-        // Wire auth success callback, which restarts polling after any successful
-        // authentication. The Combine subscriber below also fires when the account already
-        // active is made active again, but not when a paste refreshes that account in place.
-        authManager.onAuthSuccess = { [weak self] in
-            self?.usageService.switchAccount()
-        }
-
-        // Pause polling across the network windows of a manual sign-in (R11, issue #41). Two narrow
-        // callbacks rather than handing AuthManager the polling service, which it has never held
-        // and does not need to know about (KTD7). A poll answered mid-sign-in picks up whichever
-        // cookies are in the shared jar when the request goes out, so it can be answered with the
-        // pasted account's credentials and 403 a healthy account into an expired state.
-        authManager.onSuspendPolling = { [weak self] in
-            self?.usageService.suspendPolling()
-        }
-        authManager.onResumePolling = { [weak self] in
-            self?.usageService.resumePolling()
-        }
+        Self.connect(accountStore, authManager, usageService).forEach { $0.store(in: &cancellables) }
 
         // Say how many organizations a browser sign-in repaired (R6, issue #41). The manual paste
         // path returns its confirmation and Settings prints it inline; this path closes its window
@@ -138,27 +115,54 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // sign-in if this is a fresh install with no accounts
         if let active = accountStore.activeAccount {
             usageService.startPolling()
-            // Started from here and from the subscriber below, not from `AuthManager`, whose tests build
-            // one with the real network session.
             Task { await authManager.correctOwner(of: active.id) }
         } else if accountStore.accounts.isEmpty {
             authManager.presentLogin()
         }
+    }
 
-        // Observe active account changes to start/stop polling
-        accountStore.$activeAccountId
-            .dropFirst()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] activeId in
-                guard let self else { return }
-                if let activeId {
-                    self.usageService.switchAccount()
-                    Task { await self.authManager.correctOwner(of: activeId) }
-                } else {
-                    self.usageService.stopPolling()
+    /// What polling, sign-in and the account list tell each other. Keep the result for as long as they
+    /// should. Separate from the launch, which the unit tests skip, so they can connect their own.
+    static func connect(_ accountStore: AccountStore, _ authManager: AuthManager,
+                        _ usageService: UsageService) -> [AnyCancellable] {
+        // Stops polling and nothing else: a failed poll is about the stored account and says nothing
+        // about a sign-in that is open.
+        usageService.onAuthFailure = { [weak usageService] in usageService?.stopPolling() }
+
+        // Restarts polling after any successful authentication. The subscriber below also fires when
+        // the account already active is made active again, but not when a paste refreshes that account
+        // in place.
+        authManager.onAuthSuccess = { [weak usageService] in usageService?.switchAccount() }
+
+        // Pause polling across the network windows of a manual sign-in (R11, issue #41). Two narrow
+        // callbacks rather than handing AuthManager the polling service, which it has never held
+        // and does not need to know about (KTD7). A poll answered mid-sign-in picks up whichever
+        // cookies are in the shared jar when the request goes out, so it can be answered with the
+        // pasted account's credentials and 403 a healthy account into an expired state.
+        authManager.onSuspendPolling = { [weak usageService] in usageService?.suspendPolling() }
+        authManager.onResumePolling = { [weak usageService] in usageService?.resumePolling() }
+
+        return [
+            accountStore.$activeAccountId
+                .dropFirst()
+                .receive(on: RunLoop.main)
+                .sink { [weak authManager, weak usageService] activeId in
+                    if let activeId {
+                        usageService?.switchAccount()
+                        Task { await authManager?.correctOwner(of: activeId) }
+                    } else {
+                        usageService?.stopPolling()
+                    }
+                },
+            // The check at launch can come before the network is up. A good poll shows that it is.
+            usageService.$lastSuccessfulFetch
+                .compactMap { $0 }
+                .receive(on: RunLoop.main)
+                .sink { [weak accountStore, weak authManager] _ in
+                    guard let active = accountStore?.activeAccountId else { return }
+                    Task { await authManager?.correctOwner(of: active) }
                 }
-            }
-            .store(in: &cancellables)
+        ]
     }
 
     func applicationWillTerminate(_ notification: Notification) {

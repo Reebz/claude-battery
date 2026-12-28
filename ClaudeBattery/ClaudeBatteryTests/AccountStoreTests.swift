@@ -535,6 +535,17 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(result, "sessionKeyBackup=keepme; sessionKey=new")
     }
 
+    /// They belong to the old session, and Claude never saw them next to the new key.
+    func testHeaderReplacingSessionKeyDropsTheOldSessionsOtherCookies() {
+        let result = AccountStore.headerReplacingSessionKey(
+            in: "sessionKeyV3=old3; __cf_bm=cf; sessionKey=old; sessionKeyLC=1; sessionKeyV3LC=1", with: "new")
+        XCTAssertEqual(result, "__cf_bm=cf; sessionKey=new")
+        // Two shapes v1.77 could save.
+        for saved in ["sessionKeyV3=old3;\n__cf_bm=cf;\nsessionKey=old", "Cookie: sessionKeyV3=old3; __cf_bm=cf; sessionKey=old"] {
+            XCTAssertEqual(AccountStore.headerReplacingSessionKey(in: saved, with: "new"), "__cf_bm=cf; sessionKey=new")
+        }
+    }
+
     func testHeaderReplacingSessionKeyPreservesValuesContainingEquals() {
         // Base64 session keys carry "=" padding; splitting on "=" must not truncate other cookies.
         let result = AccountStore.headerReplacingSessionKey(in: "sessionKey=old==; __cf_bm=a=b", with: "new==")

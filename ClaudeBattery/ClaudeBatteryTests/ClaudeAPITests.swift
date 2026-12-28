@@ -218,6 +218,39 @@ final class ClaudeAPITests: XCTestCase {
         let after = ClaudeAPI.session.configuration.httpCookieStorage?.cookies(for: url) ?? []
         XCTAssertTrue(after.isEmpty, "clearClaudeCookies should remove all claude.ai cookies")
     }
+
+    /// URLSession drops a header with a line break in it, and the request would go out with no session.
+    func testMakeIsolatedRequest_headerSavedWithLineBreaks_goesOutOnOneLine() {
+        for saved in ["__cf_bm=x;\nsessionKey=sk", "__cf_bm=x\r\nsessionKey=sk\n", "Cookie: __cf_bm=x; sessionKey=sk"] {
+            let request = ClaudeAPI.makeIsolatedRequest(path: "/api/account", sessionKey: "sk", cookieHeader: saved)
+            XCTAssertEqual(request?.value(forHTTPHeaderField: "Cookie"), "__cf_bm=x; sessionKey=sk", saved.debugDescription)
+        }
+        for none in [nil, "", " \n"] {
+            let request = ClaudeAPI.makeIsolatedRequest(path: "/api/account", sessionKey: "sk", cookieHeader: none)
+            XCTAssertEqual(request?.value(forHTTPHeaderField: "Cookie"), "sessionKey=sk")
+        }
+    }
+
+    /// One person's answer must never be served to another person's request.
+    func testSession_keepsNoAnswers() {
+        XCTAssertNil(ClaudeAPI.session.configuration.urlCache)
+    }
+
+    func testRedirects_areFollowedOnlyToClaude() throws {
+        let guardian = try XCTUnwrap(ClaudeAPI.session.delegate as? ClaudeAPI.RedirectGuard)
+        let start = URL(string: "https://claude.ai/api/account")!
+        let task = ClaudeAPI.session.dataTask(with: start)  // never started
+        defer { task.cancel() }
+        let answer = HTTPURLResponse(url: start, statusCode: 302, httpVersion: nil, headerFields: nil)!
+        for (target, followed) in [("https://claude.ai/login", true), ("https://api.claude.ai/x", true),
+                                   ("http://claude.ai/login", false), ("https://evil-claude.ai/", false),
+                                   ("https://example.com/", false)] {
+            var next: URLRequest?
+            guardian.urlSession(ClaudeAPI.session, task: task, willPerformHTTPRedirection: answer,
+                                newRequest: URLRequest(url: URL(string: target)!)) { next = $0 }
+            XCTAssertEqual(next != nil, followed, target)
+        }
+    }
 }
 
 // MARK: - isClaudeCookie / isSessionCookie Tests

@@ -129,8 +129,9 @@ class AuthManager: NSObject, ObservableObject {
     /// (KTD5, issue #41). It is what lets the pick route repair the chosen org's stored siblings.
     /// `check` is carried because the picker waits on a person, and an entry can change meanwhile.
     private var pendingManualSignIn: (sessionKey: String, cookieHeader: String?, email: String, orgs: [Organization], check: OwnerCheck)?
-    /// Accounts already asked, since launch, whose session they hold (`correctOwner`).
-    private var ownerAskedIds = Set<UUID>()
+    /// How often each account was asked, since launch, whose session it holds (`correctOwner`).
+    private var ownerAsks: [UUID: Int] = [:]
+    private static let maxOwnerAsks = 3
     /// Child WebView hosting OAuth popups spawned by `window.open()`. Added as a subview of
     /// the primary `loginWebView` so the OAuth provider's callback can `postMessage` back to
     /// the claude.ai page via `window.opener`. Torn down on `webViewDidClose` or login-window
@@ -147,11 +148,10 @@ class AuthManager: NSObject, ObservableObject {
     /// Opens a page in the user's default browser. Tests replace it, so none opens a real one.
     // internal for @testable access in AuthManagerTests
     var openInBrowser: (URL) -> Void = { NSWorkspace.shared.open($0) }
-    /// Sink for the navigation records this class writes (`nav-decision`, `nav-failed`) and for its
-    /// `login-state` record.
+    /// Sink for every record this class writes.
     /// Production keeps the shared logger; tests inject an enabled logger on a temp directory
     /// so the records can be read back and their payload keys asserted.
-    // internal for @testable access in AuthManagerTests (blocked-navigation and login-state tests)
+    // internal for @testable access in AuthManagerTests
     var diagnostics: DiagnosticsLogger = .shared
     /// The last blocked navigation written, so a page retrying the same blocked hop writes one
     /// `nav-decision` record instead of one per attempt (the `lastPolledCookieNames` idiom).
@@ -932,7 +932,7 @@ class AuthManager: NSObject, ObservableObject {
               cookie.path == "/" else {
             logger.debug("Cookie rejected — name=\(cookie.name) domain=\(cookie.domain)")
             // U6 diagnostics: rejected cookie NAME + domain only, never `.value`.
-            DiagnosticsLogger.shared.emitMilestone(kind: "cookie-rejected", payload: [
+            diagnostics.emitMilestone(kind: "cookie-rejected", payload: [
                 "name": cookie.name,
                 "domain": cookie.domain
             ])
@@ -944,7 +944,7 @@ class AuthManager: NSObject, ObservableObject {
         loginState = .signingIn
         // U6 diagnostics: the single capture-funnel success point. Records that capture fired
         // and the cookie domain (non-secret); never the `sessionKey` value.
-        DiagnosticsLogger.shared.emitMilestone(kind: "session-cookie-captured", payload: [
+        diagnostics.emitMilestone(kind: "session-cookie-captured", payload: [
             "domain": cookie.domain,
             "isSecure": cookie.isSecure
         ])
@@ -1227,14 +1227,18 @@ class AuthManager: NSObject, ObservableObject {
     /// another's entry and leave the old label (issue #64). The label is all that can be put right:
     /// the lost session was stored nowhere else, so that person has to sign in again.
     ///
-    /// The app delegate calls this each time an account becomes active, and only the first call for
-    /// each account since launch asks. Any other answer changes nothing, and so does an answer about a
-    /// session the entry no longer holds. A second entry for the same person and org can come out of
-    /// it; `Account.stored` says which one is used.
+    /// The app delegate calls this each time an account becomes active and after each good poll. Each
+    /// account is asked until Claude answers once, and `maxOwnerAsks` times at most: a Mac that starts
+    /// before its network is up gets no answer at first. Any other answer changes nothing, and so does
+    /// an answer about a session the entry no longer holds. A second entry for the same person and org
+    /// can come out of it; `Account.stored` says which one is used.
     func correctOwner(of id: UUID) async {
-        guard ownerAskedIds.insert(id).inserted,
-              let asked = accountStore.accounts.first(where: { $0.id == id }),
-              let address = await fetchSessionOwner(sessionKey: asked.sessionKey, cookieHeader: asked.allCookieHeader).address,
+        let asks = ownerAsks[id, default: 0]
+        guard asks < Self.maxOwnerAsks, let asked = accountStore.accounts.first(where: { $0.id == id }) else { return }
+        ownerAsks[id] = Self.maxOwnerAsks  // also while the request is out
+        let owner = await fetchSessionOwner(sessionKey: asked.sessionKey, cookieHeader: asked.allCookieHeader)
+        if owner == .noAnswer { ownerAsks[id] = asks + 1 }
+        guard let address = owner.address,
               let entry = accountStore.accounts.first(where: { $0.id == id }), entry.sessionKey == asked.sessionKey,
               Account.personKey(entry.email) != Account.personKey(address) else { return }
         // A nickname on a named entry was given to the person it named, and the popover shows only the
@@ -1427,7 +1431,7 @@ class AuthManager: NSObject, ObservableObject {
             logger.info("Org discovery HTTP \(httpResponse.statusCode)")
             // U6 diagnostics: HTTP status code only — never the response body (which carries
             // email/org data and stays behind the `#if DEBUG` guards below).
-            DiagnosticsLogger.shared.emitMilestone(kind: "org-discovery-status", payload: [
+            diagnostics.emitMilestone(kind: "org-discovery-status", payload: [
                 "status": httpResponse.statusCode,
                 "path": "webview"
             ])
@@ -1789,8 +1793,8 @@ class AuthManager: NSObject, ObservableObject {
     /// name anyone also says why: `reasonToStop` treats a refusal and a bad connection differently.
     ///
     /// `/api/account` and not `/api/bootstrap`: both carry `email_address` and bootstrap is about
-    /// 15x the bytes for it. It runs on the two sign-in routes and once per launch for each account
-    /// the user opens, never on the two-minute poll.
+    /// 15x the bytes for it. It runs on the two sign-in routes, and at most `maxOwnerAsks` times per
+    /// launch for each account the user opens.
     ///
     /// The request carries its own cookies instead of using the shared jar. The jar can change hands
     /// while a sign-in is still waiting (the user clicks another account, or a second sign-in starts),
@@ -1894,6 +1898,11 @@ class AuthManager: NSObject, ObservableObject {
         onSuspendPolling?()
         defer { onResumePolling?() }
         guard let ctx = pendingManualSignIn else { return .invalidInput }
+        // A second paste replaces the first one's session, and the first one's picker can still be up.
+        // Its choice says nothing about this session, so offer the organizations this one has.
+        guard ctx.orgs.contains(where: { $0.uuid == org.uuid }) else {
+            return .needsOrgChoice(ctx.orgs.filter { !Organization.isAPIOnly($0.capabilities) })
+        }
         pendingManualSignIn = nil
         // The user can take minutes over the picker, and the entries can change meanwhile.
         if let stop = reasonToStop(ctx.orgs, ctx.check) { return stop }
@@ -1943,29 +1952,21 @@ class AuthManager: NSObject, ObservableObject {
     /// each line, or it would become part of the first cookie's name, and the lines are joined. A plain
     /// header comes back unchanged.
     static func parsePastedCredentials(_ raw: String) -> (sessionKey: String, cookieHeader: String?)? {
-        let trimmed = raw.components(separatedBy: .newlines)
-            .map { line -> String in
-                let line = line.trimmingCharacters(in: .whitespaces)
-                guard let name = line.range(of: "cookie:", options: [.caseInsensitive, .anchored]) else { return line }
-                return line[name.upperBound...].trimmingCharacters(in: .whitespaces)
-            }
-            .filter { !$0.isEmpty }
-            .reduce("") { $0.isEmpty ? $1 : $0 + ($0.hasSuffix(";") ? " " : "; ") + $1 }
+        let trimmed = ClaudeAPI.cookieHeaderOnOneLine(raw)
         guard !trimmed.isEmpty else { return nil }
 
         // Full cookie header: contains a `sessionKey=…` pair somewhere in the string.
         if trimmed.contains("sessionKey=") {
-            for pair in trimmed.components(separatedBy: ";") {
-                let kv = pair.trimmingCharacters(in: .whitespaces)
-                guard kv.hasPrefix("sessionKey=") else { continue }
-                let value = String(kv.dropFirst("sessionKey=".count))
-                guard !value.isEmpty else { return nil }
-                // Keep the full header when other cookies are present (carries HttpOnly `__cf_bm`);
-                // otherwise treat it as a bare key.
-                let hasOtherCookies = trimmed.contains(";")
-                return (value, hasOtherCookies ? trimmed : nil)
-            }
-            return nil
+            let pairs = trimmed.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            let keys = pairs.filter { $0.hasPrefix("sessionKey=") }
+            guard let key = keys.last, key != "sessionKey=" else { return nil }
+            // A browser can list one session for claude.ai and another for .claude.ai. The cookie jar
+            // keeps the last, so that one is stored and checked too, and the others come out.
+            let header = Set(keys).count == 1 ? trimmed
+                : pairs.filter { !$0.hasPrefix("sessionKey=") || $0 == key }.joined(separator: "; ")
+            // Keep the full header when other cookies are present (carries HttpOnly `__cf_bm`);
+            // otherwise treat it as a bare key.
+            return (String(key.dropFirst("sessionKey=".count)), header.contains(";") ? header : nil)
         }
 
         // Bare `sessionKey`: a single token with no cookie syntax or whitespace.
@@ -2016,7 +2017,7 @@ class AuthManager: NSObject, ObservableObject {
             }
 
             // U6 diagnostics: manual-path org-discovery HTTP status code only.
-            DiagnosticsLogger.shared.emitMilestone(kind: "org-discovery-status", payload: [
+            diagnostics.emitMilestone(kind: "org-discovery-status", payload: [
                 "status": http.statusCode,
                 "path": "manual"
             ])
@@ -2285,8 +2286,8 @@ class AuthManager: NSObject, ObservableObject {
 
     /// claude.ai itself or one of its subdomains: the apex with `==` and subdomains with a
     /// leading-dot `hasSuffix` (pattern #2), so `evil-claude.ai` does not match. Shared by the
-    /// session-cookie pin and the SSO-active reset so the two cannot drift apart.
-    static func isClaudeHost(_ host: String) -> Bool {
+    /// session-cookie pin, the SSO-active reset and the redirect rule so they cannot drift apart.
+    nonisolated static func isClaudeHost(_ host: String) -> Bool {
         host == "claude.ai" || host.hasSuffix(".claude.ai")
     }
 
@@ -2778,7 +2779,6 @@ struct Organization: Codable, Equatable {
     let uuid: String
     let name: String?
     let billingType: String?
-    let emailAddress: String?
     /// The org's plan, e.g. "default_claude_max_20x" or "auto_prepaid_tier_3" (both observed live).
     /// This is the only field on the response that names a plan: `billingType` is how the org pays
     /// ("stripe_subscription", "prepaid") and two different plans can share one, so it can never
@@ -2794,12 +2794,11 @@ struct Organization: Codable, Equatable {
 
     /// Written out rather than left to the synthesized memberwise init only so the two plan fields
     /// can carry defaults. Every existing construction site predates them and has no plan to supply.
-    init(uuid: String, name: String?, billingType: String?, emailAddress: String?,
+    init(uuid: String, name: String?, billingType: String?,
          rateLimitTier: String? = nil, capabilities: [String]? = nil) {
         self.uuid = uuid
         self.name = name
         self.billingType = billingType
-        self.emailAddress = emailAddress
         self.rateLimitTier = rateLimitTier
         self.capabilities = capabilities
     }
@@ -2841,9 +2840,9 @@ struct Organization: Codable, Equatable {
     /// strings to objects would fail the whole array and stop every sign-in behind "Connection
     /// error. Please try again." - a message pointing at the network for a problem that is not the
     /// network, with no way for the user to get out of it until a new build ships. `capabilities`
-    /// is the container-shaped field and the likeliest to grow, but `name`, `billing_type`,
-    /// `email_address` and `rate_limit_tier` all had the identical property, so they are all
-    /// lenient here rather than four of them waiting to do the same thing.
+    /// is the container-shaped field and the likeliest to grow, but `name`, `billing_type`
+    /// and `rate_limit_tier` all had the identical property, so they are all lenient here rather
+    /// than three of them waiting to do the same thing.
     ///
     /// `uuid` stays required: an org with no uuid cannot be stored or polled, so throwing is the
     /// honest answer (`testDecodeMissingUuidThrows` pins it). The cost of the rest being lenient is
@@ -2855,7 +2854,6 @@ struct Organization: Codable, Equatable {
         uuid = try container.decode(String.self, forKey: .uuid)
         name = try? container.decode(String.self, forKey: .name)
         billingType = try? container.decode(String.self, forKey: .billingType)
-        emailAddress = try? container.decode(String.self, forKey: .emailAddress)
         rateLimitTier = try? container.decode(String.self, forKey: .rateLimitTier)
         capabilities = try? container.decode([String].self, forKey: .capabilities)
     }
@@ -2864,8 +2862,7 @@ struct Organization: Codable, Equatable {
         case uuid
         case name
         case billingType = "billing_type"
-        case emailAddress = "email_address"
-        // Mapped by hand, exactly like the two above, and it has to be: the organizations response
+        // Mapped by hand, exactly like the one above, and it has to be: the organizations response
         // is read by a plain `JSONDecoder()` with no `keyDecodingStrategy`, unlike `UsageService`
         // which sets `.convertFromSnakeCase`. Drop this line and `rate_limit_tier` decodes as nil
         // forever without a single error - the dial just quietly stops converting.

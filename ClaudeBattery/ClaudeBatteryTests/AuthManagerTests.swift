@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import WebKit
 @testable import ClaudeBattery
@@ -8,6 +9,8 @@ final class AuthManagerTests: XCTestCase {
     private var mockSession: MockHTTPSession!
     /// Temp directory of the injected `DiagnosticsLogger` (blocked-navigation record tests).
     private var diagDir: URL?
+    /// What `makePolling` connected, kept for the length of the test.
+    private var connections: [AnyCancellable] = []
 
     override func setUp() {
         super.setUp()
@@ -20,6 +23,7 @@ final class AuthManagerTests: XCTestCase {
     }
 
     override func tearDown() {
+        connections = []
         ClaudeAPI.clearClaudeCookies()
         UserDefaults.standard.removePersistentDomain(forName: suiteName)
         defaults = nil
@@ -516,6 +520,21 @@ final class AuthManagerTests: XCTestCase {
         }
     }
 
+    /// The account, the check of whose session it is, and the cookie jar must all mean the same one.
+    @MainActor
+    func testParsePastedCredentials_twoSessions_onlyTheOneTheJarKeepsIsUsed() {
+        for (pasted, header) in [("sessionKey=sk-old; a=1; sessionKey=sk", "a=1; sessionKey=sk" as String?),
+                                 ("sessionKey=sk-old; a=1\nsessionKey=sk; b=2", "a=1; sessionKey=sk; b=2"),
+                                 ("sessionKey=sk-old; sessionKey=sk", nil),
+                                 ("sessionKey=sk; a=1; sessionKey=sk", "sessionKey=sk; a=1; sessionKey=sk")] {
+            let parsed = AuthManager.parsePastedCredentials(pasted)
+            XCTAssertEqual(parsed?.sessionKey, "sk", pasted)
+            XCTAssertEqual(parsed?.cookieHeader, header, pasted)
+            ClaudeAPI.activateCookies(sessionKey: "sk", cookieHeader: pasted.replacingOccurrences(of: "\n", with: ";"))
+            XCTAssertEqual(jarSessionKey(), "sk", "the jar's own choice: \(pasted)")
+        }
+    }
+
     /// Only the ends are trimmed, as before.
     @MainActor
     func testParsePastedCredentials_cleanHeaderComesBackByteForByte() {
@@ -731,7 +750,7 @@ final class AuthManagerTests: XCTestCase {
     @MainActor
     func testCompleteManualSignIn_withoutPendingContextIsInvalid() {
         let auth = makeAuthManager()
-        let org = Organization(uuid: "org-x", name: nil, billingType: nil, emailAddress: nil)
+        let org = Organization(uuid: "org-x", name: nil, billingType: nil)
         XCTAssertEqual(auth.completeManualSignIn(org: org), .invalidInput,
                        "Completing with no stashed context is a programming error, surfaced as invalid")
     }
@@ -781,7 +800,7 @@ final class AuthManagerTests: XCTestCase {
                        "While the org picker is shown, the active account's jar must be restored (P1 multi-org path)")
 
         // Completing the pick re-primes the jar to the chosen account.
-        _ = auth.completeManualSignIn(org: Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil))
+        _ = auth.completeManualSignIn(org: Organization(uuid: "org-b", name: nil, billingType: nil))
         XCTAssertEqual(jarSessionKey(), "sk-Y", "After choosing an org, the jar holds the new account")
     }
 
@@ -1187,7 +1206,7 @@ final class AuthManagerTests: XCTestCase {
     // MARK: - selectOrg (pure org-selection rule shared by both sign-in paths, MAINT-3)
 
     func testSelectOrg_singleOrg_takesIt() {
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
         guard case .single(let org) = AuthManager.selectOrg(orgs: [a], accounts: []) else {
             return XCTFail("a single org should be selected directly")
         }
@@ -1198,8 +1217,8 @@ final class AuthManagerTests: XCTestCase {
         // Issue #32: the silent auto-match is gone. When one org of a multi-org account is already
         // stored, selectOrg must return .needsChoice (not reuse the stored org) so the picker can
         // offer the second, un-added org.
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
-        let b = Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
+        let b = Organization(uuid: "org-b", name: nil, billingType: nil)
         let acct = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-b", allCookieHeader: nil)
         guard case .needsChoice(let choices) = AuthManager.selectOrg(orgs: [a, b], accounts: [acct]) else {
             return XCTFail("one-of-two orgs stored must still require a choice, not silently auto-match")
@@ -1208,8 +1227,8 @@ final class AuthManagerTests: XCTestCase {
     }
 
     func testSelectOrg_multiOrg_allAlreadyStored_reportsAllAdded() {
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
-        let b = Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
+        let b = Organization(uuid: "org-b", name: nil, billingType: nil)
         let acctA = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         let acctB = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-b", allCookieHeader: nil)
         guard case .allAlreadyAdded(let orgs) = AuthManager.selectOrg(orgs: [a, b], accounts: [acctA, acctB]) else {
@@ -1219,8 +1238,8 @@ final class AuthManagerTests: XCTestCase {
     }
 
     func testSelectOrg_multiOrg_noExistingMatch_requiresChoice_neverOrgsZero() {
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
-        let b = Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
+        let b = Organization(uuid: "org-b", name: nil, billingType: nil)
         let unrelated = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-z", allCookieHeader: nil)
         guard case .needsChoice(let choices) = AuthManager.selectOrg(orgs: [a, b], accounts: [unrelated]) else {
             return XCTFail("multi-org with no existing match must require a choice, never blindly orgs[0]")
@@ -1230,7 +1249,7 @@ final class AuthManagerTests: XCTestCase {
 
     func testSelectOrg_leavesOutAPIOnlyOrganizations() {
         func org(_ id: String, _ capabilities: [String]?) -> Organization {
-            Organization(uuid: id, name: nil, billingType: nil, emailAddress: nil, capabilities: capabilities)
+            Organization(uuid: id, name: nil, billingType: nil, capabilities: capabilities)
         }
         let api = org("org-api", ["api"]), max = org("org-max", ["claude_max", "chat"]), team = org("org-team", ["chat", "api"])
         guard case .single(let only) = AuthManager.selectOrg(orgs: [api, max], accounts: []) else {
@@ -1257,9 +1276,9 @@ final class AuthManagerTests: XCTestCase {
         // Three orgs come back, two are stored. Stored order wins over response order, because the
         // callers write in this order and the active-entry gate reads the ids out of it.
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-c", name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-b", name: nil, billingType: nil),
+            Organization(uuid: "org-c", name: nil, billingType: nil)
         ]
         let acctC = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-c", allCookieHeader: nil)
         let acctA = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
@@ -1270,8 +1289,8 @@ final class AuthManagerTests: XCTestCase {
 
     func testMatchedAccounts_noStoredOrgMatches_returnsEmpty() {
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-b", name: nil, billingType: nil)
         ]
         let unrelated = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-z", allCookieHeader: nil)
         XCTAssertTrue(AuthManager.matchedAccounts(orgs: orgs, accounts: [unrelated]).isEmpty,
@@ -1281,7 +1300,7 @@ final class AuthManagerTests: XCTestCase {
     func testMatchedAccounts_excludesStoredOrgAbsentFromList() {
         // R4: an entry the credentials do not list can never be written to, so it can never be
         // added, removed or reordered by a refresh.
-        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)]
+        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil)]
         let acctA = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         let acctB = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-b", allCookieHeader: nil)
         let matched = AuthManager.matchedAccounts(orgs: orgs, accounts: [acctA, acctB])
@@ -1293,8 +1312,8 @@ final class AuthManagerTests: XCTestCase {
         // AE4: a second claude.ai login's entry is out of the set, so its stored credentials
         // survive a refresh of this login's orgs.
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: "me@x.com"),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: "me@x.com")
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-b", name: nil, billingType: nil)
         ]
         let mine = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         let theirs = Account(email: "other@y.com", sessionKey: "sk-other", organizationId: "org-other", allCookieHeader: nil)
@@ -1307,8 +1326,8 @@ final class AuthManagerTests: XCTestCase {
         // A repeated uuid in the response must not make the caller write the same entry twice, or
         // the reported count (R6) would overstate what was repaired.
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-a", name: "Acme again", billingType: nil, emailAddress: nil)
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-a", name: "Acme again", billingType: nil)
         ]
         let acctA = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         XCTAssertEqual(AuthManager.matchedAccounts(orgs: orgs, accounts: [acctA]).count, 1,
@@ -2367,7 +2386,7 @@ final class AuthManagerTests: XCTestCase {
                         allCookieHeader: "sessionKey=sk-b-old; __cf_bm=cf-b")
         _ = auth.accountStore.addAccount(b)
         let orgs = ["org-a", "org-b", "org-c"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
@@ -2410,7 +2429,7 @@ final class AuthManagerTests: XCTestCase {
             stored.append(acct)
         }
         let orgs = (stored.map(\.organizationId) + ["org-new"]).map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
         guard let unstored = orgs.first(where: { $0.uuid == "org-new" }) else {
             return XCTFail("fixture must offer the unstored org")
@@ -2444,7 +2463,7 @@ final class AuthManagerTests: XCTestCase {
         }
         let before = auth.accountStore.accounts.map(\.organizationId)
         let orgs = ["org-a", "org-b", "org-c", "org-d"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         _ = auth.addOrReactivateWebViewAccount(org: orgs[1], orgs: orgs, sessionKey: "sk-fresh",
@@ -2645,7 +2664,7 @@ final class AuthManagerTests: XCTestCase {
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
         let orgs = ["org-a", "org-b", "org-c"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         _ = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
@@ -2667,7 +2686,7 @@ final class AuthManagerTests: XCTestCase {
             organizationId: "org-a", allCookieHeader: "sessionKey=sk-a-old"))
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
-        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)]
+        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil)]
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
                                                        cookieHeader: "sessionKey=sk-fresh; __cf_bm=cf-fresh",
@@ -2691,7 +2710,7 @@ final class AuthManagerTests: XCTestCase {
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
         let orgs = ["org-a", "org-b"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[1], orgs: orgs, sessionKey: "sk-fresh",
@@ -2718,7 +2737,7 @@ final class AuthManagerTests: XCTestCase {
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
         let orgs = ["org-a", "org-b", "org-c"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[2], orgs: orgs, sessionKey: "sk-fresh",
@@ -2748,7 +2767,7 @@ final class AuthManagerTests: XCTestCase {
         let auth = makeAuthManager()
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
-        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)]
+        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil)]
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
                                                        cookieHeader: "sessionKey=sk-fresh; __cf_bm=cf-fresh",
@@ -2919,7 +2938,7 @@ final class AuthManagerTests: XCTestCase {
                        "the limit failure is still an exit, and it still resumes")
 
         let noContext = await pauseEvents(prefix: "u9l_") { auth in
-            let org = Organization(uuid: "org-x", name: nil, billingType: nil, emailAddress: nil)
+            let org = Organization(uuid: "org-x", name: nil, billingType: nil)
             XCTAssertEqual(auth.completeManualSignIn(org: org), .invalidInput)
         }
         XCTAssertEqual(noContext, ["suspend", "resume"],
@@ -3497,15 +3516,12 @@ final class AuthManagerTests: XCTestCase {
 
     // MARK: - Polling and account removal cannot disturb a sign-in in progress
 
-    /// A polling service on `auth`'s accounts, wired to it the way the app delegate wires the two.
+    /// A polling service on `auth`'s accounts, connected to it by the app's own code.
     @MainActor
     private func makePolling(for auth: AuthManager) -> UsageService {
         let usage = UsageService(storage: StorageService(defaults: defaults, prefix: "cb_"),
                                  accountStore: auth.accountStore, session: mockSession)
-        usage.onAuthFailure = { [weak usage] in usage?.stopPolling() }
-        auth.onAuthSuccess = { [weak usage] in usage?.switchAccount() }
-        auth.onSuspendPolling = { [weak usage] in usage?.suspendPolling() }
-        auth.onResumePolling = { [weak usage] in usage?.resumePolling() }
+        connections += AppDelegate.connect(auth.accountStore, auth, usage)
         return usage
     }
 
@@ -3867,9 +3883,9 @@ final class AuthManagerTests: XCTestCase {
                         allCookieHeader: "sessionKey=sk-b-old; __cf_bm=cf-b")
         _ = auth.accountStore.addAccount(b)
         let orgs = [
-            Organization(uuid: "org-a", name: "New org-a", billingType: nil, emailAddress: nil,
+            Organization(uuid: "org-a", name: "New org-a", billingType: nil,
                          rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max"]),
-            Organization(uuid: "org-b", name: "New org-b", billingType: nil, emailAddress: nil,
+            Organization(uuid: "org-b", name: "New org-b", billingType: nil,
                          rateLimitTier: "default_claude_max_20x", capabilities: ["claude_max"])
         ]
 
@@ -4334,7 +4350,7 @@ final class AuthManagerTests: XCTestCase {
     @MainActor
     func testAddOrReactivateWebViewAccount_secondPersonPicksTheirOwnOrg_leavesTheFirstPersonAlone() {
         let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
-        let orgs = ["org-shared", "org-alt"].map { Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil) }
+        let orgs = ["org-shared", "org-alt"].map { Organization(uuid: $0, name: nil, billingType: nil) }
         var confirmation: String?
         auth.onSignInConfirmation = { confirmation = $0 }
 
@@ -4372,7 +4388,7 @@ final class AuthManagerTests: XCTestCase {
     @MainActor
     func testAddOrReactivateWebViewAccount_secondPersonPicksTheSharedOrg_addsASecondEntry() {
         let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
-        let orgs = ["org-shared", "org-alt"].map { Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil) }
+        let orgs = ["org-shared", "org-alt"].map { Organization(uuid: $0, name: nil, billingType: nil) }
 
         XCTAssertTrue(auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-B",
                                                          cookieHeader: "sessionKey=sk-B; __cf_bm=cf-B",
@@ -4668,6 +4684,45 @@ final class AuthManagerTests: XCTestCase {
         }
     }
 
+    /// Nobody can say which of the two is this person's.
+    @MainActor
+    func testSignIn_personUnnamed_twoEntriesInOneOrg_bothRefused_writesNothing() async {
+        mockSession.responseData = orgList("org-a")
+        for route in Route.allCases {
+            answer("sk-1", account: .http(401), organizations: .http(401))
+            answer("sk-2", account: .http(401), organizations: .http(401))
+            answer("sk-new", account: .http(404))
+            let auth = appStoring(("Account 1", "org-a", "sk-1"), ("Account 2", "org-a", "sk-2"))
+            let before = rows(auth)
+
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+
+            XCTAssertEqual(outcome, Self.notChecked("Account 1"), "\(route)")
+            XCTAssertEqual(rows(auth), before, "\(route)")
+        }
+    }
+
+    @MainActor
+    func testCompleteManualSignIn_orgFromAnEarlierPaste_writesNothing_andOffersTheRightOnes() async {
+        let auth = appStoring(("me@x.com", "org-z", "sk-z"))
+        answer("sk-1", account: .email("one@x.com"), organizations: nil)
+        mockSession.responseData = orgList("org-a", "org-b")
+        guard case .needsOrgChoice(let firstChoice) = await auth.manualSignIn("sessionKey=sk-1; a=1") else { return XCTFail("no picker") }
+        answer("sk-2", account: .email("two@x.com"))
+        mockSession.responseData = orgList("org-c", "org-d")
+        guard case .needsOrgChoice = await auth.manualSignIn("sessionKey=sk-2; a=1") else { return XCTFail("no second picker") }
+        let before = rows(auth)
+
+        let result = auth.completeManualSignIn(org: firstChoice[0])
+
+        guard case .needsOrgChoice(let offered) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(offered.map(\.uuid), ["org-c", "org-d"])
+        XCTAssertEqual(rows(auth), before)
+
+        _ = auth.completeManualSignIn(org: offered[1])
+        XCTAssertEqual(rows(auth), before + ["two@x.com org-d sk-2"], "the newer paste still finishes")
+    }
+
     @MainActor
     func testSignIn_personUnnamed_twoPeopleStored_writesNothing() async {
         // Both sessions are dead, and still nothing says which of the two entries this is. In two
@@ -4953,6 +5008,62 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(requests(as: "sk-2").count, 1)
     }
 
+    /// The network is often not up yet when the app opens at login.
+    @MainActor
+    func testCorrectOwner_noAnswerAtFirst_isAskedAgain_butNotForEver() async {
+        for (failures, corrected) in [(1, true), (2, true), (3, false)] {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-B"))
+            let id = auth.accountStore.accounts[0].id
+            let before = requests(as: "sk-B").count
+            answer("sk-B", account: .failure(.notConnectedToInternet))
+            for _ in 0..<failures { await auth.correctOwner(of: id) }
+            answer("sk-B", account: .email("me.alt@org.com"))
+            for _ in 0..<2 { await auth.correctOwner(of: id) }
+
+            XCTAssertEqual(auth.accountStore.accounts[0].email, corrected ? "me.alt@org.com" : "me@org.com", "\(failures) failures")
+            XCTAssertEqual(requests(as: "sk-B").count - before, corrected ? failures + 1 : 3, "\(failures) failures")
+        }
+    }
+
+    @MainActor
+    func testAppWiring_aGoodPollAsksAgainWhoseSessionItIs() async {
+        let auth = appStoring(("me@org.com", "org-shared", "sk-B"))
+        let usage = makePolling(for: auth)
+        defer { usage.stopPolling() }
+        mockSession.urlOverrides["/usage"] = (Data(#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.utf8), 200)
+        answer("sk-B", account: .failure(.notConnectedToInternet))
+        await auth.correctOwner(of: auth.accountStore.accounts[0].id)
+        answer("sk-B", account: .email("me.alt@org.com"))
+
+        await usage.pollUsage()
+
+        let corrected = await waitUntil { auth.accountStore.accounts[0].email == "me.alt@org.com" }
+        XCTAssertTrue(corrected)
+    }
+
+    @MainActor
+    func testAppWiring_aFailedSignInLeavesPollingRunning_andASwitchAsksForThatAccount() async {
+        let auth = appStoring(("me@org.com", "org-a", "sk-1"), ("x@y.com", "org-x", "sk-2"))
+        let usage = makePolling(for: auth)
+        defer { usage.stopPolling() }
+        mockSession.urlOverrides["/usage"] = (Data(#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.utf8), 200)
+        usage.startPolling()
+        await waitUntil { usage.latestUsage != nil && !usage.isPolling }
+        answer("sk-new", organizations: .http(500))
+        let polls = requestCount("org-a/usage")
+        _ = await auth.manualSignIn("sessionKey=sk-new; __cf_bm=cf-new")
+        let resumed = await waitUntil { requestCount("org-a/usage") > polls }
+        XCTAssertTrue(resumed, "a failed sign-in gives polling back")
+
+        // No good poll, so only the switch itself can ask.
+        mockSession.urlOverrides["/usage"] = (Data(), 500)
+        auth.accountStore.switchTo(auth.accountStore.accounts[1].id)
+        let asked = await waitUntil { requests(as: "sk-2").contains { $0.url?.path == "/api/account" } }
+        XCTAssertTrue(asked)
+        let polled = await waitUntil { requestCount("org-x/usage") > 0 }
+        XCTAssertTrue(polled, "and polls the account the user switched to")
+    }
+
     @MainActor
     func testCorrectOwner_lateAnswerForAChangedEntry_changesNothing() async {
         answer("sk-B", account: .email("me.alt@org.com"))
@@ -5024,6 +5135,25 @@ final class AuthManagerTests: XCTestCase {
         var decided: WKNavigationActionPolicy?
         auth.webView(webView, decidePolicyFor: action) { decided = $0 }
         return decided
+    }
+
+    @MainActor
+    func testSignInRecords_allGoToTheSameLog() async {
+        let auth = makeAuthManager()
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+        mockSession.responseData = orgList("org-a")
+
+        auth.handleCookieCaptured(makeCookie(domain: "evil-claude.ai"))
+        auth.pendingCookieHeader = "sessionKey=sk-new; __cf_bm=cf-new"
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+        let added = await waitUntil { !auth.accountStore.accounts.isEmpty }
+        XCTAssertTrue(added)
+        _ = await auth.manualSignIn("sessionKey=sk-other; a=1")
+
+        XCTAssertEqual(records(kind: "cookie-rejected", from: diagnostics).count, 1)
+        XCTAssertEqual(records(kind: "session-cookie-captured", from: diagnostics).count, 1)
+        XCTAssertEqual(records(kind: "org-discovery-status", from: diagnostics).map { $0["path"] as? String }, ["webview", "manual"])
     }
 
     /// An enabled `DiagnosticsLogger` on a per-test temp directory, injected into the manager so

@@ -16,7 +16,7 @@ final class PopoverStateTests: XCTestCase {
     private var usage: UsageService!
     private var window: NSWindow!
     private var view: NSView!
-    private var accountSwitches: AnyCancellable?
+    private var connections: [AnyCancellable] = []
     private var signIns = 0
     /// What a sign-in button also does, for a test that has a sign-in window of its own.
     private var signIn: (() -> Void)?
@@ -32,7 +32,7 @@ final class PopoverStateTests: XCTestCase {
     override func tearDown() {
         buildAccessibilityTree(false)
         usage?.stopPolling()
-        accountSwitches = nil
+        connections = []
         window?.close()
         window = nil
         ClaudeAPI.clearClaudeCookies()
@@ -64,11 +64,7 @@ final class PopoverStateTests: XCTestCase {
         store = AccountStore(storage: storage)
         auth = AuthManager(storage: storage, accountStore: store, session: http)
         usage = UsageService(storage: storage, accountStore: store, session: http)
-        usage.onAuthFailure = { [weak self] in self?.usage.stopPolling() }
-        accountSwitches = store.$activeAccountId.dropFirst().receive(on: RunLoop.main)
-            .sink { [weak self] activeId in
-                if activeId != nil { self?.usage.switchAccount() } else { self?.usage.stopPolling() }
-            }
+        connections = AppDelegate.connect(store, auth, usage)
 
         view = NSHostingView(rootView: UsagePopoverView(
             accountStore: store, authManager: auth, usageService: usage,
@@ -95,6 +91,14 @@ final class PopoverStateTests: XCTestCase {
     }()
 
     private static let expired = Data(#"{"error":{"details":{"error_code":"account_session_invalid"}}}"#.utf8)
+
+    /// Only that one: the app also asks whose session the account holds.
+    private func holdUsageRequest() {
+        http.beforeAnswer = { [weak self] request in
+            guard request.url?.path.hasSuffix("/usage") ?? false else { return }
+            await withCheckedContinuation { self?.heldRequest = $0 }
+        }
+    }
 
     private func answer(_ status: Int, _ body: Data = Data(), headers: [String: String]? = nil) {
         http.responseStatusCode = status
@@ -319,7 +323,7 @@ final class PopoverStateTests: XCTestCase {
     /// Runs `change` with its request held back, so the footer is drawn once without a date and once
     /// with the new one.
     private func changeAccount(line: UInt = #line, _ change: () -> Void) async {
-        http.beforeAnswer = { [weak self] _ in await withCheckedContinuation { self?.heldRequest = $0 } }
+        holdUsageRequest()
         change()
         await assertShows("Fetching usage...", line: line)
         let sent = await eventually { heldRequest != nil }
@@ -515,7 +519,7 @@ final class PopoverStateTests: XCTestCase {
             XCTAssertEqual(retryIsEnabled, true, name)
             XCTAssertNil(subview(NSProgressIndicator.self, in: view), name)
 
-            http.beforeAnswer = { [weak self] _ in await withCheckedContinuation { self?.heldRequest = $0 } }
+            holdUsageRequest()
             press("Retry Now")
             let disabled = await eventually { heldRequest != nil && retryIsEnabled == false }
             XCTAssertTrue(disabled, "\(name): Retry Now can be pressed while its request is out: \(texts)")

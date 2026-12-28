@@ -139,14 +139,16 @@ class AccountStore: ObservableObject {
 
     /// Return `header` with its `sessionKey=` pair carrying `sessionKey`, every other cookie left
     /// as it was. Appends the pair when the header has none, so the result always authenticates.
+    /// The other cookies claude.ai keeps for the old session come out: the new key was checked without
+    /// them, and they can be another person's.
     /// `nonisolated static` and pure so it is unit-testable without a store, the same shape as
     /// `AuthManager.selectOrg`. Splits on ";" rather than "; " for the RFC 6265 reason spelled out
     /// in `ClaudeAPI.injectCookies`: a bare semicolon is valid and must not swallow the next pair.
     nonisolated static func headerReplacingSessionKey(in header: String, with sessionKey: String) -> String {
-        var pairs = header
+        var pairs = ClaudeAPI.cookieHeaderOnOneLine(header)
             .components(separatedBy: ";")
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && !$0.hasPrefix("sessionKeyV3") && !$0.hasPrefix("sessionKeyLC") }
         var replaced = false
         for i in pairs.indices where pairs[i].hasPrefix("sessionKey=") {
             pairs[i] = "sessionKey=\(sessionKey)"
