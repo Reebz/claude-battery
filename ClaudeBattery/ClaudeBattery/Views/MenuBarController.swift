@@ -142,7 +142,7 @@ class MenuBarController: NSObject {
         iconStyleObservation = UserDefaults.standard.observe(\.iconStyle, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
+                self.refreshIcon()
             }
         }
 
@@ -153,7 +153,7 @@ class MenuBarController: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.syncCountdownTimer()
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
+                self.refreshIcon()
             }
         }
 
@@ -173,7 +173,7 @@ class MenuBarController: NSObject {
                 // The countdown cell is composed into button.image, so a normal updateIcon
                 // re-render (different isMenuBarDark -> different signature) repaints the cell in
                 // the new color too. No separate title-color refresh needed.
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
+                self.refreshIcon()
             }
         }
 
@@ -188,7 +188,7 @@ class MenuBarController: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastRenderedSignature = nil
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
+                self.refreshIcon()
             }
         }
 
@@ -198,7 +198,7 @@ class MenuBarController: NSObject {
         stalenessTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
+                self.refreshIcon()
             }
         }
         stalenessTimer?.tolerance = 30
@@ -392,6 +392,10 @@ class MenuBarController: NSObject {
     }
 
     // MARK: - Icon Rendering
+
+    private func refreshIcon() {
+        updateIcon(usageService.latestUsage, isAuthenticated: accountStore.isAuthenticated, pollError: usageService.pollError)
+    }
 
     private func updateIcon(_ usage: UsageData?, isAuthenticated: Bool, pollError: UsagePollError? = nil) {
         // If the button has disappeared, invalidate the cache so a returning button
@@ -622,7 +626,7 @@ class MenuBarController: NSObject {
             let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.updateIcon(self.usageService.latestUsage, isAuthenticated: self.accountStore.isAuthenticated, pollError: self.usageService.pollError)
+                    self.refreshIcon()
                 }
             }
             timer.tolerance = 30

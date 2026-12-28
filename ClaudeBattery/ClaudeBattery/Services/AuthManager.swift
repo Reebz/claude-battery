@@ -1244,15 +1244,20 @@ class AuthManager: NSObject, ObservableObject {
         logger.info("Corrected the address on account \(id.uuidString)")
     }
 
-    /// Copy the plan fields and the name off the fetched org onto a stored entry. Every repair route
-    /// calls this next to its `updateSessionKey`, because the organizations response is in hand there,
-    /// and a user who upgraded or downgraded would otherwise keep the old plan until the poll's next
-    /// plan check, which only ever asks about the active account.
-    ///
-    /// Does nothing when the entry's org is not in `orgs`. That cannot happen on the routes calling
-    /// it - all of them walk `matchedAccounts`, whose entries are listed by definition - but it is
-    /// the right answer if that ever stops holding: no org in hand is no evidence of a plan, and
-    /// writing one anyway is the class of guess this whole change exists to remove.
+    /// Write this sign-in's fresh credentials to a stored entry, along with what the same answer says
+    /// about its plan and name and, where the entry still has a placeholder label, the real address.
+    /// Every repair route goes through here, so none can leave one of the three out.
+    /// Never touches which account is active.
+    private func repairStoredEntry(_ account: Account, sessionKey: String, cookieHeader: String?,
+                                   orgs: [Organization], email: String?) {
+        accountStore.updateSessionKey(account.id, sessionKey, cookieHeader: cookieHeader)
+        refreshStoredPlan(for: account, from: orgs)
+        repairPlaceholderEmail(for: account, with: email)
+    }
+
+    /// Copy the plan fields and the name off the fetched org onto a stored entry. A user who upgraded
+    /// or downgraded would otherwise keep the old plan until the poll's next plan check, which only
+    /// ever asks about the active account.
     private func refreshStoredPlan(for account: Account, from orgs: [Organization]) {
         guard let org = orgs.first(where: { $0.uuid == account.organizationId }) else { return }
         accountStore.updatePlan(account.id, rateLimitTier: org.rateLimitTier,
@@ -1319,8 +1324,8 @@ class AuthManager: NSObject, ObservableObject {
     /// one meaning, which cannot drift apart again.
     ///
     /// The number shown is the siblings plus the org signed in to when that org was itself a repair -
-    /// the same arithmetic `completeManualSignIn` does with `pickedOrgWasStored`, so one event cannot
-    /// be counted two ways on the two paths.
+    /// the same arithmetic `addManualAccount` does, so one event cannot be counted two ways on the two
+    /// paths.
     ///
     /// `viewedAccountRepaired` is always true here: every success route on this path ends in
     /// `switchTo`, so the account being viewed afterwards holds credentials this sign-in just wrote,
@@ -1515,12 +1520,11 @@ class AuthManager: NSObject, ObservableObject {
                 }
                 var refreshedIds: Set<UUID> = []
                 for account in storedEntries(in: orgs, person: resolvedEmail) {
-                    accountStore.updateSessionKey(account.id, sessionKey, cookieHeader: capturedCookieHeader)
-                    refreshStoredPlan(for: account, from: orgs)
                     // This is the route an existing user takes: their orgs are all stored already,
                     // so the add path below never runs and a placeholder label would survive every
                     // future sign-in without this (R7).
-                    repairPlaceholderEmail(for: account, with: resolvedEmail)
+                    repairStoredEntry(account, sessionKey: sessionKey, cookieHeader: capturedCookieHeader,
+                                      orgs: orgs, email: resolvedEmail)
                     refreshedIds.insert(account.id)
                 }
                 // `switchTo` stays the last jar-touching step (KTD3): every write above put the same
@@ -1648,12 +1652,10 @@ class AuthManager: NSObject, ObservableObject {
         func refreshSiblings() -> Int {
             let siblings = storedEntries(in: orgs, person: email).filter { $0.organizationId != org.uuid }
             for sibling in siblings {
-                accountStore.updateSessionKey(sibling.id, sessionKey, cookieHeader: cookieHeader)
-                refreshStoredPlan(for: sibling, from: orgs)
                 // The siblings belong to the same claude.ai login as the org being signed in to -
-                // that is what `matchedAccounts` means - so this sign-in's address labels them too
+                // that is what `storedEntries` means - so this sign-in's address labels them too
                 // wherever they are still carrying a placeholder (R7).
-                repairPlaceholderEmail(for: sibling, with: email)
+                repairStoredEntry(sibling, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, email: email)
             }
             if !siblings.isEmpty {
                 logger.info("Re-auth: refreshed \(siblings.count) sibling account(s) of the chosen org")
@@ -1675,7 +1677,7 @@ class AuthManager: NSObject, ObservableObject {
         if accountStore.addAccount(account) {
             // The chosen org is newly stored, so it is not part of the repaired count - only the
             // siblings this sign-in rescued alongside it are (R6). Same basis as the manual picker
-            // with `pickedOrgWasStored` false, so adding an org that rescued one stored sibling
+            // when it adds an org, so adding an org that rescued one stored sibling
             // reports "Refreshed 1 organization." on both paths rather than only on the paste box.
             let siblings = refreshSiblings()
             accountStore.switchTo(account.id)
@@ -1689,12 +1691,7 @@ class AuthManager: NSObject, ObservableObject {
             // Re-authentication: update session key AND the full cookie header so the next
             // API call primes the jar with the fresh Cloudflare / CSRF cookies, not the stale
             // pair that was paired with the previous sessionKey.
-            accountStore.updateSessionKey(existing.id, sessionKey, cookieHeader: cookieHeader)
-            // Re-auth is also when a changed plan shows up, so refresh it here and not only on the
-            // add path above (R4).
-            refreshStoredPlan(for: existing, from: [org])
-            // And it is when a placeholder label can finally be replaced with the real address (R7).
-            repairPlaceholderEmail(for: existing, with: email)
+            repairStoredEntry(existing, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: [org], email: email)
             // The chosen org WAS already stored, so it counts as repaired along with its siblings.
             let siblings = refreshSiblings()
             accountStore.switchTo(existing.id)
@@ -1900,42 +1897,43 @@ class AuthManager: NSObject, ObservableObject {
         pendingManualSignIn = nil
         // The user can take minutes over the picker, and the entries can change meanwhile.
         if let stop = reasonToStop(ctx.orgs, ctx.check) { return stop }
-        // Read before the write, because afterwards every route below has an entry for this org and
-        // the two cases are indistinguishable. A picked org that was already stored for this person is
-        // a repair and counts towards the confirmation; a newly added one is not.
-        let pickedOrgWasStored = accountStore.entry(org: org.uuid, person: ctx.email) != nil
-        // Also read before the write, which switches: of two entries for one org the active one is
+        return addManualAccount(org: org, orgs: ctx.orgs, sessionKey: ctx.sessionKey,
+                                cookieHeader: ctx.cookieHeader, email: ctx.email)
+    }
+
+    /// Add or refresh the chosen org for a pasted sign-in, then refresh every other stored org the same
+    /// credentials cover. Shared by the picker and by the route with only one org to choose.
+    private func addManualAccount(org: Organization, orgs: [Organization], sessionKey: String,
+                                  cookieHeader: String?, email: String) -> ManualSignInResult {
+        // Read before the write, which switches: of two entries for one org the active one is
         // refreshed, and that means the one the user was viewing.
-        let siblings = storedEntries(in: ctx.orgs, person: ctx.email).filter { $0.organizationId != org.uuid }
-        let result = addOrReactivateManualAccount(org: org, sessionKey: ctx.sessionKey, cookieHeader: ctx.cookieHeader, email: ctx.email)
+        let siblings = storedEntries(in: orgs, person: email).filter { $0.organizationId != org.uuid }
+        let result = addOrReactivateManualAccount(org: org, sessionKey: sessionKey, cookieHeader: cookieHeader, email: email)
         // The sibling refresh runs ONLY behind this success check (KTD3). Picking an un-stored org
         // while at the entry limit returns .accountLimitReached, and repairing siblings first would
         // report a limit error having already rewritten several entries' credentials.
-        guard case .success(let name, _) = result else { return result }
-        // The same credentials that just repaired (or added) the picked org are good for every other
+        guard case .success(let name, let refreshedCount) = result else { return result }
+        // The same credentials that just repaired (or added) the chosen org are good for every other
         // stored org they enumerate, so repair those too instead of making the user pick, paste, and
-        // repeat per org (R2, issue #41). The picked entry is skipped: addOrReactivateManualAccount
+        // repeat per org (R2, issue #41). The chosen entry is skipped: addOrReactivateManualAccount
         // already wrote it, and it is now the active one.
         //
         // Jar order (KTD3): addOrReactivateManualAccount ends in switchTo, which primed the jar with
-        // the picked account's fresh cookies. Every entry written below is non-active, and
+        // the chosen account's fresh cookies. Every entry written below is non-active, and
         // AccountStore.updateSessionKey re-primes the jar only for the active entry, so this loop is
         // jar-neutral and switchTo stays the last jar-touching step. Unlike the all-already-stored
         // branch this route DOES switch, which is pre-existing behaviour R3 preserves.
         for sibling in siblings {
-            accountStore.updateSessionKey(sibling.id, ctx.sessionKey, cookieHeader: ctx.cookieHeader)
-            refreshStoredPlan(for: sibling, from: ctx.orgs)
-            // `ctx.email` is the label the discovery step resolved, so the pick route repairs the
-            // picked org's stored siblings with the same address the add site used (R7).
-            repairPlaceholderEmail(for: sibling, with: ctx.email)
+            repairStoredEntry(sibling, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, email: email)
         }
         if !siblings.isEmpty {
-            logger.info("Manual sign-in pick: refreshed \(siblings.count) sibling account(s) of the picked org")
+            logger.info("Manual sign-in: refreshed \(siblings.count) sibling account(s) of the chosen org")
         }
-        // Re-report the success with the repaired total. Without this the picker route would confirm
+        // Re-report the success with the repaired total. Without this the paste box would confirm
         // "Signed in as X" having also rescued X's siblings, which is the silent half of the same
-        // bug R6 exists to close (R6, issue #41).
-        return .success(name, refreshedCount: siblings.count + (pickedOrgWasStored ? 1 : 0))
+        // bug R6 exists to close (R6, issue #41). An org that was already stored is itself a repair
+        // and is in `refreshedCount`; a newly added one is not.
+        return .success(name, refreshedCount: refreshedCount + siblings.count)
     }
 
     /// Parse a pasted credential into a `sessionKey` and (when present) the full cookie header.
@@ -1995,7 +1993,7 @@ class AuthManager: NSObject, ObservableObject {
         // healthy account expired and stops polling, and Branch B below fires no success callback,
         // so nothing would start it again.
         //
-        // `defer` rather than a call on each route: this function has ten exits including a throw,
+        // `defer` rather than a call on each route: this function has many exits including a throw,
         // and a missed one leaves polling dead until the app restarts - worse than the race being
         // fixed. The pause covers the network window ONLY: the `.needsChoice` route returns here to
         // show the SwiftUI picker, which waits on a person, so the resume fires and
@@ -2083,11 +2081,9 @@ class AuthManager: NSObject, ObservableObject {
                 }
                 var refreshedIds: Set<UUID> = []
                 for account in toRefresh {
-                    accountStore.updateSessionKey(account.id, sessionKey, cookieHeader: cookieHeader)
-                    refreshStoredPlan(for: account, from: orgs)
                     // The paste twin of the browser all-stored repair: this is the route an existing
                     // user reaches, so it is where their placeholder labels get corrected (R7).
-                    repairPlaceholderEmail(for: account, with: email)
+                    repairStoredEntry(account, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, email: email)
                     refreshedIds.insert(account.id)
                 }
                 // Gate on the refreshed SET, never on a single matched entry (KTD1). `matchedAccount`
@@ -2120,22 +2116,16 @@ class AuthManager: NSObject, ObservableObject {
                                                activeAccountRefreshed: activeAccountRefreshed)
             }
 
-            // This person's stored API entries, which `selectOrg` left out. The session is good for them
-            // too. Read before the write and refreshed after it, as in `completeManualSignIn`.
-            let siblings = storedEntries(in: orgs, person: email).filter { $0.organizationId != selectedOrg.uuid }
-            let result = addOrReactivateManualAccount(org: selectedOrg, sessionKey: sessionKey, cookieHeader: cookieHeader, email: email)
+            // The siblings here can only be this person's stored API entries, which `selectOrg` left out.
+            let result = addManualAccount(org: selectedOrg, orgs: orgs, sessionKey: sessionKey,
+                                          cookieHeader: cookieHeader, email: email)
             // Only a successful add/reactivate (which re-primes the jar to the new account via
             // switchTo) should leave the jar mutated; a limit-reached result must restore.
-            guard case .success(let name, let refreshedCount) = result else {
+            guard case .success = result else {
                 restoreActiveJar()
                 return result
             }
-            for sibling in siblings {
-                accountStore.updateSessionKey(sibling.id, sessionKey, cookieHeader: cookieHeader)
-                refreshStoredPlan(for: sibling, from: orgs)
-                repairPlaceholderEmail(for: sibling, with: email)
-            }
-            return .success(name, refreshedCount: refreshedCount + siblings.count)
+            return result
         } catch {
             logger.error("Manual sign-in org discovery failed: \(error.localizedDescription)")
             restoreActiveJar()
@@ -2157,17 +2147,12 @@ class AuthManager: NSObject, ObservableObject {
             // plain "Signed in as X" it always was (R6).
             return .success(accountStore.disambiguatedName(for: account), refreshedCount: 0)
         } else if let existing = accountStore.entry(org: org.uuid, person: email) {
-            accountStore.updateSessionKey(existing.id, sessionKey, cookieHeader: cookieHeader)
-            // Same reason as the browser twin: a re-auth is when a changed plan becomes visible (R4).
-            refreshStoredPlan(for: existing, from: [org])
-            // Same as the browser twin: a re-auth is when a placeholder label can be replaced (R7).
-            repairPlaceholderEmail(for: existing, with: email)
+            repairStoredEntry(existing, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: [org], email: email)
             accountStore.switchTo(existing.id)
             logger.info("Manual sign-in reactivated an existing account")
             onAuthSuccess?()
             // An existing entry rewritten with fresh credentials IS a repair, so it counts as one.
-            // Both callers report their own total instead once they have refreshed the siblings the
-            // same sign-in also rescued.
+            // The caller adds the siblings the same sign-in also rescued.
             //
             // Re-read the entry for the confirmation instead of naming `existing`: `Account` is a
             // struct, so that copy still carries the label the repair above has just replaced, and
