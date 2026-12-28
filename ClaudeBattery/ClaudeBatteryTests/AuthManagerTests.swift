@@ -38,7 +38,10 @@ final class AuthManagerTests: XCTestCase {
     private func makeAuthManager() -> AuthManager {
         let storage = StorageService(defaults: defaults, prefix: "cb_")
         let accountStore = AccountStore(storage: storage)
-        return AuthManager(storage: storage, accountStore: accountStore, session: mockSession)
+        let auth = AuthManager(storage: storage, accountStore: accountStore, session: mockSession)
+        // Never the real browser. A test that expects a page there sets its own.
+        auth.openInBrowser = { XCTFail("opened in the browser: \($0)") }
+        return auth
     }
 
     /// Create an HTTPCookie with the given properties, defaulting to a valid session cookie.
@@ -287,6 +290,40 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.loginState, .idle, "State resets to idle so the user can retry")
     }
 
+    /// The card lies inside the web view, and AppKit hands on what a view does not take.
+    @MainActor
+    func testOverlay_keepsClicksAndScrollingOffThePageUnderIt() throws {
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 40, wheel2: 0, wheel3: 0)
+            .flatMap(NSEvent.init(cgEvent:)))
+        func click(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        for state in [LoginState.signingIn, .error("boom"), .error(AuthManager.ssoCardMessage)] {
+            let auth = makeAuthManager()
+            let login = makeLoginWebView()
+            auth.loginWebView = login
+            auth.loginState = state
+            login.layoutSubtreeIfNeeded()
+            let label = try XCTUnwrap(overlayViews(login).first { $0 is NSTextField })
+            for (part, target) in [("blank part", login.hitTest(NSPoint(x: 5, y: 5))), ("text", label)] {
+                let target = try XCTUnwrap(target)
+                XCTAssertTrue(overlayViews(login).contains(target), "setup: \(state) \(part)")
+                target.mouseDown(with: try click(.leftMouseDown))
+                target.mouseDragged(with: try click(.leftMouseDragged))
+                target.mouseUp(with: try click(.leftMouseUp))
+                target.rightMouseDown(with: try click(.rightMouseDown))
+                target.rightMouseDragged(with: try click(.rightMouseDragged))
+                target.rightMouseUp(with: try click(.rightMouseUp))
+                target.otherMouseDown(with: try click(.otherMouseDown))
+                target.otherMouseDragged(with: try click(.otherMouseDragged))
+                target.otherMouseUp(with: try click(.otherMouseUp))
+                target.scrollWheel(with: scroll)
+                XCTAssertEqual(login.mouseEvents, [], "\(state) \(part)")
+            }
+        }
+    }
+
     @MainActor
     func testRetryLogin_resetsCaptureState() {
         let auth = makeAuthManager()
@@ -381,8 +418,10 @@ final class AuthManagerTests: XCTestCase {
     @MainActor
     func testEmailCodeAlert_copyGuidesToEmailAndManualFallback() {
         let copy = AuthManager.makeEmailCodeAlert().informativeText
-        XCTAssertTrue(copy.contains("enter the code Claude sends you"),
-                      "Copy must steer to the email-code path")
+        XCTAssertTrue(copy.contains("choose \"Continue with email\". Claude emails you a link or a code."),
+                      "Copy must steer to the email path and say what arrives: \(copy)")
+        XCTAssertTrue(copy.contains("If the link shows a code in your browser, enter it in this window under \"Enter verification code\"."),
+                      "The link opens in the browser, so the copy must say where its code goes: \(copy)")
         XCTAssertTrue(copy.lowercased().contains("manually under settings"),
                       "Copy must point stuck users (Google/passkey accounts) to the paste floor (G1-B-safe)")
     }
@@ -456,6 +495,51 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertNil(AuthManager.parsePastedCredentials("hello there this is not a cookie"))
         XCTAssertNil(AuthManager.parsePastedCredentials(""))
         XCTAssertNil(AuthManager.parsePastedCredentials("sessionKey="), "Empty sessionKey value is unusable")
+    }
+
+    @MainActor
+    func testParsePastedCredentials_headerNameAndLineBreaksComeOff_andEveryCookieStays() {
+        for (pasted, header) in [
+            ("Cookie: a=1; sessionKey=sk-good", "a=1; sessionKey=sk-good" as String?),
+            ("Cookie: sessionKey=sk-good; __cf_bm=x\n", "sessionKey=sk-good; __cf_bm=x"),
+            ("COOKIE:sessionKey=sk-good; a=1", "sessionKey=sk-good; a=1"),
+            ("cookie: sessionKey=sk-good", nil),
+            ("Cookie: sk-good", nil),
+            ("a=1; b=2\nsessionKey=sk-good", "a=1; b=2; sessionKey=sk-good"),
+            ("a=1; b=2;\r\n  sessionKey=sk-good", "a=1; b=2; sessionKey=sk-good"),
+            ("Cookie:\na=1; sessionKey=sk-good", "a=1; sessionKey=sk-good"),
+            ("cookie: a=1\n\ncookie: sessionKey=sk-good", "a=1; sessionKey=sk-good")
+        ] {
+            let parsed = AuthManager.parsePastedCredentials(pasted)
+            XCTAssertEqual(parsed?.sessionKey, "sk-good", pasted.debugDescription)
+            XCTAssertEqual(parsed?.cookieHeader, header, pasted.debugDescription)
+        }
+    }
+
+    /// Only the ends are trimmed, as before.
+    @MainActor
+    func testParsePastedCredentials_cleanHeaderComesBackByteForByte() {
+        for header in ["a=1;b=2;sessionKey=sk-good", "a=1;  sessionKey=sk-good;", "sessionKey=sk-good; a=\"x y\"; b==\t=",
+                       "sessionKey=sk-good; note=Cookie: x"] {
+            let parsed = AuthManager.parsePastedCredentials(" \(header) ")
+            XCTAssertEqual(parsed?.sessionKey, "sk-good", header)
+            XCTAssertEqual(parsed?.cookieHeader, header)
+        }
+    }
+
+    /// With the header's name left on, the first cookie goes out as "Cookie: __cf_bm" and Claude never
+    /// sees it.
+    @MainActor
+    func testManualSignIn_wholeCookieLine_sendsAndStoresEveryCookie() async {
+        let auth = makeAuthManager()
+        mockSession.responseData = Data(#"[{"uuid": "org-line"}]"#.utf8)
+
+        let result = await auth.manualSignIn("Cookie: __cf_bm=cf;\nsessionKey=sk-line")
+
+        XCTAssertEqual(result, .success("Account 1", refreshedCount: 0))
+        XCTAssertEqual(auth.accountStore.accounts.first?.allCookieHeader, "__cf_bm=cf; sessionKey=sk-line")
+        let sent = HTTPCookieStorage.shared.cookies(for: URL(string: "https://claude.ai")!) ?? []
+        XCTAssertEqual(sent.map { "\($0.name)=\($0.value)" }.sorted(), ["__cf_bm=cf", "sessionKey=sk-line"])
     }
 
     @MainActor
@@ -873,6 +957,19 @@ final class AuthManagerTests: XCTestCase {
         for host in ["evilhcaptcha.com", "hcaptcha.com.evil.com",
                      "newassets.hcaptcha.com.attacker.net", "hcaptcha.co"] {
             XCTAssertFalse(auth.isAllowedDomain(host), "\(host) must be rejected (pattern #2)")
+        }
+    }
+
+    /// Cloudflare's "verify you are human" box draws in a frame on exactly this host.
+    @MainActor
+    func testDecidePolicy_cloudflareVerificationBoxLoads_andLookalikesStayBlocked() {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        XCTAssertEqual(decide(auth, login, makeSubframeAction("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2")), .allow)
+        for host in ["evilchallenges.cloudflare.com", "challenges.cloudflare.com.evil.com", "cloudflare.com",
+                     "dash.cloudflare.com", "challenges-cloudflare.com", "challenges.cloudflare.com@evil.com"] {
+            XCTAssertEqual(decide(auth, login, makeSubframeAction("https://\(host)/turnstile")), .cancel, "\(host) must be rejected")
         }
     }
 
@@ -5587,6 +5684,323 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.loginState, .idle, "An allowed popup never touches the login state")
     }
 
+    // MARK: - Links and popups on the sign-in page
+
+    /// What WebKit does when the page in `webView` asks for a new window.
+    @MainActor
+    private func openWindow(_ auth: AuthManager, from webView: WKWebView, _ url: String, _ type: WKNavigationType) -> WKWebView? {
+        auth.webView(webView, createWebViewWith: WKWebViewConfiguration(), for: makeNilTargetAction(url, navigationType: type),
+                     windowFeatures: WKWindowFeatures())
+    }
+
+    @MainActor
+    func testClickedLinkForANewWindow_opensInTheBrowserAndLeavesTheFormInView() {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+        var opened: [String] = []
+        auth.openInBrowser = { opened.append($0.absoluteString) }
+
+        XCTAssertNil(openWindow(auth, from: login, "https://www.anthropic.com/legal/privacy?lang=en#top", .linkActivated))
+        XCTAssertEqual(opened, ["https://www.anthropic.com/legal/privacy?lang=en#top"])
+        XCTAssertNil(auth.popupWebView)
+        XCTAssertEqual(login.subviews.filter { $0 is WKWebView }, [])
+        XCTAssertEqual(auth.loginState, .idle)
+
+        // The browser gets only what the window itself may show.
+        XCTAssertNil(openWindow(auth, from: login, "https://policies.example/privacy", .linkActivated))
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(records(kind: "nav-decision", from: diagnostics).map { $0["host"] as? String }, ["policies.example"])
+        XCTAssertEqual(auth.loginState, .idle)
+
+        // A link without a new window is a step of the sign-in.
+        let step = WebKitFakes.action(url: "https://claude.ai/login/code", targetFrame: WebKitFakes.frame(isMainFrame: true),
+                                      navigationType: .linkActivated)
+        XCTAssertEqual(decide(auth, login, step), .allow)
+        XCTAssertEqual(opened.count, 1)
+
+        // Google opens its sign-in from script.
+        let popup = openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other)
+        XCTAssertNotNil(popup)
+        XCTAssertTrue(popup?.superview === login)
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    /// Which of the two WebKit calls a link, on a real page. No address is loaded: the relay lets
+    /// nothing but about:blank through.
+    @MainActor
+    func testRealPage_linksGoToTheBrowser_scriptPopupsMount_andStepsStayInTheWindow() async throws {
+        let auth = makeAuthManager()
+        var opened: [String] = []
+        auth.openInBrowser = { opened.append($0.absoluteString) }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let login = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: config)
+        let relay = OfflineRelay(auth: auth)
+        login.navigationDelegate = relay
+        login.uiDelegate = relay
+        auth.loginWebView = login
+        login.loadHTMLString("""
+            <a id=terms target=_blank rel=noopener href="https://www.anthropic.com/legal/terms">Terms</a>
+            <a id=step href="https://claude.ai/login/code">Enter verification code</a>
+            <button id=google onclick="window.open('https://accounts.google.com/o/oauth2', 'g', 'width=400,height=600')">Google</button>
+            <a id=blank href="#" onclick="window.open('about:blank'); return false">Google</a>
+            """, baseURL: nil)
+        let loaded = await waitUntil(timeout: 20) { relay.finished }
+        XCTAssertTrue(loaded, "setup")
+        func press(_ id: String) async throws {
+            _ = try await login.evaluateJavaScript("document.getElementById('\(id)').click(); 1")
+        }
+
+        try await press("terms")
+        await waitUntil { !opened.isEmpty || auth.popupWebView != nil }
+        XCTAssertEqual(opened, ["https://www.anthropic.com/legal/terms"])
+        XCTAssertNil(auth.popupWebView)
+
+        try await press("step")
+        await waitUntil { !relay.steps.isEmpty }
+        XCTAssertEqual(relay.steps, ["https://claude.ai/login/code"])
+        XCTAssertNil(auth.popupWebView)
+
+        for id in ["google", "blank"] {
+            try await press(id)
+            let mounted = await waitUntil { auth.popupWebView?.superview === login }
+            XCTAssertTrue(mounted, id)
+            auth.popupBackTapped()
+            XCTAssertNil(auth.popupWebView, id)
+        }
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    /// Google's Help, Privacy and Terms are such links, on hosts the window may show.
+    @MainActor
+    func testWindowRequestedByThePopup_leavesThePopupOnScreen() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        var opened: [String] = []
+        auth.openInBrowser = { opened.append($0.absoluteString) }
+        let google = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+
+        XCTAssertNil(openWindow(auth, from: google, "https://support.google.com/accounts", .linkActivated))
+        XCTAssertEqual(opened, ["https://support.google.com/accounts"])
+        for url in ["https://support.google.com/accounts", "about:blank"] {
+            XCTAssertNil(openWindow(auth, from: google, url, .other), url)
+        }
+
+        XCTAssertTrue(google.superview === login)
+        XCTAssertTrue(auth.popupWebView === google)
+        XCTAssertEqual(google.subviews.filter { $0 is WKWebView }, [])
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    /// A sign-in window with its title-bar links, built the way `presentLogin` builds it and never shown.
+    @MainActor
+    private func makeTitledWindow(_ auth: AuthManager) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 640), styleMask: [.titled, .closable, .resizable],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        auth.addTitlebarLinks(to: window)
+        return window
+    }
+
+    /// The links a user can see and click. AppKit draws an item at the side of the title bar whatever
+    /// its `isHidden` says, so this looks at the buttons.
+    @MainActor
+    private func visibleTitlebarLinks(_ window: NSWindow) -> [NSButton] {
+        window.layoutIfNeeded()
+        return window.titlebarAccessoryViewControllers.flatMap { $0.view.subviews }
+            .compactMap { $0 as? NSButton }.filter { $0.window === window && !$0.isHiddenOrHasHiddenAncestor }
+    }
+
+    /// A hidden link leaves its room to the one that shows, or that one would sit on the title.
+    @MainActor
+    func testTitlebarLinks_eachShowsAtTheEdgeOfTheWindowOnlyWhileItIsNeeded() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let window = makeTitledWindow(auth)
+        func titles() -> [String] { visibleTitlebarLinks(window).map(\.title) }
+        func rightEdge() throws -> CGFloat {
+            let link = try XCTUnwrap(visibleTitlebarLinks(window).first)
+            return link.convert(link.bounds, to: nil).maxX
+        }
+        XCTAssertEqual(titles(), [])
+
+        decide(auth, login, makeMainFrameAction("https://login.microsoftonline.com/t/oauth2/authorize"))
+        XCTAssertEqual(titles(), ["Sign in manually instead"])
+        let edge = try rightEdge()
+
+        _ = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+        XCTAssertEqual(titles(), ["Sign in manually instead", "Back to sign-in"])
+        let links = visibleTitlebarLinks(window).map { $0.convert($0.bounds, to: nil) }
+        XCTAssertLessThan(try XCTUnwrap(links.last).maxX, try XCTUnwrap(links.first).minX, "side by side")
+
+        decide(auth, login, makeMainFrameAction("https://claude.ai/sso-callback"))
+        XCTAssertEqual(titles(), ["Back to sign-in"])
+        XCTAssertEqual(try rightEdge(), edge, accuracy: 1)
+
+        auth.popupBackTapped()
+        XCTAssertEqual(titles(), [])
+    }
+
+    @MainActor
+    func testBackLink_showsOnlyWhileAPopupIsOpen() throws {
+        let ends: [(name: String, end: @MainActor (AuthManager, WKWebView) -> Void)] = [
+            ("the link", { auth, _ in auth.popupBackTapped() }),
+            ("the popup closing itself", { $0.webViewDidClose($1) }),
+            ("a blocked page", { self.decide($0, $1, self.makeMainFrameAction("https://acme.okta.com/app/sso")) }),
+            ("a page that cannot load", { self.failLoad($0, $1, NSURLErrorNotConnectedToInternet) })
+        ]
+        for (name, end) in ends {
+            let auth = makeAuthManager()
+            let login = makeLoginWebView()
+            auth.loginWebView = login
+            let window = makeTitledWindow(auth)
+            XCTAssertEqual(visibleTitlebarLinks(window), [], "no popup yet")
+
+            let popup = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+            XCTAssertEqual(visibleTitlebarLinks(window).map(\.title), ["Back to sign-in"], name)
+
+            end(auth, popup)
+            XCTAssertEqual(visibleTitlebarLinks(window), [], name)
+            XCTAssertNil(popup.superview, name)
+        }
+    }
+
+    @MainActor
+    func testBackLinkTapped_closesThePopupAndResetsTheTitle_andKeepsThePageUnderIt() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        auth.loginWindowController = NSWindowController(window: window)
+        let back = AuthManager.makePopupBackLinkAccessory(target: auth)
+        let popup = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+        window.title = "Sign in to Claude: accounts.google.com"
+
+        let button = try XCTUnwrap(back.view.subviews.compactMap { $0 as? NSButton }.first)
+        XCTAssertEqual(button.title, "Back to sign-in")
+        button.performClick(nil)
+
+        XCTAssertNil(auth.popupWebView)
+        XCTAssertNil(popup.superview)
+        // Or a late failure of the closed popup would put the error card over the form.
+        XCTAssertNil(popup.navigationDelegate)
+        XCTAssertNil(popup.uiDelegate)
+        XCTAssertEqual(window.title, "Sign in to Claude")
+        XCTAssertTrue(auth.loginWebView === login)
+        XCTAssertEqual(login.loads, [], "the page keeps the code or address already typed")
+        XCTAssertEqual(auth.loginState, .idle)
+    }
+
+    // MARK: - The 10-minute timeout
+
+    /// The email step and the code step are one page, so no load reports that the user moved on.
+    @MainActor
+    func testLoginTimeout_startsAgainWhenTheWindowLosesOrGainsFocus() async throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let window: NSWindowDelegate = auth
+        auth.webView(login, didFinish: nil)
+        var deadline = try XCTUnwrap(auth.loginTimeoutDeadline)
+        var timeout = try XCTUnwrap(auth.loginTimeoutTask)
+        XCTAssertEqual(deadline.timeIntervalSinceNow, 600, accuracy: 5)
+
+        for (name, change) in [("left for the email", { window.windowDidResignKey?(Notification(name: NSWindow.didResignKeyNotification)) }),
+                               ("came back with the code", { window.windowDidBecomeKey?(Notification(name: NSWindow.didBecomeKeyNotification)) })] {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            change()
+            let moved = try XCTUnwrap(auth.loginTimeoutDeadline)
+            XCTAssertGreaterThan(moved, deadline, name)
+            XCTAssertEqual(moved.timeIntervalSinceNow, 600, accuracy: 5, name)
+            deadline = moved
+            let restarted = try XCTUnwrap(auth.loginTimeoutTask)
+            XCTAssertTrue(timeout.isCancelled, "\(name): the earlier one no longer closes the window")
+            XCTAssertFalse(restarted.isCancelled, name)
+            timeout = restarted
+        }
+    }
+
+    @MainActor
+    func testLoginTimeout_focusNeverStartsOneThatIsNotRunning() async {
+        mockSession.responseData = orgList("org-new")
+        let auth = makeAuthManager()
+        let window: NSWindowDelegate = auth
+        func changeFocus() {
+            window.windowDidResignKey?(Notification(name: NSWindow.didResignKeyNotification))
+            window.windowDidBecomeKey?(Notification(name: NSWindow.didBecomeKeyNotification))
+        }
+        changeFocus()
+        XCTAssertNil(auth.loginTimeoutDeadline, "none was started")
+
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        auth.webView(login, didFinish: nil)
+        let timeout = auth.loginTimeoutTask
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+        await login.configuration.websiteDataStore.httpCookieStore.setCookie(makeCookie(value: "sk-new"))
+        let finished = await waitUntil(timeout: 20) { auth.loginWebView == nil }
+        XCTAssertTrue(finished, "setup: \(auth.loginState)")
+        XCTAssertNil(auth.loginTimeoutDeadline, "the sign-in is finished")
+        XCTAssertEqual(timeout?.isCancelled, true)
+        // A closing window loses focus after its teardown.
+        changeFocus()
+        XCTAssertNil(auth.loginTimeoutDeadline, "a cancelled timeout stays cancelled")
+    }
+
+    // MARK: - What the sign-in window writes down
+
+    /// The user turns logging on to report a sign-in that is stuck, and the cookies no longer change.
+    @MainActor
+    func testCookieNames_areWrittenOnceWhenLoggingIsTurnedOnDuringASignIn() async {
+        let auth = makeAuthManager()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let login = LoadRecordingWebView(frame: .zero, configuration: config)
+        await config.websiteDataStore.httpCookieStore.setCookie(makeCookie(name: "activitySessionId", value: "a"))
+        auth.loginWebView = login
+        // Another web view closing reads the cookies the way the timer does.
+        func readCookies() async {
+            for _ in 0..<3 {
+                auth.webViewDidClose(WKWebView(frame: .zero, configuration: WKWebViewConfiguration()))
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        auth.diagnostics = DiagnosticsLogger(directoryOverride: FileManager.default.temporaryDirectory, enabledOverride: false)
+        await readCookies()
+
+        let on = makeDiagnostics()
+        auth.diagnostics = on
+        await readCookies()
+
+        let written = records(kind: "cookie-store-poll", from: on)
+        XCTAssertEqual(written.map { $0["names"] as? [[String: String]] }, [[["name": "activitySessionId", "domain": "claude.ai"]]])
+    }
+
+    /// The host can be the user's employer.
+    @MainActor
+    func testBlockedPopup_hostIsInTheDiagnosticsFileAndNotInTheSystemLog() throws {
+        let host = "idp-\(UUID().uuidString.prefix(8).lowercased()).example"
+        let start = Date()
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+
+        XCTAssertNil(openWindow(auth, from: login, "https://\(host)/sso?code=x", .other))
+
+        XCTAssertEqual(records(kind: "nav-decision", from: diagnostics).map { $0["host"] as? String }, [host])
+        let lines = try readableSystemLog(since: start)
+        XCTAssertTrue(lines.contains("Blocked popup to disallowed URL (scheme https)"), "\(lines)")
+        XCTAssertFalse(lines.contains { $0.contains(host) }, "\(lines)")
+    }
+
     // MARK: - LoginState equality
 
     func testLoginStateEquality() {
@@ -5680,12 +6094,56 @@ final class FakeNavigationAction: WKNavigationAction {
 }
 
 /// Records what the sign-in window was asked to load and loads nothing, so no test reaches claude.ai.
+/// Records the clicks and scrolling that reach the page as well.
 final class LoadRecordingWebView: WKWebView {
     private(set) var loads: [URLRequest] = []
+    private(set) var mouseEvents: [NSEvent.EventType] = []
 
     override func load(_ request: URLRequest) -> WKNavigation? {
         loads.append(request)
         return nil
+    }
+
+    override func mouseDown(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func mouseDragged(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func mouseUp(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func rightMouseDown(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func rightMouseDragged(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func rightMouseUp(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func otherMouseDown(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func otherMouseDragged(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func otherMouseUp(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func scrollWheel(with event: NSEvent) { mouseEvents.append(event.type) }
+}
+
+/// Stands between a real page and the manager under test. It asks the manager everything WebKit asks,
+/// then lets only about:blank load, so a test page never reaches the network.
+@MainActor
+private final class OfflineRelay: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private let auth: AuthManager
+    private(set) var finished = false
+    /// Addresses the manager let the page itself move to.
+    private(set) var steps: [String] = []
+
+    init(auth: AuthManager) { self.auth = auth }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished = true }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        auth.webView(webView, decidePolicyFor: action) { policy in
+            guard let url = action.request.url, url.scheme != "about", action.targetFrame != nil else {
+                return decisionHandler(policy)
+            }
+            if policy == .allow { self.steps.append(url.absoluteString) }
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        let popup = auth.webView(webView, createWebViewWith: configuration, for: action, windowFeatures: windowFeatures)
+        return action.request.url?.scheme == "about" ? popup : nil
     }
 }
 

@@ -88,7 +88,12 @@ class AuthManager: NSObject, ObservableObject {
     var loginWebView: WKWebView?
     // internal for @testable access in AuthManagerTests and PopoverStateTests (presentLogin on an open window)
     var loginWindowController: NSWindowController?
-    private var loginTimeoutTask: Task<Void, Never>?
+    /// Closes the window when the timeout is reached.
+    // internal for @testable access in AuthManagerTests
+    private(set) var loginTimeoutTask: Task<Void, Never>?
+    /// When the timeout will close the window. Nil while none is running.
+    // internal for @testable access in AuthManagerTests
+    private(set) var loginTimeoutDeadline: Date?
     private var orgDiscoveryTask: Task<Void, Never>?
     /// Stored continuation for the in-progress org-picker sheet, so a teardown can resume it
     /// (resume-once via `resumeOrgPicker`) instead of leaking the suspended `fetchOrganizationId`
@@ -132,7 +137,16 @@ class AuthManager: NSObject, ObservableObject {
     /// shutdown. Required for "Continue with Google" - without it, `window.open()` returns nil
     /// and Google OAuth fails immediately.
     // internal for @testable access in AuthManagerTests (popup teardown test)
-    var popupWebView: WKWebView?
+    var popupWebView: WKWebView? {
+        didSet { popupBackLinkAccessory?.isHidden = popupWebView == nil }
+    }
+    /// The "Back to sign-in" link in the sign-in window's title bar, shown while a popup covers the
+    /// sign-in page. A popup whose page never closes itself has no other way out.
+    // internal for @testable access in AuthManagerTests (presentLogin builds a real window)
+    var popupBackLinkAccessory: NSTitlebarAccessoryViewController?
+    /// Opens a page in the user's default browser. Tests replace it, so none opens a real one.
+    // internal for @testable access in AuthManagerTests
+    var openInBrowser: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// Sink for the navigation records this class writes (`nav-decision`, `nav-failed`) and for its
     /// `login-state` record.
     /// Production keeps the shared logger; tests inject an enabled logger on a temp directory
@@ -388,9 +402,7 @@ class AuthManager: NSObject, ObservableObject {
         window.level = .floating
         window.center()
         window.delegate = self
-        let linkAccessory = Self.makeManualSignInLinkAccessory(target: self)
-        window.addTitlebarAccessoryViewController(linkAccessory)
-        manualSignInLinkAccessory = linkAccessory
+        addTitlebarLinks(to: window)
 
         let controller = NSWindowController(window: window)
         self.loginWindowController = controller
@@ -445,7 +457,7 @@ class AuthManager: NSObject, ObservableObject {
     static func makeEmailCodeAlert() -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Sign in with an email code"
-        alert.informativeText = "To sign in, choose \"Continue with email\" and enter the code Claude sends you. If your company uses single sign-on (SSO), choose SSO on the sign-in page instead. Google and passkey sign-in aren't available in this sign-in window. If you get stuck, you can sign in manually under Settings."
+        alert.informativeText = "To sign in, choose \"Continue with email\". Claude emails you a link or a code. If the link shows a code in your browser, enter it in this window under \"Enter verification code\". If your company uses single sign-on (SSO), choose SSO on the sign-in page instead. Google and passkey sign-in aren't available in this sign-in window. If you get stuck, you can sign in manually under Settings."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Ok, I'll login with email code")
         return alert
@@ -453,9 +465,11 @@ class AuthManager: NSObject, ObservableObject {
 
     /// Arm (or re-arm) the 10-minute inactivity timeout that tears down the login window.
     /// Armed before the U3 modal so an un-dismissed modal cannot wedge the window, and re-armed
-    /// on every `didFinish` so an actively-signing-in user is never timed out mid-flow.
+    /// on every `didFinish` and every time the window gains or loses focus, so an actively-signing-in
+    /// user is never timed out mid-flow.
     private func armLoginTimeout() {
         loginTimeoutTask?.cancel()
+        loginTimeoutDeadline = Date().addingTimeInterval(10 * 60)
         loginTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 10 * 60 * 1_000_000_000)
             guard !Task.isCancelled, let self else { return }
@@ -499,15 +513,17 @@ class AuthManager: NSObject, ObservableObject {
             #if DEBUG
             logger.debug("Cookie store poll — \(cookies.count) cookies: \(names)")
             #endif
-            // REL-03: emit only when the cookie set changes (the poll fires every 0.2s).
-            if names != lastPolledCookieNames {
+            // REL-03: emit only when the cookie set changes (the poll fires every 0.2s). Remembered
+            // only while logging is on, or a list seen before the user turned it on would never be
+            // written.
+            if diagnostics.diagnosticLoggingEnabled, names != lastPolledCookieNames {
                 lastPolledCookieNames = names
                 // DI-04: emit name+domain as STRUCTURED pairs, not a `name=domain` string. The
                 // string form is key=value shaped, so the redactor rewrites the domain of
                 // credential-named cookies (sessionKey=.claude.ai -> sessionKey=REDACTED_LEN_n);
                 // structured pairs keep the domain as diagnostic signal. The cookie VALUE is never read.
                 let cookiePairs = cookies.map { ["name": $0.name, "domain": $0.domain] }
-                DiagnosticsLogger.shared.emitMilestone(kind: "cookie-store-poll", payload: [
+                diagnostics.emitMilestone(kind: "cookie-store-poll", payload: [
                     "count": cookies.count,
                     "names": cookiePairs
                 ])
@@ -542,6 +558,7 @@ class AuthManager: NSObject, ObservableObject {
         resumeOrgPicker(with: nil)
         loginTimeoutTask?.cancel()
         loginTimeoutTask = nil
+        loginTimeoutDeadline = nil
         cookieEnumerationTask?.cancel()
         cookieEnumerationTask = nil
         orgDiscoveryTask?.cancel()
@@ -558,6 +575,7 @@ class AuthManager: NSObject, ObservableObject {
         popupWebView?.stopLoading()
         popupWebView?.removeFromSuperview()
         popupWebView = nil
+        popupBackLinkAccessory = nil
         loginWebView?.stopLoading()
         loginWebView?.configuration.websiteDataStore.httpCookieStore.remove(self)
         #if DEBUG
@@ -637,7 +655,7 @@ class AuthManager: NSObject, ObservableObject {
     static let loginOverlayIdentifier = NSUserInterfaceItemIdentifier("ClaudeBatteryLoginOverlay")
 
     static func makeSigningInOverlay() -> NSView {
-        let container = NSVisualEffectView()
+        let container = LoginOverlayView()
         container.identifier = loginOverlayIdentifier
         container.material = .hudWindow
         container.blendingMode = .withinWindow
@@ -674,7 +692,7 @@ class AuthManager: NSObject, ObservableObject {
     /// The SSO card (issue #49) has its own title and makes guided manual sign-in the default,
     /// because trying again reaches the same blocked company sign-in page.
     private func makeErrorOverlay(message: String, singleSignOn: Bool) -> NSView {
-        let container = NSVisualEffectView()
+        let container = LoginOverlayView()
         container.identifier = Self.loginOverlayIdentifier
         container.material = .hudWindow
         container.blendingMode = .withinWindow
@@ -737,11 +755,30 @@ class AuthManager: NSObject, ObservableObject {
         requestManualSignIn(.singleSignOn)
     }
 
+    /// Put both title-bar links in the sign-in window, hidden until they are needed.
+    // internal for @testable access in AuthManagerTests (presentLogin builds a real window)
+    func addTitlebarLinks(to window: NSWindow) {
+        let linkAccessory = Self.makeManualSignInLinkAccessory(target: self)
+        window.addTitlebarAccessoryViewController(linkAccessory)
+        manualSignInLinkAccessory = linkAccessory
+        let backAccessory = Self.makePopupBackLinkAccessory(target: self)
+        window.addTitlebarAccessoryViewController(backAccessory)
+        popupBackLinkAccessory = backAccessory
+    }
+
     /// "Sign in manually instead", a borderless link on the trailing side of the sign-in window's
     /// title bar. Starts hidden; `updateManualSignInLink` shows it.
     static func makeManualSignInLinkAccessory(target: AuthManager) -> NSTitlebarAccessoryViewController {
-        let button = NSButton(title: "Sign in manually instead", target: target,
-                              action: #selector(ssoManualSignInTapped))
+        makeTitlebarLink("Sign in manually instead", target: target, action: #selector(ssoManualSignInTapped))
+    }
+
+    /// "Back to sign-in", the same kind of link. Starts hidden; `popupWebView` shows it.
+    static func makePopupBackLinkAccessory(target: AuthManager) -> NSTitlebarAccessoryViewController {
+        makeTitlebarLink("Back to sign-in", target: target, action: #selector(popupBackTapped))
+    }
+
+    private static func makeTitlebarLink(_ title: String, target: AuthManager, action: Selector) -> NSTitlebarAccessoryViewController {
+        let button = NSButton(title: title, target: target, action: action)
         button.isBordered = false
         button.font = .preferredFont(forTextStyle: .callout)
         button.attributedTitle = NSAttributedString(string: button.title, attributes: [
@@ -757,11 +794,20 @@ class AuthManager: NSObject, ObservableObject {
             button.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
 
-        let accessory = NSTitlebarAccessoryViewController()
+        let accessory = TitlebarLinkController()
         accessory.layoutAttribute = .trailing
         accessory.view = container
+        accessory.shownWidth = container.frame.width
         accessory.isHidden = true
         return accessory
+    }
+
+    /// Close the popup. The sign-in page under it is as the user left it.
+    // internal for @testable access in AuthManagerTests
+    @objc func popupBackTapped() {
+        retirePopup()
+        // `didFinish` puts the popup's host in the title.
+        loginWindowController?.window?.title = "Sign in to Claude"
     }
 
     /// Show the title-bar link only while an SSO sign-in is on a WorkOS or Microsoft page and
@@ -1894,8 +1940,19 @@ class AuthManager: NSObject, ObservableObject {
 
     /// Parse a pasted credential into a `sessionKey` and (when present) the full cookie header.
     /// Returns nil when no usable `sessionKey` can be extracted. Pure + static for unit testing.
+    ///
+    /// A copied header can come with its name ("Cookie: ...") or over several lines. The name comes off
+    /// each line, or it would become part of the first cookie's name, and the lines are joined. A plain
+    /// header comes back unchanged.
     static func parsePastedCredentials(_ raw: String) -> (sessionKey: String, cookieHeader: String?)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = raw.components(separatedBy: .newlines)
+            .map { line -> String in
+                let line = line.trimmingCharacters(in: .whitespaces)
+                guard let name = line.range(of: "cookie:", options: [.caseInsensitive, .anchored]) else { return line }
+                return line[name.upperBound...].trimmingCharacters(in: .whitespaces)
+            }
+            .filter { !$0.isEmpty }
+            .reduce("") { $0.isEmpty ? $1 : $0 + ($0.hasSuffix(";") ? " " : "; ") + $1 }
         guard !trimmed.isEmpty else { return nil }
 
         // Full cookie header: contains a `sessionKey=…` pair somewhere in the string.
@@ -2211,6 +2268,8 @@ class AuthManager: NSObject, ObservableObject {
         host == "appleid.apple.com" ||
         host.hasSuffix(".appleid.apple.com") ||
         host.hasSuffix(".icloud.com") ||
+        // Cloudflare draws its "verify you are human" box in a frame on exactly this host.
+        host == "challenges.cloudflare.com" ||
         host.hasSuffix(".challenges.cloudflare.com") ||
         host == "cf-chl-widget.cloudflare.com" ||
         // Issue #52: the claude.ai login page loads its captcha challenge into a subframe from
@@ -2247,8 +2306,8 @@ class AuthManager: NSObject, ObservableObject {
     }
 
     /// Whether `host` is one of `ssoNavigationHosts`. Consulted for main-frame and subframe
-    /// navigation in the login window only, never for popups: a popup covers the whole login view
-    /// with no close control, so `allowsOAuthPopup` keeps `isAllowedDomain` alone.
+    /// navigation in the login window only, never for popups: a popup covers the whole login view,
+    /// so `allowsOAuthPopup` keeps `isAllowedDomain` alone.
     // internal for @testable access in AuthManagerTests
     static func isSSONavigationHost(_ host: String) -> Bool {
         ssoNavigationHosts.contains(host)
@@ -2370,6 +2429,33 @@ class AuthManager: NSObject, ObservableObject {
         popupWebView?.removeFromSuperview()
         popupWebView = nil
     }
+}
+
+/// A link at the side of the title bar. AppKit honours `isHidden` only on an item above or below the
+/// title bar, so hiding this one hides its view, and gives its room to the other link and the title.
+private final class TitlebarLinkController: NSTitlebarAccessoryViewController {
+    var shownWidth: CGFloat = 0
+    override var isHidden: Bool {
+        didSet {
+            view.isHidden = isHidden
+            view.setFrameSize(NSSize(width: isHidden ? 0 : shownWidth, height: view.frame.height))
+        }
+    }
+}
+
+/// The card over the sign-in page. It lies inside the web view, and AppKit passes on a mouse event a
+/// view does not take, so without these a click on the card would press what the page has under it.
+private final class LoginOverlayView: NSVisualEffectView {
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
 }
 
 // MARK: - WKNavigationDelegate
@@ -2504,8 +2590,8 @@ extension AuthManager: WKNavigationDelegate {
         // Check cookies on every page load (immediate check + polling handles the rest)
         reReadCookieStore(webView)
 
-        // Reset timeout on every navigation — proves user is still actively signing in.
-        // Prevents the window from closing while the user checks email for their code.
+        // Reset timeout on every navigation: proves user is still actively signing in. The email and
+        // code steps are one page, so leaving for the email is caught by the window's focus instead.
         armLoginTimeout()
     }
 }
@@ -2524,9 +2610,10 @@ extension AuthManager: WKUIDelegate {
         // Pattern #7: allowsOAuthPopup checks the about: scheme BEFORE the host, so Google's
         // about:blank OAuth bootstrap (no host) is permitted while disallowed hosts are blocked.
         guard allowsOAuthPopup(for: url) else {
-            // Scheme + host only, never absoluteString — a custom-scheme OAuth redirect can carry
-            // a live `code=` in its path/query (Release info-leak). Mirrors nav-decision logging.
-            logger.info("Blocked popup to disallowed URL (scheme \(url.scheme ?? "?", privacy: .public) host \(url.host ?? "?", privacy: .public))")
+            // Scheme only, never absoluteString: a custom-scheme OAuth redirect can carry a live
+            // `code=` in its path/query (Release info-leak). Not the host either, which can name the
+            // user's employer. `recordBlockedNavigation` below logs it as private.
+            logger.info("Blocked popup to disallowed URL (scheme \(url.scheme ?? "?", privacy: .public))")
             // A script `window.open` reaches here first and runs no `decidePolicyFor` when this
             // returns nil, so this is the only place a blocked popup can be recorded (verified
             // with a delegate-order harness, 2026-09-04). A hostless URL records as `(invalid)`.
@@ -2538,6 +2625,17 @@ extension AuthManager: WKUIDelegate {
             ))
             return nil
         }
+
+        // A clicked link (Terms, Privacy, Google's Help) is a page to read. Mounted here it would
+        // cover the sign-in form. Providers open their sign-in popups from script.
+        if navigationAction.navigationType == .linkActivated, url.scheme == "https" {
+            openInBrowser(url)
+            return nil
+        }
+
+        // A window the popup asks for gets none: replacing the popup would end the provider's sign-in
+        // and put the new page on a view that is no longer on screen.
+        guard webView !== popupWebView else { return nil }
 
         // Fully retire any previous popup before creating a new one, so a late webViewDidClose
         // from a replaced popup cannot fall through to this manager (review finding).
@@ -2644,6 +2742,15 @@ extension AuthManager: WKHTTPCookieStoreObserver {
 // MARK: - NSWindowDelegate
 
 extension AuthManager: NSWindowDelegate {
+    /// The user leaves for their email, or comes back with the code: ten more minutes from here.
+    func windowDidResignKey(_ notification: Notification) { restartLoginTimeout() }
+    func windowDidBecomeKey(_ notification: Notification) { restartLoginTimeout() }
+
+    /// Never starts one. A closing window can lose focus after its teardown.
+    private func restartLoginTimeout() {
+        if loginTimeoutDeadline != nil { armLoginTimeout() }
+    }
+
     func windowWillClose(_ notification: Notification) {
         // Reset auth state so user can try again
         if loginState == .signingIn {
