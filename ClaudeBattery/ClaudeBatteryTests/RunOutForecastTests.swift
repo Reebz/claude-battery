@@ -134,8 +134,7 @@ final class RunOutForecastTests: XCTestCase {
         // The caption half of the exhausted-week case. With no plan ratio the pace used to fall
         // through to the RAW session (100 remaining, half the window left, delta -50) and print
         // "On Track" in green while the week was spent. Zero needs no ratio to convert, so the
-        // caption fires on an account whose plan is unknown - which is every account carried over
-        // from v1.60, since the tier is written only on the sign-in and re-auth routes.
+        // caption fires on an account whose plan is unknown.
         let usage = makeUsage(session: 100, weekly: 0, sessionResetsIn: 9000, planRatio: nil)
         XCTAssertNil(usage.planRatio)
         XCTAssertTrue(usage.isSessionWeeklyLimited, "this also suppresses the session time arc")

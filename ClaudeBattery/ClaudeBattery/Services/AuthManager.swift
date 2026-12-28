@@ -1169,9 +1169,9 @@ class AuthManager: NSObject, ObservableObject {
     }
 
     /// Copy the plan fields and the name off the fetched org onto a stored entry. Every repair route
-    /// calls this next to its `updateSessionKey`, because a sign-in is the only moment the app sees
-    /// the organizations response, and a user who upgraded or downgraded since the last one would
-    /// otherwise keep the old plan until they removed and re-added the account (R4).
+    /// calls this next to its `updateSessionKey`, because the organizations response is in hand there,
+    /// and a user who upgraded or downgraded would otherwise keep the old plan until the poll's next
+    /// plan check, which only ever asks about the active account.
     ///
     /// Does nothing when the entry's org is not in `orgs`. That cannot happen on the routes calling
     /// it - all of them walk `matchedAccounts`, whose entries are listed by definition - but it is
@@ -2639,8 +2639,8 @@ struct Organization: Codable, Equatable {
     /// The org's plan, e.g. "default_claude_max_20x" or "auto_prepaid_tier_3" (both observed live).
     /// This is the only field on the response that names a plan: `billingType` is how the org pays
     /// ("stripe_subscription", "prepaid") and two different plans can share one, so it can never
-    /// identify a plan on its own. `PlanRatio.forTier` turns this string into the 5h-over-weekly
-    /// ratio the Session dial converts a weekly remainder with (R4).
+    /// identify a plan on its own. `PlanRatio.forPlan` turns this string, with the capabilities below,
+    /// into the 5h-over-weekly ratio the Session dial converts a weekly remainder with.
     let rateLimitTier: String?
     /// What the org is entitled to, e.g. ["claude_max", "chat"] or ["api"] (both observed live).
     /// Stored next to the tier because Free has no positive marker of its own: claude.ai's own

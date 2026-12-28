@@ -108,6 +108,7 @@ class UsageService: NSObject, ObservableObject {
         static let backoffThreshold2 = 6
         static let errorFailureThreshold = 10
         static let defaultNotificationThreshold: Double = 20.0
+        static let planCheckInterval: TimeInterval = 6 * 3600
     }
 
     var isStale: Bool {
@@ -125,10 +126,19 @@ class UsageService: NSObject, ObservableObject {
     private let storage: StorageService
     private let accountStore: AccountStore
     private let session: any HTTPDataFetching
+    /// Where the poll writes its records. A test puts a logger on a temp directory here and reads them back.
+    // internal for @testable access in NoSecretsExportGateTests
+    var diagnostics: DiagnosticsLogger = .shared
     // internal for @testable access in UsageServicePollTests (a test fires the scheduled poll)
     private(set) var timer: Timer?
     /// True while a request is out. The popover's Retry Now follows it.
     @Published private(set) var isPolling = false
+    /// When each account's plan was last asked for. Kept in memory only, so every launch asks once.
+    // internal for @testable access in UsageServicePollTests (a test makes the next check due)
+    var planCheckedAt: [UUID: Date] = [:]
+    /// The active account's prepaid balance as last answered, so one failed credits request does not
+    /// blank it. Dropped with the numbers it belongs to.
+    private var lastCredits: PrepaidCreditsResponse?
     private var currentPollTask: Task<Void, Never>?
     /// True between `suspendPolling()` and `resumePolling()` (issue #41). An explicit
     /// `startPolling`/`switchAccount` during the window ignores it and still polls, which is what
@@ -179,6 +189,7 @@ class UsageService: NSObject, ObservableObject {
         lastSuccessfulFetch = nil
         consecutiveFailures = 0
         pollError = nil
+        lastCredits = nil
         restartPolling()
     }
 
@@ -269,6 +280,8 @@ class UsageService: NSObject, ObservableObject {
                 // Polling can be stopped, paused or restarted after the timer fires and before this
                 // runs. Each of those drops the timer, so a poll queued by a dropped one is not sent.
                 guard let self, self.timer === fired else { return }
+                // A poll that outlasted its timer stays the one that a switch or a pause cancels.
+                guard !self.isPolling else { return self.scheduleNextPoll() }
                 let poll = Task { await self.pollUsage() }
                 self.currentPollTask = poll
                 await poll.value
@@ -291,7 +304,7 @@ class UsageService: NSObject, ObservableObject {
         }
 
         guard let request = ClaudeAPI.makeRequest(path: "/api/organizations/\(account.organizationId)/usage", sessionKey: account.sessionKey) else {
-            consecutiveFailures += 1
+            recordFailure(of: account, error: "invalid-url")
             logger.error("Failed to construct usage API URL")
             return
         }
@@ -302,7 +315,7 @@ class UsageService: NSObject, ObservableObject {
             guard !Task.isCancelled else { return }
 
             guard let httpResponse = response as? HTTPURLResponse else {
-                consecutiveFailures += 1
+                recordFailure(of: account, error: "non-http")
                 logger.error("Non-HTTP response received")
                 return
             }
@@ -317,10 +330,13 @@ class UsageService: NSObject, ObservableObject {
             if pollError != .sessionExpired, pollError != error { pollError = error }
 
             if let error {
-                consecutiveFailures += 1
+                recordFailure(of: account, status: httpResponse.statusCode, error: String(describing: error))
                 // The numbers stay up through a refusal that says nothing about them. These two mean
                 // this sign-in can no longer read them.
-                if error == .sessionExpired || error == .organizationNotVisible { latestUsage = nil }
+                if error == .sessionExpired || error == .organizationNotVisible {
+                    latestUsage = nil
+                    lastCredits = nil
+                }
                 // Non-PII account id, not displayName (= email by default): os_log lines can be
                 // read off-device, so never emit an email here.
                 logger.warning("Usage refused (HTTP \(httpResponse.statusCode), \(String(describing: error))) for \(account.id.uuidString)")
@@ -329,7 +345,7 @@ class UsageService: NSObject, ObservableObject {
             }
 
             guard (200...299).contains(httpResponse.statusCode) else {
-                consecutiveFailures += 1
+                recordFailure(of: account, status: httpResponse.statusCode)
                 #if DEBUG
                 let body = String(data: data, encoding: .utf8) ?? "(non-utf8)"
                 logger.warning("Unexpected HTTP status: \(httpResponse.statusCode) body: \(body.prefix(500))")
@@ -351,26 +367,9 @@ class UsageService: NSObject, ObservableObject {
 
             guard !Task.isCancelled else { return }
 
-            // Fetch prepaid credit balance (separate endpoint, optional — silently nil if unavailable)
-            var prepaidCredits: PrepaidCreditsResponse?
-            let creditsPath = "/api/organizations/\(account.organizationId)/prepaid/credits"
-            if let creditsRequest = ClaudeAPI.makeRequest(path: creditsPath, sessionKey: account.sessionKey) {
-                if let (creditsData, creditsResponse) = try? await session.data(for: creditsRequest),
-                   let creditsHttp = creditsResponse as? HTTPURLResponse,
-                   (200...299).contains(creditsHttp.statusCode) {
-                    #if DEBUG
-                    let creditsBody = String(data: creditsData, encoding: .utf8) ?? "(non-utf8)"
-                    logger.info("Prepaid credits response (\(creditsData.count) bytes): \(creditsBody.prefix(500))")
-                    #endif
-                    prepaidCredits = try? decoder.decode(PrepaidCreditsResponse.self, from: creditsData)
-                }
-            }
-
-            guard !Task.isCancelled else { return }
-
             // The reading first, with no ratio attached: the measured ratio is derived from this
             // reading's own numbers (R5), so the reading has to exist before the ratio does.
-            var reading = UsageData(from: usage, prepaidCredits: prepaidCredits)
+            var reading = UsageData(from: usage, prepaidCredits: lastCredits)
 
             // Fold this sample into the account's running measurement, and store it whether or not
             // anything accumulated - a rollover still has to replace the previous sample, or the
@@ -401,7 +400,8 @@ class UsageService: NSObject, ObservableObject {
             // here would pair one account's usage with another's plan if the user switched
             // mid-flight. Read per poll rather than cached, so a re-auth that rewrites the stored
             // tier (`AccountStore.updatePlan`) and an account switch both take effect on the next
-            // poll with nothing to invalidate.
+            // poll with nothing to invalidate. A change that this poll's own plan check finds is
+            // applied right after it, below.
             //
             // The measurement wins whenever it has one to give and it does not flatly contradict a
             // tier we recognise (R5, D3) - see `PlanRatio.resolve`. The table is the fallback, and
@@ -409,7 +409,8 @@ class UsageService: NSObject, ObservableObject {
             // cannot identify. Nil turns the conversion off entirely: the dial then shows the true
             // session number rather than a figure derived from a guessed ratio (R3, D4).
             let measuredRatio = measurement.ratio
-            let appliedRatio = PlanRatio.resolve(measured: measuredRatio, tier: account.rateLimitTier)
+            let appliedRatio = PlanRatio.resolve(measured: measuredRatio, tier: account.rateLimitTier,
+                                                 capabilities: account.capabilities)
             if let measuredRatio, appliedRatio != measuredRatio {
                 // Rare and worth seeing without turning diagnostics on: the account has measured a
                 // ratio its own plan cannot account for, which means the accumulator or assumption
@@ -426,14 +427,15 @@ class UsageService: NSObject, ObservableObject {
             // during the window they are recording. See `planSamplePayload` for what is and is not
             // in it; `emitMilestone` is a no-op until the user opts in, and takes the payload as an
             // autoclosure, so with logging off this poll does not build the sample either.
-            DiagnosticsLogger.shared.emitMilestone(
+            diagnostics.emitMilestone(
                 kind: Self.planSampleKind,
                 payload: Self.planSamplePayload(accountId: account.id,
                                                 rateLimitTier: account.rateLimitTier,
                                                 capabilities: account.capabilities,
                                                 billingType: account.billingType,
                                                 usage: reading,
-                                                measurement: measurement)
+                                                measurement: measurement,
+                                                response: usage)
             )
 
             lastSuccessfulFetch = Date()
@@ -445,12 +447,79 @@ class UsageService: NSObject, ObservableObject {
             if reading.weeklyPercentWasRead {
                 checkAndNotify(account: account, remaining: reading.weeklyRemaining)
             }
+
+            // The numbers are on screen. Nothing from here on may hold them back or fail the poll.
+            await checkPlanIfDue(for: account)
+            guard !Task.isCancelled else { return }
+            // By id, because the user may have switched accounts since the poll began.
+            if let current = accountStore.accounts.first(where: { $0.id == account.id }) {
+                reading.applyPlanRatio(PlanRatio.resolve(measured: current.ratioMeasurement?.ratio, tier: current.rateLimitTier,
+                                                         capabilities: current.capabilities))
+                if reading != latestUsage { latestUsage = reading }
+            }
+
+            // The prepaid balance is a separate, optional endpoint. Without an answer the last one stays.
+            let creditsPath = "/api/organizations/\(account.organizationId)/prepaid/credits"
+            guard let creditsRequest = ClaudeAPI.makeRequest(path: creditsPath, sessionKey: account.sessionKey),
+                  let (creditsData, creditsResponse) = try? await session.data(for: creditsRequest),
+                  !Task.isCancelled,
+                  let creditsHttp = creditsResponse as? HTTPURLResponse,
+                  (200...299).contains(creditsHttp.statusCode) else { return }
+            #if DEBUG
+            let creditsBody = String(data: creditsData, encoding: .utf8) ?? "(non-utf8)"
+            logger.info("Prepaid credits response (\(creditsData.count) bytes): \(creditsBody.prefix(500))")
+            #endif
+            guard let credits = try? decoder.decode(PrepaidCreditsResponse.self, from: creditsData) else { return }
+            lastCredits = credits
+            reading = UsageData(from: usage, prepaidCredits: credits, planRatio: reading.planRatio)
+            if reading != latestUsage { latestUsage = reading }
         } catch {
             if !Task.isCancelled {
-                consecutiveFailures += 1
+                // The domain and the code only. The description of a decoding error can quote the answer.
+                let nsError = error as NSError
+                recordFailure(of: account, error: "\(nsError.domain) \(nsError.code)")
                 logger.error("Poll failed: \(error)")
             }
         }
+    }
+
+    /// Count a failed poll and record why it failed, so an export can tell polls that fail from an
+    /// answer that keeps saying the same.
+    private func recordFailure(of account: Account, status: Int? = nil, error: String? = nil) {
+        consecutiveFailures += 1
+        diagnostics.emitMilestone(
+            kind: Self.pollFailedKind,
+            payload: Self.pollFailedPayload(accountId: account.id, status: status, error: error,
+                                            consecutiveFailures: consecutiveFailures)
+        )
+    }
+
+    /// Ask Claude which plan the account is on, once per launch and then at most every six hours, so an
+    /// upgrade counts without a new sign-in. Best effort: a check that fails leaves the stored plan alone,
+    /// waits for the next time, and is never a failed poll.
+    private func checkPlanIfDue(for account: Account) async {
+        if let last = planCheckedAt[account.id], Date().timeIntervalSince(last) < Constants.planCheckInterval { return }
+        // The cookies come from the shared jar. A sign-in borrows it, and an account switch hands it over
+        // a moment before it cancels this poll.
+        guard !isSuspended, accountStore.activeAccountId == account.id,
+              let request = ClaudeAPI.makeRequest(path: "/api/organizations", sessionKey: account.sessionKey) else { return }
+        // Before the answer, so an endpoint that keeps failing is not asked on every poll.
+        planCheckedAt[account.id] = Date()
+        let answer = try? await session.data(for: request)
+        guard !Task.isCancelled else {
+            planCheckedAt[account.id] = nil
+            return
+        }
+        // A plain decoder: `Organization` maps its keys by hand, and `.convertFromSnakeCase` would read
+        // every tier as missing. A sign-in may replace a known tier or known capabilities with missing
+        // ones (`updatePlan`), but a check nobody asked for may not: the ratio comes from both.
+        guard let (data, response) = answer,
+              let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode),
+              let org = (try? JSONDecoder().decode([Organization].self, from: data))?.first(where: { $0.uuid == account.organizationId }),
+              org.rateLimitTier?.isEmpty == false else { return }
+        accountStore.updatePlan(account.id, rateLimitTier: org.rateLimitTier,
+                                capabilities: org.capabilities ?? account.capabilities, billingType: org.billingType,
+                                organizationName: org.sanitizedName)
     }
 
     var onAuthFailure: (() -> Void)?
@@ -473,7 +542,7 @@ class UsageService: NSObject, ObservableObject {
         if remaining < threshold && !account.didNotifyBelowThreshold {
             accountStore.updateDidNotify(account.id, true)
             scheduleNotification(account: account, remaining: remaining)
-        } else if remaining >= threshold {
+        } else if remaining >= threshold && account.didNotifyBelowThreshold {
             accountStore.updateDidNotify(account.id, false)
         }
     }
@@ -881,7 +950,11 @@ enum PlanRatio {
     static let max5x: Double = 0.0792        // 3,300,000 / 41,666,700
     static let max20x: Double = 0.1320       // 11,000,000 / 83,333,300
 
-    /// The ratio for a `rate_limit_tier` string, or nil when we cannot convert.
+    /// The ratio for a `rate_limit_tier` string, or nil when we cannot convert. `forPlan` is the one to
+    /// ask about an account.
+    ///
+    /// No Pro account has been seen to send "default_claude_pro". They send "default_claude_ai", which
+    /// `forPlan` handles.
     ///
     /// Only these three strings map. Everything else is nil on purpose, and nil means the dial
     /// shows the true session number with no conversion (R3, D4): Free because the source
@@ -896,6 +969,16 @@ enum PlanRatio {
         case "default_claude_max_20x": return max20x
         default:                       return nil
         }
+    }
+
+    /// The ratio for a stored plan. The tier string alone does not name every plan: Free and Pro both
+    /// send "default_claude_ai", and a Team seat can send the Max 5x string for capacities that are not
+    /// Max 5x's. The capabilities settle those two.
+    static func forPlan(tier: String?, capabilities: [String]?) -> Double? {
+        let capabilities = capabilities ?? []
+        if tier == "default_claude_ai", capabilities.contains("claude_pro") { return pro }
+        if tier == "default_claude_max_5x", capabilities.contains("raven") { return nil }
+        return forTier(tier)
     }
 
     /// How far a measured ratio may sit from a recognised tier's table value before the table is
@@ -925,8 +1008,8 @@ enum PlanRatio {
     /// - a number with a stated origin beats a number we can show is broken. Nothing is swallowed:
     /// the plan sample carries `measured_ratio` and `applied_ratio` side by side, so a reporter's
     /// file shows the disagreement and what the dial did about it (R6).
-    static func resolve(measured: Double?, tier: String?) -> Double? {
-        let table = forTier(tier)
+    static func resolve(measured: Double?, tier: String?, capabilities: [String]? = nil) -> Double? {
+        let table = forPlan(tier: tier, capabilities: capabilities)
         guard let measured else { return table }
         // No table entry means nothing to check against, and refusing here would leave the dial
         // unconverted for exactly the accounts the measurement exists to serve.
@@ -1049,16 +1132,18 @@ struct RatioMeasurement: Codable, Equatable {
                         sessionResetsAt: Date?,
                         weeklyRemaining: Double,
                         weeklyResetsAt: Date?) -> RatioMeasurement {
+        let sameSession = sameWindow(previous?.lastSessionResetsAt, sessionResetsAt)
+        let sameWeek = sameWindow(previous?.lastWeeklyResetsAt, weeklyResetsAt)
+        // A window keeps the reset time it was first seen with. The answer's own time moves a little on
+        // every poll, and storing that would publish and save the accounts each time with nothing new.
         let sample = RatioMeasurement(lastSessionRemaining: sessionRemaining,
-                                      lastSessionResetsAt: sessionResetsAt,
+                                      lastSessionResetsAt: sameSession ? previous?.lastSessionResetsAt : sessionResetsAt,
                                       lastWeeklyRemaining: weeklyRemaining,
-                                      lastWeeklyResetsAt: weeklyResetsAt,
+                                      lastWeeklyResetsAt: sameWeek ? previous?.lastWeeklyResetsAt : weeklyResetsAt,
                                       sessionPointsConsumed: previous?.sessionPointsConsumed ?? 0,
                                       weeklyPointsConsumed: previous?.weeklyPointsConsumed ?? 0)
 
-        guard let previous,
-              sameWindow(previous.lastSessionResetsAt, sessionResetsAt),
-              sameWindow(previous.lastWeeklyResetsAt, weeklyResetsAt) else { return sample }
+        guard let previous, sameSession, sameWeek else { return sample }
 
         let sessionConsumed = previous.lastSessionRemaining - sessionRemaining
         let weeklyConsumed = previous.lastWeeklyRemaining - weeklyRemaining
@@ -1076,13 +1161,13 @@ struct RatioMeasurement: Codable, Equatable {
     /// with no `resets_at` there is no way to tell a rollover from ordinary use, so an account
     /// whose API returns null reset times accumulates nothing at all and keeps the table value.
     ///
-    /// Compared with a one-second tolerance rather than exact equality because the same instant
+    /// Compared with a tolerance of a minute rather than exact equality because the same instant
     /// reaches us in four shapes (bare ISO, fractional ISO, epoch seconds, epoch milliseconds -
-    /// see `ResetDate`) and a sub-second difference between two of them is not a new window. A real
-    /// rollover moves this by hours, so the tolerance can never hide one.
+    /// see `ResetDate`), and because Claude works the time out again for each answer, up to about half
+    /// a second either way. A real rollover moves this by hours, so the tolerance can never hide one.
     private static func sameWindow(_ a: Date?, _ b: Date?) -> Bool {
         guard let a, let b else { return false }
-        return abs(a.timeIntervalSince(b)) < 1
+        return abs(a.timeIntervalSince(b)) <= 60
     }
 }
 
@@ -1203,10 +1288,9 @@ struct UsageData: Equatable {
     var weeklyRemainingInSessionUnits: Double? {
         // An exhausted week is the one weekly value that needs no ratio: 0 divided by any positive
         // ratio is 0, so the converted answer is the same on every plan and nothing is invented.
-        // Answering "unknown" here would call the one certain case uncertain, and it would do it to
-        // nearly everyone: `AccountStore.updatePlan` runs only on the sign-in and re-auth routes,
-        // never from the poll, so every account carried over from v1.60 has no stored tier until it
-        // signs in again, and a blocked user cannot spend, so the measurement never grows either.
+        // Answering "unknown" here would call the one certain case uncertain, on every plan the table
+        // does not know and on an account whose plan has not been read yet, and a blocked user cannot
+        // spend, so the measurement never grows either.
         // Without this line that account reads a full green Session dial captioned "On Track" next
         // to a Weekly card at 0%, which is what v1.60 correctly showed as 0 and "Limited by weekly".
         if weeklyRemaining <= 0 { return 0 }
@@ -1307,6 +1391,22 @@ extension UsageService {
     /// behind it, read from tests that have no main actor.
     nonisolated static let planSampleKind = "plan-sample"
 
+    /// The milestone kind for a poll that failed.
+    nonisolated static let pollFailedKind = "usage-poll-failed"
+
+    /// Why one poll failed: the HTTP status, and the refusal or the kind of error when there is one.
+    /// Never any of the answer, which can name the person or the organization. `account` is the same
+    /// tag as in the plan sample.
+    nonisolated static func pollFailedPayload(accountId: UUID, status: Int?, error: String?,
+                                              consecutiveFailures: Int) -> [String: Any] {
+        [
+            "account": SecretRedactor.sha256Prefix(accountId.uuidString),
+            "status": jsonOrNull(status),
+            "error": jsonOrNull(error),
+            "consecutive_failures": consecutiveFailures
+        ]
+    }
+
     /// One poll's reading, as the payload for `planSampleKind`.
     ///
     /// WHAT IS DELIBERATELY NOT HERE: the org name, the org uuid, and the account's address. The
@@ -1329,6 +1429,11 @@ extension UsageService {
     /// that would correct the table (R5, D3), and it stays null until the measurement clears its
     /// confidence bar.
     ///
+    /// `response` is the answer `usage` was made from. It says which half of the answer reported a
+    /// 5-hour limit, the old `five_hour` object or the `limits` list, and `session_limit_present` cannot
+    /// (issue #63). The two `percent_read` flags tell a real 100 from one that stands in for a missing
+    /// number.
+    ///
     /// `nonisolated` because it reads nothing but its arguments, the same shape as
     /// `AuthManager.selectOrg` and `isPlaceholderEmail`: a pure rule that can be tested without a
     /// service, a store or a main actor behind it.
@@ -1337,7 +1442,8 @@ extension UsageService {
                                               capabilities: [String]?,
                                               billingType: String?,
                                               usage: UsageData,
-                                              measurement: RatioMeasurement) -> [String: Any] {
+                                              measurement: RatioMeasurement,
+                                              response: UsageResponse? = nil) -> [String: Any] {
         // Reset times go out as ISO 8601 strings, which is how a reader spots the window rollovers
         // that make an interval unusable (KTD4) - the same rule the measurement itself applies.
         // Built here rather than shared as a static: `ISO8601DateFormatter` is not Sendable, this
@@ -1351,6 +1457,10 @@ extension UsageService {
             "capabilities": jsonOrNull(capabilities),
             "billing_type": jsonOrNull(billingType),
             "session_limit_present": usage.hasSessionLimit,
+            "five_hour_present": jsonOrNull(response.map { $0.fiveHour != nil }),
+            "limit_kinds": jsonOrNull(response?.limits?.map { jsonOrNull($0.kind) }),
+            "session_percent_read": usage.sessionPercentWasRead,
+            "weekly_percent_read": usage.weeklyPercentWasRead,
             "session_remaining": usage.sessionRemaining,
             "session_resets_at": jsonOrNull(usage.sessionResetDate.map(iso.string(from:))),
             "weekly_remaining": usage.weeklyRemaining,

@@ -717,6 +717,74 @@ final class AccountStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdatePlan_publishesOnceForAnyChangeAndNotAtAllForNone() {
+        let storage = makeStorage()
+        let store = AccountStore(storage: storage)
+        var account = accountWithAMeasurement(tier: "default_claude_max_5x")
+        account.capabilities = ["chat", "claude_max"]
+        account.billingType = "stripe_subscription"
+        account.organizationName = "Acme"
+        _ = store.addAccount(account)
+        var publishes = 0
+        let cancellable = store.objectWillChange.sink { _ in publishes += 1 }
+        defer { cancellable.cancel() }
+
+        // The poll asks for the plan several times a day, and nearly every answer is this one.
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_5x", capabilities: ["chat", "claude_max"],
+                         billingType: "stripe_subscription", organizationName: "Acme")
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_5x", capabilities: ["chat", "claude_max"],
+                         billingType: "stripe_subscription")
+        XCTAssertEqual(publishes, 0, "an unchanged plan is not news")
+
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_5x", capabilities: ["chat", "claude_max"],
+                         billingType: "stripe_subscription", organizationName: "Acme Ltd")
+        XCTAssertEqual(publishes, 1, "a new name alone still counts")
+        XCTAssertEqual(storage.readAccounts().first?.organizationName, "Acme Ltd")
+
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_20x", capabilities: ["claude_max"],
+                         billingType: "prepaid", organizationName: "Acme Inc")
+        XCTAssertEqual(publishes, 2, "one change, however many fields it touches")
+        let stored = storage.readAccounts().first
+        XCTAssertEqual(stored?.rateLimitTier, "default_claude_max_20x")
+        XCTAssertEqual(stored?.capabilities, ["claude_max"])
+        XCTAssertEqual(stored?.billingType, "prepaid")
+        XCTAssertEqual(stored?.organizationName, "Acme Inc")
+        XCTAssertNil(stored?.ratioMeasurement)
+    }
+
+    /// Free and Pro share a tier string, and Team can share one with Max, so the string alone misses a
+    /// plan change between them.
+    @MainActor
+    func testUpdatePlan_onlyAPlanCapabilityThatComesOrGoes_clearsTheMeasurement() {
+        let changes: [(old: [String]?, new: [String]?, isAPlanChange: Bool)] = [
+            (["chat"], ["chat", "claude_pro"], true),
+            (["chat", "claude_pro"], ["chat"], true),
+            (["chat", "claude_pro"], ["chat", "claude_max"], true),
+            (["chat", "claude_max"], ["chat", "raven"], true),
+            (["chat", "claude_max"], ["chat"], true),
+            (["chat"], ["chat", "raven"], true),
+            (["chat", "claude_max"], ["claude_max", "chat"], false),
+            (["chat", "claude_max"], ["chat", "claude_max", "something_new"], false),
+            (nil, ["chat", "claude_pro"], false),
+            (["chat", "claude_pro"], nil, false),
+        ]
+        for (index, (old, new, isAPlanChange)) in changes.enumerated() {
+            let store = AccountStore(storage: makeStorage())
+            var account = accountWithAMeasurement(tier: "default_claude_ai")
+            account.organizationId = "org-\(index)"
+            account.capabilities = old
+            XCTAssertTrue(store.addAccount(account))
+
+            store.updatePlan(account.id, rateLimitTier: "default_claude_ai", capabilities: new)
+
+            let entry = store.accounts.first { $0.id == account.id }
+            XCTAssertEqual(entry?.capabilities, new)
+            XCTAssertEqual(entry?.ratioMeasurement == nil, isAPlanChange,
+                           "\(String(describing: old)) to \(String(describing: new))")
+        }
+    }
+
+    @MainActor
     func testRepeatingTheSameMeasurement_doesNotRepublishTheStore() {
         // A poll that reads back the same percentages folds to a value equal to the stored one, so
         // writing it would re-encode every account and invalidate every view watching the store,

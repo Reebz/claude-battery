@@ -438,6 +438,105 @@ final class NoSecretsExportGateTests: XCTestCase {
         }
     }
 
+    /// What settles a report that the 5-hour limit is shown wrongly (issue #63): which half of the answer
+    /// listed one, and which percentages Claude sent rather than the app assuming.
+    func testPlanSamplePayload_saysWhichHalfOfTheAnswerReportedASession() throws {
+        func sample(_ answer: String) throws -> [String: Any] {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let response = try decoder.decode(UsageResponse.self, from: Data(answer.utf8))
+            let payload = UsageService.planSamplePayload(accountId: UUID(), rateLimitTier: nil, capabilities: nil, billingType: nil,
+                                                         usage: UsageData(from: response), measurement: Self.measurement,
+                                                         response: response)
+            XCTAssertTrue(JSONSerialization.isValidJSONObject(payload), answer)
+            return payload
+        }
+
+        let leftover = try sample(#"{"five_hour":{"utilization":40},"limits":[{"kind":"weekly_all","percent":10}]}"#)
+        XCTAssertEqual(leftover["session_limit_present"] as? Bool, true)
+        XCTAssertEqual(leftover["five_hour_present"] as? Bool, true)
+        XCTAssertEqual(leftover["limit_kinds"] as? [String], ["weekly_all"], "only the old field still has a session")
+        XCTAssertEqual(leftover["session_percent_read"] as? Bool, true)
+        XCTAssertEqual(leftover["weekly_percent_read"] as? Bool, true)
+
+        let listed = try sample(#"{"five_hour":null,"limits":[{"kind":"session","percent":null},{"kind":"weekly_all","percent":10},{"kind":7}]}"#)
+        XCTAssertEqual(listed["five_hour_present"] as? Bool, false)
+        let kinds = try XCTUnwrap(listed["limit_kinds"] as? [Any])
+        XCTAssertEqual(kinds.map { $0 as? String }, ["session", "weekly_all", nil])
+        XCTAssertEqual(listed["session_percent_read"] as? Bool, false, "listed without a number, which reads as a full 100")
+        XCTAssertEqual(listed["weekly_percent_read"] as? Bool, true)
+
+        let empty = try sample(#"{"five_hour":null,"seven_day":null}"#)
+        XCTAssertTrue(empty["limit_kinds"] is NSNull, "no list at all is not an empty list")
+        XCTAssertEqual(empty["weekly_percent_read"] as? Bool, false)
+    }
+
+    /// The records a real poll writes, good and failed, read back from a real export. The planted name and
+    /// body have shapes the redactor knows nothing about, so their absence means they were never written.
+    @MainActor
+    func testEndToEnd_pollRecords_sayWhatFailedAndHoldNothingPrivate() async throws {
+        let suiteName = "test.NoSecretsGate.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        defer { ClaudeAPI.clearClaudeCookies() }
+        let storage = StorageService(defaults: UserDefaults(suiteName: suiteName)!, prefix: "test_")
+        let store = AccountStore(storage: storage)
+        let account = Account(email: "victim@example.com", sessionKey: "sk-ant-PLANTED9",
+                              organizationId: "3f2504e0-4f89-41d3-9a0c-0305e82c3301", organizationName: "Rocket Works",
+                              rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max", "chat"],
+                              allCookieHeader: "sessionKey=sk-ant-PLANTED9; __cf_bm=cfbmRAWVALUE")
+        XCTAssertTrue(store.addAccount(account))
+        let http = MockHTTPSession()
+        http.responseData = Data("""
+        [{"uuid":"\(account.organizationId)","name":"Moon Works","email_address":"victim@example.com",
+          "rate_limit_tier":"default_claude_max_20x","capabilities":["claude_max","chat"]}]
+        """.utf8)
+        let service = UsageService(storage: storage, accountStore: store, session: http)
+        let logger = DiagnosticsLogger(directoryOverride: dir, enabledOverride: true)
+        service.diagnostics = logger
+
+        let polls: [(status: Int, body: String, error: URLError.Code?)] = [
+            (200, #"{"five_hour":{"utilization":40},"limits":[{"kind":"weekly_all","percent":10}]}"#, nil),
+            (500, #"{"error":"BODYTEXT"}"#, nil),
+            (403, #"{"error":{"details":{"error_code":"region_unavailable"}},"note":"BODYTEXT"}"#, nil),
+            (200, #"{"five_hour":{"utilization":40},"seven_day":"BODYTEXT"}"#, nil),
+            (200, "", .timedOut),
+            (401, "BODYTEXT", nil),
+        ]
+        for (status, body, error) in polls {
+            http.urlOverrides = ["/usage": (Data(body.utf8), status), "/prepaid/credits": (Data("{}".utf8), 200)]
+            http.responseError = error.map { URLError($0) }
+            await service.pollUsage()
+        }
+        XCTAssertEqual(store.activeAccount?.organizationName, "Moon Works", "precondition: the plan check ran")
+        logger.flush()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let combined = try Self.exportedText(from: dir, into: dir.appendingPathComponent("extracted-polls", isDirectory: true))
+        func payloads(_ kind: String) throws -> [[String: Any]] {
+            try combined.split(separator: "\n")
+                .compactMap { try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+                .filter { $0["kind"] as? String == kind }
+                .compactMap { $0["payload"] as? [String: Any] }
+        }
+        let good = try payloads(UsageService.planSampleKind)
+        XCTAssertEqual(good.count, 1, combined)
+        XCTAssertEqual(good.first?["five_hour_present"] as? Bool, true)
+        XCTAssertEqual(good.first?["limit_kinds"] as? [String], ["weekly_all"])
+
+        let failed = try payloads(UsageService.pollFailedKind)
+        XCTAssertEqual(failed.map { $0["status"] as? Int }, [500, 403, nil, nil, 401], combined)
+        XCTAssertEqual(failed.map { $0["error"] as? String },
+                       [nil, "regionUnavailable", "NSCocoaErrorDomain 4864", "NSURLErrorDomain -1001", "sessionExpired"])
+        XCTAssertEqual(failed.map { $0["consecutive_failures"] as? Int }, [1, 2, 3, 4, 5])
+        for payload in failed {
+            XCTAssertEqual(payload["account"] as? String, SecretRedactor.sha256Prefix(account.id.uuidString))
+            XCTAssertEqual(Set(payload.keys), ["account", "status", "error", "consecutive_failures"])
+        }
+        for secret in Self.forbiddenSecrets + ["BODYTEXT", "Rocket Works", "Moon Works", account.id.uuidString, "[EMAIL]", "REDACTED"] {
+            XCTAssertFalse(combined.contains(secret), "\(secret) reached the export: \(combined)")
+        }
+    }
+
     // MARK: - Helpers (archive decode is shared via ArchiveTestSupport in LogsExporterTests)
 
     private static let sessionResetString = "2026-07-29T12:34:56Z"

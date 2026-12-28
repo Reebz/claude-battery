@@ -6,7 +6,7 @@ import os
 /// construction (the whole type and every call site sit under `#if DEBUG`). Each evaluation logs
 /// at debug level (Console.app, subsystem of the app, category "PopoverBody"). The expected shape
 /// with the popover open: one line-view evaluation per instance per minute, plus one per poll that
-/// lands, and `ArcGauge` evaluations only as a poll starts and as it lands, never on the ticks.
+/// lands, and `ArcGauge` evaluations only as a poll starts, lands and ends, never on the ticks.
 /// Closed: zero.
 ///
 /// The trip-wire fails (log at fault, then `assertionFailure`) when one line view evaluates more

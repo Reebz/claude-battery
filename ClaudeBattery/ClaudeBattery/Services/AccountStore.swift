@@ -158,10 +158,14 @@ class AccountStore: ObservableObject {
         return pairs.joined(separator: "; ")
     }
 
+    /// The capabilities that name a plan. Free and Pro share a tier string and differ only in these,
+    /// and a Team organization ("raven") can carry a Max one.
+    private static let planCapabilities: Set<String> = ["claude_pro", "claude_max", "raven"]
+
     /// Rewrite an account's stored plan from a fresh organizations response. Called on every
-    /// re-auth route and not only at add time, because a user can change plan between two sign-ins
-    /// and a stale tier would convert the Session dial against capacities the account no longer has
-    /// (R4).
+    /// re-auth route, and by `UsageService` a few times a day, and not only at add time, because a
+    /// user can change plan at any moment and a stale tier would convert the Session dial against
+    /// capacities the account no longer has.
     ///
     /// A nil OVERWRITES a stored value rather than being skipped as "no news". Absence is real
     /// information - the plan no longer maps, or the field has gone from the response - and a nil
@@ -172,6 +176,9 @@ class AccountStore: ObservableObject {
     /// No cookie-jar work here, unlike `updateSessionKey`: this writes display fields and touches
     /// no credentials, so it is safe to call in either order around a jar-priming write.
     ///
+    /// Writes once, and only when something changed. `accounts` is `@Published`, so every assignment
+    /// into it publishes, and most answers repeat the plan already stored (issue #11).
+    ///
     /// `billingType` is defaulted because nothing reads it for the dial - it exists so the
     /// diagnostics export can carry it (R6) - and a caller with no organizations response in hand
     /// has no honest value to pass. Every sign-in route has the org and passes it.
@@ -181,7 +188,9 @@ class AccountStore: ObservableObject {
     func updatePlan(_ id: UUID, rateLimitTier: String?, capabilities: [String]?, billingType: String? = nil,
                     organizationName: String? = nil) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
-        if let organizationName { accounts[index].organizationName = organizationName }
+        let stored = accounts[index]
+        var updated = stored
+        if let organizationName { updated.organizationName = organizationName }
         // A CONFIRMED plan change also throws the running measurement away. Those points were spent
         // against capacities the account no longer has, the lifetime totals have no decay to work
         // that out on their own, and the measurement OUTRANKS the tier being written here
@@ -195,14 +204,20 @@ class AccountStore: ObservableObject {
         // A string to nil is just as likely to mean the field stopped arriving as a real change,
         // and it would wipe every account's measurement at once, taking with it the one thing that
         // still converts the dial when the table cannot (D3).
-        if let previous = accounts[index].rateLimitTier,
-           let incoming = rateLimitTier,
-           previous != incoming {
-            accounts[index].ratioMeasurement = nil
+        //
+        // The same goes for the capabilities, where only the ones that name a plan count.
+        if let previous = stored.rateLimitTier, let incoming = rateLimitTier, previous != incoming {
+            updated.ratioMeasurement = nil
         }
-        accounts[index].rateLimitTier = rateLimitTier
-        accounts[index].capabilities = capabilities
-        accounts[index].billingType = billingType
+        if let previous = stored.capabilities, let incoming = capabilities,
+           Self.planCapabilities.intersection(previous) != Self.planCapabilities.intersection(incoming) {
+            updated.ratioMeasurement = nil
+        }
+        updated.rateLimitTier = rateLimitTier
+        updated.capabilities = capabilities
+        updated.billingType = billingType
+        guard updated != stored else { return }
+        accounts[index] = updated
         persist()
     }
 

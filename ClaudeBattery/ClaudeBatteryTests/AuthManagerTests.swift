@@ -3167,8 +3167,9 @@ final class AuthManagerTests: XCTestCase {
         mockSession.responseData = orgList("org-old", "org-new")
         answer("sk-new", account: .email("me@x.com"))
         usage.startPolling()
-        let polled = await waitUntil { usage.latestUsage != nil }
+        let polled = await waitUntil { usage.latestUsage != nil && !usage.isPolling }
         XCTAssertTrue(polled, "precondition: the stored session still worked when the sign-in began")
+        let askedByThePoll = requestCount("/api/organizations")  // for the stored account's plan
         mockSession.urlOverrides["/usage"] = (Data("{}".utf8), 403)
         var pollKeys: [String?] = []
         mockSession.beforeAnswer = { request in
@@ -3195,7 +3196,7 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertTrue(finished, "the pick still finishes the sign-in")
         XCTAssertEqual(stateAtThePicker, .signingIn, "the refused poll was about the stored account, not this sign-in")
         XCTAssertEqual(pickers, 1)
-        XCTAssertEqual(requestCount("/api/organizations"), 1)
+        XCTAssertEqual(requestCount("/api/organizations"), askedByThePoll + 1)
     }
 
     @MainActor
