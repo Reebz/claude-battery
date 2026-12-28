@@ -160,7 +160,8 @@ extension UsagePopoverView {
     /// this class of bug between two surfaces, and a screen reader is a third one.
     static func gaugeAccessibilityLabel(name: String, usage: Double, timeRemaining: Double?, pace: PaceStatus,
                                         lines: DialLines? = nil) -> String {
-        var parts = ["\(name) usage \(Int(usage.rounded(.toNearestOrEven))) percent"]
+        // `usage` is what is left, so "usage 3 percent" would say the opposite.
+        var parts = ["\(name) \(Int(usage.rounded(.toNearestOrEven))) percent left"]
         if let timeRemaining {
             parts.append("time remaining \(Int(timeRemaining.rounded(.toNearestOrEven))) percent")
         }

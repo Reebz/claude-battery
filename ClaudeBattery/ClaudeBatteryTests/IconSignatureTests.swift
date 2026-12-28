@@ -1,5 +1,7 @@
 import XCTest
 import AppKit
+import ServiceManagement
+import SwiftUI
 @testable import ClaudeBattery
 
 final class RenderStateTests: XCTestCase {
@@ -583,4 +585,359 @@ final class AppearanceChangeDedupTests: XCTestCase {
         let hcLight = NSAppearance(named: .accessibilityHighContrastAqua)!
         XCTAssertTrue(MenuBarController.shouldReactToAppearanceChange(old: hcDark, new: hcLight))
     }
+}
+
+// MARK: - Spoken status
+
+final class SpokenStatusTests: XCTestCase {
+    /// What is said for the state the icon would draw.
+    private func spoken(signedIn: Bool = true, _ usage: UsageData? = nil, error: UsagePollError? = nil,
+                        failures: Int = 0) -> String {
+        let render = MenuBarController.renderState(isAuthenticated: signedIn, pollError: error, usage: usage,
+                                                   consecutiveFailures: failures, isStale: failures > 0)
+        return MenuBarController.spokenStatus(render, pollError: error, consecutiveFailures: failures)
+    }
+
+    func testNumbers_areWhatIsLeft_andOnlyOnesTheIconDraws() {
+        XCTAssertEqual(spoken(RenderStateTests.makeUsage(sessionUtilization: 40, weeklyUtilization: 30)),
+                       "Claude Battery, session 60 percent left, weekly 70 percent left")
+        XCTAssertEqual(spoken(RenderStateTests.makeWeeklyOnlyUsage(weeklyUtilization: 30)),
+                       "Claude Battery, weekly 70 percent left")
+    }
+
+    /// The icon rounds a half to the even number and caps the session at what the week still allows.
+    func testNumbers_matchTheIconsDigits() {
+        XCTAssertEqual(spoken(RenderStateTests.makeUsage(sessionUtilization: 83.5, weeklyUtilization: 57.5)),
+                       "Claude Battery, session 16 percent left, weekly 42 percent left")
+        let capped = RenderStateTests.makeUsage(sessionUtilization: 0, weeklyUtilization: 99, planRatio: 0.1)
+        XCTAssertEqual(capped.sessionDisplayRemaining, 10, accuracy: 0.001)
+        XCTAssertEqual(spoken(capped), "Claude Battery, session 10 percent left, weekly 1 percent left")
+    }
+
+    func testNoNumbersYet() {
+        XCTAssertEqual(spoken(), "Claude Battery, fetching usage")
+        for failures in [1, 3, 10] {
+            XCTAssertEqual(spoken(failures: failures), "Claude Battery, unable to reach Claude", "\(failures) failures")
+        }
+    }
+
+    func testNoLimits() throws {
+        let nothing = try RenderStateTests.makeUsage(json: "{}")
+        XCTAssertEqual(spoken(nothing), "Claude Battery, no session or weekly limits reported")
+        XCTAssertEqual(spoken(nothing, failures: 1), "Claude Battery, no session or weekly limits reported")
+    }
+
+    /// The last reading and the last refusal of a removed account are still in memory.
+    func testSignedOut_saysNothingElse() {
+        XCTAssertEqual(spoken(signedIn: false), "Claude Battery, signed out")
+        XCTAssertEqual(spoken(signedIn: false, RenderStateTests.makeUsage(weeklyUtilization: 30), error: .sessionExpired, failures: 2),
+                       "Claude Battery, signed out")
+    }
+
+    func testNamedReason_isSpokenByItsTitle() {
+        for (error, title) in [(UsagePollError.sessionExpired, "Session expired"),
+                               (.regionUnavailable, "Claude isn't available in your region"),
+                               (.connectionBlocked, "Claude is blocking this connection"),
+                               (.noPlanUsage, "This organization has no plan usage"),
+                               (.organizationNotVisible, "This sign-in can no longer see this organization")] {
+            for failures in [1, 3, 10] {
+                XCTAssertEqual(spoken(error: error, failures: failures), "Claude Battery, \(title)", "\(failures) failures")
+            }
+        }
+    }
+
+    /// The popover shows a passing refusal above the last numbers, and the icon keeps the battery.
+    func testPassingRefusal_isSpokenAfterWhatTheIconStillDraws() throws {
+        let numbers = RenderStateTests.makeUsage(sessionUtilization: 40, weeklyUtilization: 30)
+        XCTAssertEqual(spoken(numbers, error: .connectionBlocked, failures: 1),
+                       "Claude Battery, session 60 percent left, weekly 70 percent left, Claude is blocking this connection")
+        XCTAssertEqual(spoken(try RenderStateTests.makeUsage(json: "{}"), error: .regionUnavailable, failures: 1),
+                       "Claude Battery, no session or weekly limits reported, Claude isn't available in your region")
+        XCTAssertEqual(spoken(numbers, error: .noPlanUsage, failures: 1), "Claude Battery, This organization has no plan usage",
+                       "the icon draws \"!\" and no numbers")
+    }
+}
+
+// MARK: - Which press opens what
+
+final class ClickPolicyTests: XCTestCase {
+    private func opensMenu(_ type: NSEvent.EventType?, _ modifiers: NSEvent.ModifierFlags = [], buttons: Int = 0) -> Bool {
+        MenuBarController.clickOpensMenu(eventType: type, modifiers: modifiers, pressedMouseButtons: buttons)
+    }
+
+    func testRightClick_opensTheMenu() {
+        XCTAssertTrue(opensMenu(.rightMouseUp))
+        XCTAssertTrue(opensMenu(.rightMouseDown))
+        XCTAssertTrue(opensMenu(.leftMouseUp, buttons: 0b10), "a right click that macOS reports as an ordinary one")
+        XCTAssertTrue(opensMenu(.leftMouseDown, buttons: 0b11))
+    }
+
+    func testControlClick_opensTheMenu() {
+        XCTAssertTrue(opensMenu(.leftMouseUp, .control))
+        XCTAssertTrue(opensMenu(.leftMouseDown, [.control, .shift]))
+        XCTAssertFalse(opensMenu(.leftMouseUp, [.control, .option]), "Control-Option is VoiceOver's own key pair")
+    }
+
+    func testEverythingElse_opensThePopover() {
+        XCTAssertFalse(opensMenu(.leftMouseUp))
+        XCTAssertFalse(opensMenu(.leftMouseUp, [.option, .command, .shift], buttons: 0b01))
+        XCTAssertFalse(opensMenu(nil))
+        XCTAssertFalse(opensMenu(nil, .control, buttons: 0b10), "a press with no click behind it")
+        XCTAssertFalse(opensMenu(.keyDown, .control))
+        XCTAssertFalse(opensMenu(.appKitDefined))
+    }
+}
+
+// MARK: - The status button itself
+
+/// Drives the real `MenuBarController` through its status button. The button sits in a menu bar of the
+/// test's own, which is never on screen, except in the redraw test. Whatever a press would open is
+/// recorded instead.
+@MainActor
+final class StatusItemInteractionTests: XCTestCase {
+    private let suiteName = "test.StatusItemInteraction.\(UUID().uuidString)"
+    private var http: MockHTTPSession!
+    private var store: AccountStore!
+    private var auth: AuthManager!
+    private var usage: UsageService!
+    private var controller: MenuBarController!
+    private var button: NSStatusBarButton!
+
+    override func setUp() async throws {
+        let storage = StorageService(defaults: UserDefaults(suiteName: suiteName)!, prefix: "cb_")
+        storage.saveAccounts([Account(email: "a@example.com", sessionKey: "fake", organizationId: "org-1")])
+        http = MockHTTPSession()
+        store = AccountStore(storage: storage)
+        auth = AuthManager(storage: storage, accountStore: store, session: http)
+        usage = UsageService(storage: storage, accountStore: store, session: http)
+        try startController()
+    }
+
+    private func startController(onScreen: Bool = false) throws {
+        let statusBar = TestStatusBar()
+        statusBar.isOnScreen = onScreen
+        controller = MenuBarController(accountStore: store, authManager: auth, usageService: usage,
+                                       updateChecker: UpdateChecker(session: http), statusBar: statusBar)
+        button = try XCTUnwrap(statusBar.item?.button)
+    }
+
+    override func tearDown() async throws {
+        button = nil
+        controller = nil
+        ClaudeAPI.clearClaudeCookies()
+        UserDefaults.standard.removePersistentDomain(forName: suiteName)
+    }
+
+    private func poll(_ status: Int, _ body: String = "{}") async {
+        http.responseStatusCode = status
+        http.responseData = Data(body.utf8)
+        await usage.pollUsage()
+    }
+
+    private func pollNumbers() async {
+        await poll(200, #"{"five_hour":{"utilization":40},"seven_day":{"utilization":30}}"#)
+        await assertSays("Claude Battery, session 60 percent left, weekly 70 percent left")
+    }
+
+    /// A poll reaches the icon through a throttle, so the words get a moment to follow it.
+    private func assertSays(_ words: String, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(5)
+        while button.accessibilityLabel() != words, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(button.accessibilityLabel(), words, line: line)
+    }
+
+    // MARK: Words
+
+    func testFirstFailedPoll_changesTheWordsAndNotTheIcon() async {
+        await assertSays("Claude Battery, fetching usage")
+        let icon = button.image
+        await poll(500)
+        await assertSays("Claude Battery, unable to reach Claude")
+
+        // Another failure of the same kind has nothing new to say.
+        let saidAgain = XCTKVOExpectation(keyPath: "accessibilityLabel", object: button!)
+        saidAgain.isInverted = true
+        await poll(500)
+        await fulfillment(of: [saidAgain], timeout: 1)
+        XCTAssertTrue(button.image === icon, "the icon was drawn again")
+    }
+
+    func testPassingRefusal_changesTheWordsAndNotTheIcon() async {
+        await pollNumbers()
+        let icon = button.image
+        await poll(403, #"{"error":{"details":{"error_code":"region_unavailable"}}}"#)
+        await assertSays("Claude Battery, session 60 percent left, weekly 70 percent left, Claude isn't available in your region")
+        XCTAssertTrue(button.image === icon, "the icon was drawn again")
+        await pollNumbers()
+    }
+
+    // MARK: Presses
+
+    /// What one click opens. `held` and `buttons` are the live state of the keyboard and the mouse, which
+    /// macOS 27 does not copy onto the event it sends.
+    private func opened(by type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags = [], held: NSEvent.ModifierFlags = [],
+                        buttons: Int = 0, popoverIsOpen: Bool = false) -> [String] {
+        let event = NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+        return AppKitStandIns.opened(event: event, held: held, buttons: buttons, popoverIsOpen: popoverIsOpen) {
+            NSApp.sendAction(button.action!, to: button.target, from: button)
+        }
+    }
+
+    /// VoiceOver, Voice Control and menu bar managers press the icon with no event at all.
+    func testAccessibilityPress_opensThePopover() {
+        XCTAssertEqual(AppKitStandIns.opened(event: nil, held: [.control, .option]) { _ = button.accessibilityPerformPress() },
+                       ["popover"])
+    }
+
+    func testLeftClick_opensThePopover() {
+        XCTAssertEqual(opened(by: .leftMouseUp), ["popover"])
+        XCTAssertEqual(opened(by: .leftMouseUp, held: [.control, .option]), ["popover"])
+    }
+
+    func testSecondPress_closesTheOpenPopover() {
+        XCTAssertEqual(opened(by: .leftMouseUp, popoverIsOpen: true), ["close"])
+        XCTAssertEqual(AppKitStandIns.opened(event: nil, popoverIsOpen: true) { _ = button.accessibilityPerformPress() },
+                       ["close"])
+    }
+
+    func testRightClick_opensTheMenu() {
+        XCTAssertEqual(opened(by: .rightMouseUp), ["menu"])
+        XCTAssertEqual(opened(by: .leftMouseUp, buttons: 0b10), ["menu"])
+    }
+
+    func testControlClick_opensTheMenu() {
+        XCTAssertEqual(opened(by: .leftMouseUp, .control), ["menu"])
+        XCTAssertEqual(opened(by: .leftMouseUp, held: .control), ["menu"])
+    }
+
+    // MARK: Redraws
+
+    /// Issue #11: drawing the icon must never cause another draw. This flips the button's own appearance,
+    /// the path that looped, then checks that nothing more is drawn. It is the one test that puts its icon
+    /// in the real menu bar, for about a second: with two displays macOS answers every new image there
+    /// with more appearance changes, which is what fed the loop. Off screen it reports none.
+    func testAppearanceFlips_redrawOncePerFlipAndThenStop() async throws {
+        try startController(onScreen: true)
+        await pollNumbers()
+        var draws = 0
+        let observation = button.observe(\.image) { _, _ in draws += 1 }
+        defer { observation.invalidate() }
+        for flip in 0..<6 {
+            button.appearance = NSAppearance(named: flip.isMultiple(of: 2) ? .aqua : .darkAqua)
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        let afterFlips = draws
+        XCTAssertGreaterThan(afterFlips, 0, "the flips have to reach the icon, or this proves nothing")
+        XCTAssertLessThanOrEqual(afterFlips, 6)
+        for _ in 0..<20 {
+            button.needsDisplay = true
+            button.displayIfNeeded()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(draws, afterFlips, "showing the icon drew it again")
+    }
+
+    // MARK: Quit
+
+    /// The menu is not the only way out, in case a macOS version stops sending the right click.
+    func testSettings_hasAQuitButton() async throws {
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApp.accessibilitySetValue(false, forAttribute: enhanced) }
+        // Settings re-registers the login item when it finds it on, and this app is not the installed one.
+        let loginItem = class_getInstanceMethod(SMAppService.self, #selector(getter: SMAppService.status))!
+        let off = class_getInstanceMethod(AppKitStandIns.self, #selector(AppKitStandIns.loginItemOff))!
+        method_exchangeImplementations(loginItem, off)
+        defer { method_exchangeImplementations(loginItem, off) }
+
+        let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 350, height: 1200), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = NSHostingView(rootView: SettingsView(accountStore: store, authManager: auth, closeWindow: {}))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        var quit = find("Quit Claude Battery", under: view)
+        for _ in 0..<100 where quit == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            quit = find("Quit Claude Battery", under: view)
+        }
+        let quitButton = try XCTUnwrap(quit, "Settings has no Quit button")
+        XCTAssertEqual(AppKitStandIns.opened(event: nil) { _ = quitButton.accessibilityPerformPress?() }, ["quit"])
+    }
+
+    private func find(_ label: String, under node: AnyObject) -> AnyObject? {
+        if (node.accessibilityLabel?() ?? nil) == label { return node }
+        for child in (node.accessibilityChildren?() ?? nil) ?? [] {
+            if let hit = find(label, under: child as AnyObject) { return hit }
+        }
+        return nil
+    }
+}
+
+/// Hands the controller a real status item and lets the test reach it. Only the system's own menu bar is
+/// ever on screen.
+private final class TestStatusBar: NSStatusBar {
+    var isOnScreen = false
+    private(set) weak var item: NSStatusItem?
+
+    override func statusItem(withLength length: CGFloat) -> NSStatusItem {
+        let item = isOnScreen ? NSStatusBar.system.statusItem(withLength: length) : super.statusItem(withLength: length)
+        // An item that goes away takes its saved menu bar position with it. Under the default name that
+        // would be the position of the installed app's icon.
+        item.autosaveName = "StatusItemInteractionTests"
+        self.item = item
+        return item
+    }
+}
+
+/// Stand-ins for the AppKit calls that read the mouse and keyboard, put something on screen or quit. They
+/// are in place only while `opened` runs its press. `self` is not one of these inside them.
+private final class AppKitStandIns: NSObject {
+    private static var log: [String] = []
+    private static var event: NSEvent?
+    private static var held: NSEvent.ModifierFlags = []
+    private static var buttons = 0
+    private static var popoverIsOpen = false
+
+    @MainActor
+    static func opened(event: NSEvent?, held: NSEvent.ModifierFlags = [], buttons: Int = 0, popoverIsOpen: Bool = false,
+                       by press: () -> Void) -> [String] {
+        (log, self.event, self.held, self.buttons, self.popoverIsOpen) = ([], event, held, buttons, popoverIsOpen)
+        func instance(_ cls: AnyClass, _ original: Selector, _ standIn: Selector) -> (Method, Method) {
+            (class_getInstanceMethod(cls, original)!, class_getInstanceMethod(self, standIn)!)
+        }
+        let swaps = [
+            instance(NSPopover.self, #selector(NSPopover.show(relativeTo:of:preferredEdge:)), #selector(show)),
+            instance(NSPopover.self, #selector(getter: NSPopover.isShown), #selector(isShown)),
+            instance(NSPopover.self, #selector(NSPopover.performClose), #selector(performClose)),
+            instance(NSMenu.self, #selector(NSMenu.popUp(positioning:at:in:)), #selector(popUp)),
+            instance(NSApplication.self, #selector(NSApplication.activate(ignoringOtherApps:)), #selector(activate)),
+            instance(NSApplication.self, #selector(NSApplication.terminate), #selector(terminate)),
+            instance(type(of: NSApp), #selector(getter: NSApplication.currentEvent), #selector(currentEvent)),
+            (class_getClassMethod(NSEvent.self, NSSelectorFromString("modifierFlags"))!, class_getClassMethod(self, #selector(modifierFlags))!),
+            (class_getClassMethod(NSEvent.self, NSSelectorFromString("pressedMouseButtons"))!, class_getClassMethod(self, #selector(pressedMouseButtons))!),
+        ]
+        for (a, b) in swaps { method_exchangeImplementations(a, b) }
+        defer { for (a, b) in swaps { method_exchangeImplementations(a, b) } }
+        press()
+        return log
+    }
+
+    @objc private func show(_ rect: NSRect, of view: NSView, edge: NSRectEdge) { AppKitStandIns.log.append("popover") }
+    @objc private func isShown() -> Bool { AppKitStandIns.popoverIsOpen }
+    @objc private func performClose(_ sender: Any?) { AppKitStandIns.log.append("close") }
+    @objc private func popUp(_ item: NSMenuItem?, at point: NSPoint, in view: NSView?) -> Bool {
+        AppKitStandIns.log.append("menu")
+        return true
+    }
+    @objc private func activate(_ flag: Bool) {}
+    @objc private func terminate(_ sender: Any?) { AppKitStandIns.log.append("quit") }
+    @objc private func currentEvent() -> NSEvent? { AppKitStandIns.event }
+    @objc private class func modifierFlags() -> NSEvent.ModifierFlags { held }
+    @objc private class func pressedMouseButtons() -> Int { buttons }
+    @objc func loginItemOff() -> Int { SMAppService.Status.notRegistered.rawValue }
 }

@@ -157,7 +157,7 @@ final class PopoverStateTests: XCTestCase {
         XCTAssertTrue(element(label)?.accessibilityPerformPress?() ?? false, "cannot press \"\(label)\": \(texts)", line: line)
     }
 
-    private var showsNumbers: Bool { texts.contains { $0.hasPrefix("Weekly usage 63 percent") } }
+    private var showsNumbers: Bool { texts.contains { $0.hasPrefix("Weekly 63 percent left") } }
 
     private func assertShowsNumbers(_ context: String = "", line: UInt = #line) async {
         let shown = await eventually { showsNumbers }
@@ -418,7 +418,7 @@ final class PopoverStateTests: XCTestCase {
             XCTAssertEqual(showsNumbers, refusal.keepsTheNumbers, "\(refusal.title): \(texts)")
             if refusal.keepsTheNumbers {
                 let card = try XCTUnwrap(texts.firstIndex(of: refusal.title))
-                let numbers = try XCTUnwrap(texts.firstIndex { $0.hasPrefix("Session usage") })
+                let numbers = try XCTUnwrap(texts.firstIndex { $0.hasPrefix("Session 60 percent left") })
                 XCTAssertLessThan(card, numbers, "\(refusal.title): \(texts)")
             }
         }

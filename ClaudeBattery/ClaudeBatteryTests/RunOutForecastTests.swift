@@ -367,7 +367,7 @@ final class RunOutForecastTests: XCTestCase {
         // label must not announce a session time and must not pair weekly usage with session time.
         let label = UsagePopoverView.gaugeAccessibilityLabel(
             name: "Session", usage: 2, timeRemaining: nil, pace: .weeklyLimited)
-        XCTAssertEqual(label, "Session usage 2 percent, limited by weekly")
+        XCTAssertEqual(label, "Session 2 percent left, limited by weekly")
     }
 
     func testGaugeA11y_roundsHalvesTheWayTheGaugePrintsThem() {
@@ -378,13 +378,13 @@ final class RunOutForecastTests: XCTestCase {
         // on purpose: only halves with an even integer part tell the two modes apart.
         let label = UsagePopoverView.gaugeAccessibilityLabel(
             name: "Session", usage: 16.5, timeRemaining: 42.5, pace: .unknown)
-        XCTAssertEqual(label, "Session usage 16 percent, time remaining 42 percent")
+        XCTAssertEqual(label, "Session 16 percent left, time remaining 42 percent")
     }
 
     func testGaugeA11y_speaksPaceWithMeaning() {
         let label = UsagePopoverView.gaugeAccessibilityLabel(
             name: "Weekly", usage: 66, timeRemaining: 84, pace: .caution)
-        XCTAssertEqual(label, "Weekly usage 66 percent, time remaining 84 percent, caution, over pace")
+        XCTAssertEqual(label, "Weekly 66 percent left, time remaining 84 percent, caution, over pace")
     }
 
     // MARK: - dialLines (KTD3: the three lines under a dial from one pure function, never the display value)
@@ -558,7 +558,7 @@ final class RunOutForecastTests: XCTestCase {
         XCTAssertTrue(label.contains("caution, over pace"), label)
         XCTAssertTrue(label.contains("resets in 2 hours 30 minutes"), label)
         XCTAssertTrue(label.contains("projected to run out in about 1 hour 40 minutes"), label)
-        XCTAssertEqual(label, "Session usage 40 percent, time remaining 50 percent, caution, over pace, "
+        XCTAssertEqual(label, "Session 40 percent left, time remaining 50 percent, caution, over pace, "
                        + "resets in 2 hours 30 minutes, projected to run out in about 1 hour 40 minutes")
     }
 
@@ -581,20 +581,20 @@ final class RunOutForecastTests: XCTestCase {
         XCTAssertFalse(label.contains("resets in"), label)
         XCTAssertFalse(label.contains("projected to run out"), label)
         XCTAssertTrue(label.contains("no reset time"), label)
-        XCTAssertEqual(label, "Session usage 40 percent, no reset time")
+        XCTAssertEqual(label, "Session 40 percent left, no reset time")
     }
 
     func testGaugeA11y_onTrack_speaksCountdownWithoutRunOut() {
         let label = UsagePopoverView.gaugeAccessibilityLabel(
             name: "Weekly", usage: 45, timeRemaining: 50, pace: .onTrack, lines: lines(45, 9000, s))
-        XCTAssertEqual(label, "Weekly usage 45 percent, time remaining 50 percent, on track, resets in 2 hours 30 minutes")
+        XCTAssertEqual(label, "Weekly 45 percent left, time remaining 50 percent, on track, resets in 2 hours 30 minutes")
     }
 
     func testGaugeA11y_roundingUnchangedWithLines() {
         // Usage 16.5 still speaks "16", like the dial prints, with the lines present.
         let label = UsagePopoverView.gaugeAccessibilityLabel(
             name: "Session", usage: 16.5, timeRemaining: 42.5, pace: .onTrack, lines: lines(16.5, 9000, s))
-        XCTAssertTrue(label.hasPrefix("Session usage 16 percent, time remaining 42 percent"), label)
+        XCTAssertTrue(label.hasPrefix("Session 16 percent left, time remaining 42 percent"), label)
     }
 
     func testSpokenDuration_wordsForTheLinesTheDialPrints() {

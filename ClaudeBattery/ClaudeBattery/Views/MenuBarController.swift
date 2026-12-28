@@ -67,13 +67,15 @@ class MenuBarController: NSObject {
         return button.effectiveAppearance.bestMatch(from: menuBarAppearanceBuckets) == .darkAqua
     }
 
-    init(accountStore: AccountStore, authManager: AuthManager, usageService: UsageService, updateChecker: UpdateChecker) {
+    /// `statusBar` is the system's except in tests, which keep their icon out of the menu bar on screen.
+    init(accountStore: AccountStore, authManager: AuthManager, usageService: UsageService, updateChecker: UpdateChecker,
+         statusBar: NSStatusBar = .system) {
         self.accountStore = accountStore
         self.authManager = authManager
         self.usageService = usageService
         self.updateChecker = updateChecker
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = statusBar.statusItem(withLength: NSStatusItem.variableLength)
 
         super.init()
 
@@ -245,12 +247,32 @@ class MenuBarController: NSObject {
     // MARK: - Click Handling
 
     @objc private func handleClick() {
-        guard let event = NSApp.currentEvent else { return }
-
-        if event.type == .rightMouseUp {
+        let event = NSApp.currentEvent
+        // The live key state as well as the event's: macOS 27 sends a click with no modifier flags on it.
+        let opensMenu = Self.clickOpensMenu(eventType: event?.type,
+                                            modifiers: (event?.modifierFlags ?? []).union(NSEvent.modifierFlags),
+                                            pressedMouseButtons: NSEvent.pressedMouseButtons)
+        if opensMenu {
             showContextMenu()
         } else {
             togglePopover()
+        }
+    }
+
+    /// Whether a press on the icon opens the menu instead of the popover: a right click, or a left click
+    /// with Control held. The right button still being down covers a right click that macOS reports as an
+    /// ordinary one. Control-Option is VoiceOver's own key pair, and VoiceOver, Voice Control and menu
+    /// bar managers press the icon with no event at all, so both of those open the popover.
+    nonisolated static func clickOpensMenu(eventType: NSEvent.EventType?, modifiers: NSEvent.ModifierFlags,
+                                           pressedMouseButtons: Int) -> Bool {
+        switch eventType {
+        case .rightMouseDown, .rightMouseUp:
+            return true
+        case .leftMouseDown, .leftMouseUp:
+            return pressedMouseButtons & 0b10 != 0
+                || (modifiers.contains(.control) && !modifiers.contains(.option))
+        default:
+            return false
         }
     }
 
@@ -388,6 +410,10 @@ class MenuBarController: NSObject {
             consecutiveFailures: usageService.consecutiveFailures,
             isStale: usageService.isStale
         )
+        // Ahead of the signature check, because a first failure or a passing refusal changes the words
+        // and not the icon.
+        let words = Self.spokenStatus(render, pollError: pollError, consecutiveFailures: usageService.consecutiveFailures)
+        if button.accessibilityLabel() != words { button.setAccessibilityLabel(words) }
         // Empty text when the toggle is off or there is nothing to count down. Folding it into the
         // signature is what makes the per-minute timer re-render exactly once per change of text
         // or tone (e.g. "32m" -> "31m") and never in a loop - same-cell fires short-circuit below.
@@ -413,6 +439,27 @@ class MenuBarController: NSObject {
         }
         lastRenderedSignature = signature
         updateIconRendered += 1
+    }
+
+    /// What VoiceOver says for the menu bar icon: the numbers it draws, or why there are none. A named
+    /// reason is spoken by the title its popover card has. The numbers round like the icon's digits.
+    nonisolated static func spokenStatus(_ render: RenderState, pollError: UsagePollError?, consecutiveFailures: Int) -> String {
+        func percentLeft(_ value: Double) -> String { "\(Int(value.rounded(.toNearestOrEven))) percent left" }
+        var parts = ["Claude Battery"]
+        switch render {
+        case .unauthenticated:
+            return "Claude Battery, signed out"
+        case .battery(let usage):
+            if usage.hasSessionLimit { parts.append("session \(percentLeft(usage.sessionDisplayRemaining))") }
+            parts.append("weekly \(percentLeft(usage.weeklyRemaining))")
+        case .statusNoReading:
+            // Not "no limits": one model can still have a limit of its own.
+            parts.append("no session or weekly limits reported")
+        case .authFailed, .statusError, .statusStale, .statusLoading:
+            if pollError == nil { parts.append(consecutiveFailures > 0 ? "unable to reach Claude" : "fetching usage") }
+        }
+        if let reason = pollError?.errorDescription { parts.append(reason) }
+        return parts.joined(separator: ", ")
     }
 
     // internal for @testable access in IconStyleTests

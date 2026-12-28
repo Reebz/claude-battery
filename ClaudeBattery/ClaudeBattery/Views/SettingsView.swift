@@ -174,6 +174,10 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Section {
+                Button("Quit Claude Battery") { NSApp.terminate(nil) }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 350, height: settingsHeight)
@@ -196,7 +200,8 @@ struct SettingsView: View {
         // +75 over the prior 790 covers the text-size section: the section gap, the size
         // caption, the slider, and the two-line explanation under it. An estimate like the
         // numbers above it, with the same 90% screen cap below as the backstop.
-        let base: CGFloat = 865
+        // +55 over the prior 865 covers the Quit button's section.
+        let base: CGFloat = 920
         // Each account row: ~40pt, plus ~45pt for threshold slider when notifications on
         let perAccount: CGFloat = notificationsEnabled ? 85 : 40
         let accountCount = CGFloat(max(accountStore.accounts.count, 1))
