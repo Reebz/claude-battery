@@ -1,5 +1,51 @@
 # Change Log
 
+### v1.78
+
+**Accounts**
+- Two people in the same Claude organization can now both be added. The app kept one account per organization, so signing in as the second person replaced the first one, which then showed the second person's usage (issue #64).
+- If this already happened to you, first open the account that is left. The app corrects the address on it. Then sign in once more as the other person, because the app no longer has their session.
+- If the app can't tell whose account a sign-in would replace, it changes nothing and names the account in the message.
+- One damaged saved account no longer empties the whole list.
+- Opening a second copy of the app now tells you where the first one is running and quits. Two copies used to overwrite each other's accounts.
+- The low-usage alert names the organization when two accounts share an email address.
+
+**Popover**
+- The account list and the Settings gear now stay available when an account is expired, blocked or unreachable. They used to disappear, so you could not switch to a working account.
+- When the first request fails, the popover says "Unable to reach Claude" right away and offers Retry Now. It used to say "Fetching usage..." for up to an hour.
+
+**Clearer reasons**
+- "Session expired" now appears only when your session really was refused. A blocked connection, an API organization with no plan usage, and an organization you no longer belong to each get their own message and next step.
+- API-only organizations are left out when you sign in, because the app has nothing to show for them.
+- These build on a clean-up of the error handling by @AllDmeat in #61.
+
+**Usage numbers**
+- When Claude reports no usage limits for an account, the menu bar shows "--" and the popover says so. The app used to draw two full green batteries.
+- A plan change is now noticed within 6 hours, without signing in again. Pro plans now also convert the Session dial with the right ratio.
+- The usage numbers no longer wait for the credits request, and the credits row no longer disappears when that request fails.
+
+**Sign-in**
+- A sign-in page that can't load now shows an error with a working "Try again", instead of a blank window.
+- "Try again" after Claude refuses a session now starts fresh. It used to pick up the same refused session.
+- Cloudflare's "verify you are human" box can now appear in the sign-in window.
+- While a popup is open, "Back to sign-in" in the title bar closes it.
+- The sign-in window no longer times out while you are reading your email. The 10 minutes start again when you leave the window or come back to it.
+- Links in the sign-in page, such as the privacy policy, open in your browser.
+- Manual sign-in accepts a pasted line that starts with "Cookie:".
+- "Sign in manually instead" now shows only on a company's sign-in page, as intended.
+- Opening the popover or removing an account no longer disturbs a sign-in that is still running.
+
+**Menu bar and VoiceOver**
+- VoiceOver, Voice Control and menu bar managers can now open the app. A press from them used to do nothing.
+- Control-click opens the menu, like a right-click.
+- VoiceOver reads what the icon shows, and the dials now say how much is left.
+- Settings has a "Quit Claude Battery" button.
+- The Stacked Bars icon now shows when you are signed out, loading or need to sign in. These states used to look the same.
+
+**Diagnostics**
+- The exported log now records which limits Claude reported and why a request failed, with no addresses or names.
+- The host of a blocked popup no longer appears in the macOS system log.
+
 ### v1.77
 
 **Plans with no 5-hour limit**
