@@ -127,7 +127,8 @@ class UsageService: NSObject, ObservableObject {
     private let session: any HTTPDataFetching
     // internal for @testable access in UsageServicePollTests (a test fires the scheduled poll)
     private(set) var timer: Timer?
-    private var isPolling = false
+    /// True while a request is out. The popover's Retry Now follows it.
+    @Published private(set) var isPolling = false
     private var currentPollTask: Task<Void, Never>?
     /// True between `suspendPolling()` and `resumePolling()` (issue #41). An explicit
     /// `startPolling`/`switchAccount` during the window ignores it and still polls, which is what
