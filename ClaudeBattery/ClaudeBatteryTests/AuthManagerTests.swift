@@ -202,8 +202,8 @@ final class AuthManagerTests: XCTestCase {
     // MARK: - "Finishing sign-in…" overlay (U2)
 
     @MainActor
-    private func makeLoginWebView() -> WKWebView {
-        WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: WKWebViewConfiguration())
+    private func makeLoginWebView() -> LoadRecordingWebView {
+        LoadRecordingWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: WKWebViewConfiguration())
     }
 
     @MainActor
@@ -300,6 +300,21 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertNil(auth.pendingSessionKey, "Retry clears the stale pending key")
         XCTAssertEqual(auth.loginOverlayKind, .none)
         XCTAssertEqual(auth.loginState, .idle)
+        XCTAssertEqual(webView.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login"])
+        XCTAssertFalse(webView.isLoading, "a test must not open the real login page")
+    }
+
+    // MARK: - Test host
+
+    /// The tests run inside the app, under the app's own bundle id, so its launch path would open the
+    /// developer's saved accounts and poll claude.ai with their session. Checks windows only: reading
+    /// the stored account list here would be the very thing the guard prevents.
+    @MainActor
+    func testTestHost_doesNotRunTheAppLaunchPath() {
+        XCTAssertFalse(NSApp.windows.contains { $0.title.hasPrefix("Sign in to Claude") },
+                       "the test host opened the real sign-in window")
+        XCTAssertFalse(NSApp.windows.contains { $0.className.contains("StatusBar") },
+                       "the test host put an icon in the menu bar")
     }
 
     // MARK: - Forced email-code modal copy (U3)
@@ -4275,4 +4290,14 @@ final class FakeNavigationAction: WKNavigationAction {
     override var targetFrame: WKFrameInfo? { fakeTargetFrame }
     override var sourceFrame: WKFrameInfo { fakeSourceFrame }
     override var navigationType: WKNavigationType { fakeNavigationType }
+}
+
+/// Records what the sign-in window was asked to load and loads nothing, so no test reaches claude.ai.
+private final class LoadRecordingWebView: WKWebView {
+    private(set) var loads: [URLRequest] = []
+
+    override func load(_ request: URLRequest) -> WKNavigation? {
+        loads.append(request)
+        return nil
+    }
 }

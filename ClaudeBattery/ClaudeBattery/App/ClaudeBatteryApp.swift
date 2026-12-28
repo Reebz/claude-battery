@@ -31,6 +31,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        // The unit tests run inside this app, under its real bundle id. Without this check the test
+        // host opens the developer's own saved accounts, polls claude.ai with their session and
+        // shows its windows.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        #endif
+
         storage = StorageService()
         accountStore = AccountStore(storage: storage)
         authManager = AuthManager(storage: storage, accountStore: accountStore)
