@@ -174,6 +174,10 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Section {
+                Button("Quit Claude Battery") { NSApp.terminate(nil) }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 350, height: settingsHeight)
@@ -196,7 +200,8 @@ struct SettingsView: View {
         // +75 over the prior 790 covers the text-size section: the section gap, the size
         // caption, the slider, and the two-line explanation under it. An estimate like the
         // numbers above it, with the same 90% screen cap below as the backstop.
-        let base: CGFloat = 865
+        // +55 over the prior 865 covers the Quit button's section.
+        let base: CGFloat = 920
         // Each account row: ~40pt, plus ~45pt for threshold slider when notifications on
         let perAccount: CGFloat = notificationsEnabled ? 85 : 40
         let accountCount = CGFloat(max(accountStore.accounts.count, 1))
@@ -353,7 +358,7 @@ private struct ManualSignInSection: View {
             if !orgChoices.isEmpty {
                 Picker("Organization", selection: $selectedOrgIndex) {
                     ForEach(Array(orgChoices.enumerated()), id: \.offset) { index, org in
-                        let alreadyAdded = authManager.accountStore.accounts.contains { $0.organizationId == org.uuid }
+                        let alreadyAdded = authManager.pendingSignInHasStored(org)
                         Text(alreadyAdded ? "\(org.displayName) (already added)" : org.displayName).tag(index)
                     }
                 }
@@ -415,23 +420,10 @@ private struct ManualSignInSection: View {
                                                         viewedAccountRepaired: activeAccountRefreshed)
             pasted = ""
             orgChoices = []
-        case .invalidInput:
+        case .invalidInput, .authFailed, .regionUnavailable, .connectionBlocked, .noOrganizations,
+             .accountLimitReached, .connectionError, .entryNotChecked:
             statusIsError = true
-            statusText = "That doesn't look like a cookie header. Paste the full Cookie value, or your sessionKey."
-        case .authFailed(let suggestFullHeader):
-            statusIsError = true
-            statusText = suggestFullHeader
-                ? "Couldn't verify. A bare sessionKey is usually blocked by Cloudflare, so paste the full Cookie header instead."
-                : "Couldn't verify those cookies. They may have expired. Sign in to claude.ai again and copy a fresh header."
-        case .noOrganizations:
-            statusIsError = true
-            statusText = "No Claude organizations were found for this account. A Pro or Max plan may be required."
-        case .accountLimitReached:
-            statusIsError = true
-            statusText = "You can have up to \(AccountStore.maxAccounts) accounts. Remove one first."
-        case .connectionError:
-            statusIsError = true
-            statusText = "Connection error. Please try again."
+            statusText = AuthManager.failureMessage(result)
         }
     }
 }

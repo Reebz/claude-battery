@@ -26,6 +26,8 @@ And lastly, ["Invert, always invert".](https://www.stripe.press/poor-charlies-al
 
 # Installation
 
+Needs macOS 13.5 or later.
+
 ### Download
 
 [Download here](https://github.com/Reebz/claude-battery/releases/latest), or manually find the latest `.dmg` file from the downloads folder, open it, and drag Claude Battery to your Applications folder.
@@ -41,10 +43,23 @@ brew install reebz/claude-battery/claude-battery
 1. Launch Claude Battery from Applications
    > Apple may give a warning about opening a downloaded app. To launch, right-click and open.
 2. Left-click the battery icon in the menu bar to sign in
-3. Sign in with your claude.ai account (you may be asked to use a 6-digit code)
+3. Choose "Continue with email", or SSO if your company uses single sign-on. Claude emails you a link or a code. If the link shows a code in your browser, enter it in the app's sign-in window under "Enter verification code".
+   > Can't finish in the sign-in window? Use [manual sign-in](#manual-sign-in).
 4. That's it -- usage updates automatically in the background. Left-click the battery icon for more details.
 
 Right-click the menu bar icon for Settings, Notification customization, and to Quit.
+
+### Manual sign-in
+
+If you get stuck on the sign-in window, you can copy your claude.ai cookie header from your browser instead. This works for every account, including Google, passkey and single sign-on (SSO).
+
+1. In Safari or Chrome, sign in to claude.ai the way you normally do.
+2. Open Developer Tools (Option-Cmd-I) and select the Network tab.
+   > In Safari, first turn on "Show features for web developers" under Settings > Advanced.
+3. Refresh the page, then click any request to claude.ai.
+4. Under Request Headers, copy the entire value of the "Cookie" header.
+5. Right-click the battery icon, open Settings, and find Manual sign-in. Paste the value into the "Paste cookie header" field and click "Validate & Add". Paste it only here, never into a web page.
+6. If you belong to more than one organization, choose one and click "Use this organization".
 
 
 # Features
@@ -56,6 +71,7 @@ Right-click the menu bar icon for Settings, Notification customization, and to Q
 
 **Menu Bar**
 - Two battery icons with fill level and percentage -- Session (5-hour) and Weekly (7-day)
+- Plans with no 5-hour limit show the Weekly battery alone
 - Battery icon turns red below 20% so you won't get caught off guard
 - 5 selectable icon styles: Dual Horizontal (default), Minimal, Dual Arc Gauge, Text Only, Stacked Bars
 
@@ -130,7 +146,7 @@ If you find Claude Battery useful, consider [buying me a coffee](https://buymeac
 
 ## Privacy Policy
 
-Claude Battery does not collect, store, or transmit personal data.
+The developer does not collect or receive any personal data. The app keeps the user's email address, organization name and claude.ai session on the user's Mac, and sends the session only to claude.ai.
 
 The app:
 - Does not include analytics
@@ -138,7 +154,11 @@ The app:
 - Does not share data with third parties
 - Does not store user data on external servers
 
-Claude Battery only retrieves usage information associated with the user's Claude account. All communication occurs between the user's device and claude.ai.
+Claude Battery only retrieves usage information associated with the user's Claude account. That information goes only between the user's device and claude.ai.
+
+The app connects to other services for two things:
+- It asks GitHub for the latest version of the app when it starts, when the Mac wakes, and once a day. The request contains nothing from the user's Claude account.
+- The sign-in window loads Claude's sign-in page, the human-verification services that page uses (hCaptcha and Cloudflare), and the sign-in provider the user chooses, such as Google or a company's single sign-on.
 
 No data is retained by the developer.
 

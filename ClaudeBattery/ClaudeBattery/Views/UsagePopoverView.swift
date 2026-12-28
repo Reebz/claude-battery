@@ -93,27 +93,73 @@ struct UsagePopoverView: View {
     /// so an `@Environment` property here would always read the default 0.
     private var textOffset: CGFloat { PopoverTextSize.offset(for: textSizePosition) }
 
-    var body: some View {
-        Group {
-            if authManager.loginState == .signingIn {
-                signingInContent
-            } else if case .error(let message) = authManager.loginState {
-                loginErrorContent(message)
-            } else if !accountStore.isAuthenticated {
-                unauthenticatedContent
-            } else if let usage = usageService.latestUsage {
-                authenticatedContent(usage: usage)
-            } else if usageService.pollError == .sessionExpired {
-                reauthContent
-            } else if usageService.pollError == .regionUnavailable {
-                regionUnavailableCard()
-                    .padding(16)
-            } else if usageService.consecutiveFailures >= 10 {
-                errorContent
-            } else {
-                loadingContent
+    /// What the popover shows above the account list and the footer.
+    enum ContentState: Equatable {
+        case signingIn
+        case signInError(String)
+        case signedOut
+        /// `refusal` is why these numbers are no longer being refreshed, when Claude gave a reason.
+        case usage(UsageData, refusal: UsagePollError?)
+        /// No reading, and Claude refused the request for a reason the user can act on.
+        case refused(UsagePollError)
+        /// No reading, and this many requests in a row have failed.
+        case unreachable(failures: Int)
+        case loading
+
+        /// Whether the account list and the Settings gear show. Not around a sign-in, because switching
+        /// accounts rewrites the cookies the sign-in is using.
+        var offersAccountsAndSettings: Bool {
+            switch self {
+            case .signingIn, .signInError: return false
+            case .signedOut, .usage, .refused, .unreachable, .loading: return true
             }
         }
+    }
+
+    /// Pure so the order is testable. A reading wins over the reason it is out of date, and a named
+    /// reason wins over the failure count.
+    static func contentState(loginState: LoginState, isAuthenticated: Bool, usage: UsageData?,
+                             pollError: UsagePollError?, consecutiveFailures: Int) -> ContentState {
+        if loginState == .signingIn { return .signingIn }
+        if case .error(let message) = loginState { return .signInError(message) }
+        if !isAuthenticated { return .signedOut }
+        if let usage { return .usage(usage, refusal: pollError) }
+        if let pollError { return .refused(pollError) }
+        if consecutiveFailures > 0 { return .unreachable(failures: consecutiveFailures) }
+        return .loading
+    }
+
+    var body: some View {
+        let state = Self.contentState(loginState: authManager.loginState,
+                                      isAuthenticated: accountStore.isAuthenticated,
+                                      usage: usageService.latestUsage,
+                                      pollError: usageService.pollError,
+                                      consecutiveFailures: usageService.consecutiveFailures)
+        VStack(spacing: 8) {
+            content(for: state)
+
+            // Outside the choice above, so an open rename and the list's scroll position survive a
+            // change of state.
+            if state.offersAccountsAndSettings {
+                // Account list (hidden when only 1 account)
+                if accountStore.accounts.count > 1 {
+                    AccountListSection(
+                        accountStore: accountStore,
+                        onAddAccount: onSignIn
+                    )
+                }
+
+                if case .usage = state, accountStore.accounts.count == 1 && accountStore.canAddAccount {
+                    addAnotherAccountLink
+                }
+
+                footer
+            }
+        }
+        .padding(12)
+        // Always the full height of the state that is showing. The states only set a minimum, so without
+        // this the popover could stay at the last state's height and draw the new one over the list.
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: 300)
         .preferredColorScheme(.dark)
         // One place the whole popover reads its text scale from (R12). Applied here, on the
@@ -121,10 +167,35 @@ struct UsagePopoverView: View {
         .environment(\.popoverTextOffset, textOffset)
     }
 
+    @ViewBuilder
+    private func content(for state: ContentState) -> some View {
+        switch state {
+        case .signingIn:
+            signingInContent
+        case .signInError(let message):
+            loginErrorContent(message)
+        case .signedOut:
+            unauthenticatedContent
+        case .usage(let usage, let refusal):
+            authenticatedContent(usage: usage, refusal: refusal)
+        case .refused(let error):
+            switch error {
+            case .sessionExpired, .organizationNotVisible:
+                reauthContent(error)
+            case .regionUnavailable, .connectionBlocked, .noPlanUsage:
+                refusedCard(error)
+            }
+        case .unreachable(let failures):
+            unreachableContent(failures: failures)
+        case .loading:
+            loadingContent
+        }
+    }
+
     // MARK: - Authenticated
 
     @ViewBuilder
-    private func authenticatedContent(usage: UsageData) -> some View {
+    private func authenticatedContent(usage: UsageData, refusal: UsagePollError?) -> some View {
         let columns = [
             GridItem(.flexible(), spacing: 8),
             GridItem(.flexible(), spacing: 8)
@@ -137,15 +208,19 @@ struct UsagePopoverView: View {
             // Renders nothing when no update is available, leaving the usual layout untouched.
             updateBanner()
 
-            // A dropped VPN keeps the last numbers on screen, so say plainly that they are stale
-            // and why, instead of leaving only the footer's "Usage updated N minutes ago".
-            if usageService.pollError == .regionUnavailable {
-                regionUnavailableCard()
+            // A refusal that is not about the session keeps the last numbers on screen, so say plainly
+            // that they are stale and why, instead of leaving only the footer's "Usage updated N
+            // minutes ago". The other reasons clear the numbers, so they never get here.
+            if let refusal {
+                refusedCard(refusal)
             }
 
             // An account with no 5-hour limit has no Session card, so the Weekly card takes the
             // whole row, with its lines beside the dial. Its own run-out line carries the forecast.
-            if usage.hasSessionLimit {
+            if !usage.hasAnyReading {
+                // A limit on one model is still a limit, and its card is below.
+                if usage.modelUsages.isEmpty { noLimitsCard }
+            } else if usage.hasSessionLimit {
                 LazyVGrid(columns: columns, spacing: 8) {
                     sessionCard(usage: usage)
                     weeklyCard(usage: usage)
@@ -164,59 +239,65 @@ struct UsagePopoverView: View {
             if !usage.modelUsages.isEmpty {
                 modelsCard(usage: usage)
             }
-
-            // Account list (hidden when only 1 account)
-            if accountStore.accounts.count > 1 {
-                AccountListSection(
-                    accountStore: accountStore,
-                    onAddAccount: onSignIn
-                )
-            }
-
-            // "+ Add another account" when only 1 account, shown as a subtle link
-            if accountStore.accounts.count == 1 && accountStore.canAddAccount {
-                Button(action: onSignIn) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(PopoverTextSize.font(10, weight: .medium, offset: textOffset))
-                        Text("Add another account")
-                            .font(PopoverTextSize.font(11, weight: .medium, offset: textOffset))
-                    }
-                    .foregroundColor(Color(white: 0.5))
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 2)
-            }
-
-            // Footer row: freshness and version on the left, a Settings gear on the right. The gear
-            // replaces the "Right-click the battery icon in your menu bar for Settings." hint,
-            // which spent two lines on every open describing a control the popover did not have.
-            HStack(spacing: 6) {
-                // Freshness line is now unconditional: the update notice lives in the top banner,
-                // so the two no longer compete for this slot. The version rides after it (#48): it
-                // used to sit in front of "Updated" and the line read as an app-update status.
-                // A leaf view, so the minute clock can move "Usage updated N minutes ago" without a
-                // poll and without re-evaluating anything above it (KTD10).
-                FooterStatusLineView(clock: clock, lastFetch: usageService.lastSuccessfulFetch)
-                Spacer(minLength: 4)
-                Button(action: onOpenSettings) {
-                    Image(systemName: "gearshape")
-                        .font(PopoverTextSize.font(12, weight: .medium, offset: textOffset))
-                        .foregroundColor(Self.footerTextColor)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Settings")
-                .accessibilityLabel("Settings")
-            }
-            .padding(.leading, 4)
-            .padding(.top, 2)
         }
-        .padding(12)
+    }
+
+    /// "+ Add another account" when only 1 account, shown as a subtle link
+    private var addAnotherAccountLink: some View {
+        Button(action: onSignIn) {
+            HStack(spacing: 4) {
+                Image(systemName: "plus")
+                    .font(PopoverTextSize.font(10, weight: .medium, offset: textOffset))
+                Text("Add another account")
+                    .font(PopoverTextSize.font(11, weight: .medium, offset: textOffset))
+            }
+            .foregroundColor(Color(white: 0.5))
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 2)
+    }
+
+    /// Footer row: freshness and version on the left, a Settings gear on the right. The gear
+    /// replaces the "Right-click the battery icon in your menu bar for Settings." hint,
+    /// which spent two lines on every open describing a control the popover did not have.
+    private var footer: some View {
+        HStack(spacing: 6) {
+            // Freshness line is now unconditional: the update notice lives in the top banner,
+            // so the two no longer compete for this slot. The version rides after it (#48): it
+            // used to sit in front of "Updated" and the line read as an app-update status.
+            // A leaf view, so the minute clock can move "Usage updated N minutes ago" without a
+            // poll and without re-evaluating anything above it (KTD10).
+            // Signed out it shows no age: the removed account's last reading is still in memory.
+            FooterStatusLineView(clock: clock,
+                                 lastFetch: accountStore.isAuthenticated ? usageService.lastSuccessfulFetch : nil)
+            Spacer(minLength: 4)
+            Button(action: onOpenSettings) {
+                Image(systemName: "gearshape")
+                    .font(PopoverTextSize.font(12, weight: .medium, offset: textOffset))
+                    .foregroundColor(Self.footerTextColor)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Settings")
+            .accessibilityLabel("Settings")
+        }
+        .padding(.leading, 4)
+        .padding(.top, 2)
     }
 
     // MARK: - Cards
+
+    /// In place of the dials when Claude answered and reported no limits.
+    private var noLimitsCard: some View {
+        UsageCard(title: "Usage") {
+            Text("Claude is not reporting usage limits for this account.")
+                .font(PopoverTextSize.font(11, offset: textOffset))
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
     // Gauge cards (Session/Weekly) give the concentric dial and the three lines under it room
     // (#31, #44). Taller than the arc alone needs: the enlarged dial (frame height 80) plus the pace
@@ -347,7 +428,7 @@ struct UsagePopoverView: View {
     /// bar carries `ModelUsage.id` so two scoped limits sharing a display_name (and any model
     /// literally named "All Models") stay distinct ForEach keys rather than colliding.
     static func modelBars(for usage: UsageData) -> [(id: String, name: String, value: Double)] {
-        [(id: "__all_models__", name: "All Models", value: usage.weeklyRemaining)]
+        (usage.weeklyPercentWasRead ? [(id: "__all_models__", name: "All Models", value: usage.weeklyRemaining)] : [])
             + usage.modelUsages.map { (id: $0.id, name: $0.displayName, value: $0.remainingPercent) }
     }
 
@@ -759,7 +840,7 @@ struct UsagePopoverView: View {
                 .font(PopoverTextSize.font(13, weight: .bold, offset: textOffset))
         }
         .frame(maxWidth: .infinity, minHeight: 100)
-        .padding(16)
+        .padding(4)
     }
 
     private func loginErrorContent(_ message: String) -> some View {
@@ -776,17 +857,14 @@ struct UsagePopoverView: View {
             // byte-identical to no font in the render harness). A font on the `Text` inside does
             // scale the title, and the button chrome grows with it. 13 regular is what the unstyled
             // label already measured as, so position 4 looks exactly as it did before.
-            Button {
-                authManager.loginState = .idle
-                onSignIn()
-            } label: {
+            Button { onSignIn() } label: {
                 Text("Try Again")
                     .font(PopoverTextSize.font(13, offset: textOffset))
             }
             .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, minHeight: 120)
-        .padding(16)
+        .padding(4)
     }
 
     private var loadingContent: some View {
@@ -797,7 +875,7 @@ struct UsagePopoverView: View {
                 .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, minHeight: 100)
-        .padding(16)
+        .padding(4)
     }
 
     private var unauthenticatedContent: some View {
@@ -816,17 +894,20 @@ struct UsagePopoverView: View {
             .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, minHeight: 120)
-        .padding(16)
+        .padding(4)
     }
 
-    private var reauthContent: some View {
+    /// The session is refused, or it no longer has this organization. There are no numbers to show, and
+    /// only a sign-in or another account brings them back.
+    private func reauthContent(_ error: UsagePollError) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "key.slash")
                 .font(PopoverTextSize.font(32, offset: textOffset))
                 .foregroundColor(.secondary)
-            Text(UsagePollError.sessionExpired.errorDescription ?? "")
+            Text(error.errorDescription ?? "")
                 .font(PopoverTextSize.font(11, offset: textOffset))
-            Text(UsagePollError.sessionExpired.recoverySuggestion ?? "")
+                .multilineTextAlignment(.center)
+            Text(error.recoverySuggestion ?? "")
                 .font(PopoverTextSize.font(10, offset: textOffset))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -838,28 +919,34 @@ struct UsagePopoverView: View {
             .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, minHeight: 120)
-        .padding(16)
+        .padding(4)
     }
 
-    /// claude.ai refused the request for the region (`region_unavailable`): Claude only works here
-    /// through a VPN, and the VPN dropped. Polling keeps going on its own backoff; Retry Now skips
-    /// the wait once the VPN is back. Shown above stale numbers, or alone when there are none.
-    private func regionUnavailableCard() -> some View {
+    /// A refusal that says nothing about the session: the region (Claude only works here through a VPN,
+    /// and the VPN dropped), a Cloudflare check, or an API organization. Polling keeps going on its own
+    /// backoff. Retry Now skips the wait, and Sign In Again is there where new cookies or another
+    /// account can help. Shown above stale numbers, or alone when there are none.
+    private func refusedCard(_ error: UsagePollError) -> some View {
         VStack(spacing: 8) {
-            Image(systemName: "network.slash")
+            Image(systemName: error == .noPlanUsage ? "exclamationmark.triangle" : "network.slash")
                 .font(PopoverTextSize.font(24, offset: textOffset))
                 .foregroundColor(.orange)
-            Text(UsagePollError.regionUnavailable.errorDescription ?? "")
+            Text(error.errorDescription ?? "")
                 .font(PopoverTextSize.font(11, weight: .semibold, offset: textOffset))
                 .multilineTextAlignment(.center)
-            Text(UsagePollError.regionUnavailable.recoverySuggestion ?? "")
+            Text(error.recoverySuggestion ?? "")
                 .font(PopoverTextSize.font(10, offset: textOffset))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
-            // Label closure for the reason the "Try Again" button above spells out.
-            Button { usageService.retryIfFailing() } label: {
-                Text("Retry Now")
-                    .font(PopoverTextSize.font(13, offset: textOffset))
+            // Label closures for the reason the "Try Again" button above spells out.
+            HStack(spacing: 8) {
+                if error != .noPlanUsage { retryButton }
+                if error != .regionUnavailable {
+                    Button { onSignIn() } label: {
+                        Text("Sign In Again")
+                            .font(PopoverTextSize.font(13, offset: textOffset))
+                    }
+                }
             }
             .buttonStyle(.borderedProminent)
         }
@@ -870,19 +957,43 @@ struct UsagePopoverView: View {
         .cornerRadius(12)
     }
 
-    private var errorContent: some View {
+    /// No reading yet and requests are failing. Polling keeps going on its own backoff.
+    private func unreachableContent(failures: Int) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(PopoverTextSize.font(32, offset: textOffset))
                 .foregroundColor(.secondary)
             Text("Unable to reach Claude")
                 .font(PopoverTextSize.font(11, offset: textOffset))
-            Text("The app may need an update.")
+            // Ten failures in a row take about an hour, long enough for the app itself to be the cause.
+            Text(failures >= 10
+                 ? "Check your connection, or look for an app update. Retrying automatically."
+                 : "Check your connection. Retrying automatically.")
                 .font(PopoverTextSize.font(10, offset: textOffset))
                 .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            retryButton
+                .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, minHeight: 100)
-        .padding(16)
+        .padding(4)
+    }
+
+    /// Off while a request is out. Offline it takes up to a minute to fail, and pressing again would
+    /// start that wait over.
+    private var retryButton: some View {
+        // Label closure for the reason the "Try Again" button above spells out.
+        Button { usageService.retryIfFailing() } label: {
+            HStack(spacing: 6) {
+                if usageService.isPolling {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Text("Retry Now")
+                    .font(PopoverTextSize.font(13, offset: textOffset))
+            }
+        }
+        .disabled(usageService.isPolling)
     }
 
     // MARK: - Formatting
@@ -985,6 +1096,11 @@ private struct AccountListSection: View {
 
     private func accountRow(account: Account, isActive: Bool) -> some View {
         Button {
+            #if DEBUG
+            // The footer stays up through a switch and is re-printed twice, once for the reading that
+            // is dropped and once for the new one.
+            PopoverBodyCounters.reset()
+            #endif
             accountStore.switchTo(account.id)
         } label: {
             HStack(spacing: 8) {

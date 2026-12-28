@@ -1,5 +1,28 @@
+import OSLog
 import XCTest
 @testable import ClaudeBattery
+
+/// The app's own lines in the macOS system log since `start`, as anybody can read them. A test run
+/// prints private values in full, so this goes by how each value is marked, not by what is printed.
+/// The store hands back every line since launch and dates them a few milliseconds early, hence the
+/// filter and its second of slack.
+func readableSystemLog(since start: Date) throws -> [String] {
+    let start = start.addingTimeInterval(-1)
+    let store = try OSLogStore(scope: .currentProcessIdentifier)
+    return try store.getEntries(at: store.position(date: start),
+                                matching: NSPredicate(format: "subsystem == %@", Bundle.main.bundleIdentifier!))
+        .compactMap { $0 as? OSLogEntryLog }
+        .filter { $0.date >= start }
+        .map { line in
+            line.components.map { part in
+                guard !part.placeholder.isEmpty else { return part.formatSubstring }
+                guard part.placeholder.contains("public"), case .string(let value) = part.argument else {
+                    return part.formatSubstring + "<private>"
+                }
+                return part.formatSubstring + value
+            }.joined()
+        }
+}
 
 /// Tests for the gating redesign (U6): the logger is INERT until enabled (no file, no
 /// directory, nil URL), opens lazily on the first gated emit, writes session-start once,
@@ -172,6 +195,32 @@ final class DiagnosticsLoggerTests: XCTestCase {
         XCTAssertFalse(line.contains("sk-ant-HOTLEAK"), "sessionKey survived: \(line)")
         XCTAssertFalse(line.contains("chokepoint@leak.com"), "email survived: \(line)")
         XCTAssertTrue(line.contains("REDACTED_LEN_"), "line not redacted: \(line)")
+    }
+
+    // MARK: - The copy in the macOS system log
+
+    /// A record can name a company's sign-in host. Only the file the user chose to write holds it.
+    func testSystemLogCopy_showsTheKindAndNeverTheRecord() throws {
+        let host = "idp-\(UUID().uuidString.prefix(8).lowercased()).example"
+        let start = Date()
+
+        let logger = makeEnabledLogger()
+        logger.emitMilestone(kind: "system-log-test", payload: ["host": host])
+        logger.flush()
+        let file = try String(contentsOf: XCTUnwrap(logger.currentSessionFileURL), encoding: .utf8)
+        XCTAssertTrue(file.contains(host), "the opt-in file keeps it")
+
+        // A folder that cannot be made, so the record has nowhere to go but the system log.
+        let blocker = tempDir.appendingPathComponent("blocker", isDirectory: false)
+        try Data().write(to: blocker)
+        let noFile = DiagnosticsLogger(directoryOverride: blocker.appendingPathComponent("logs"), enabledOverride: true)
+        noFile.emitMilestone(kind: "system-log-test", payload: ["host": host])
+        noFile.flush()
+
+        let lines = try readableSystemLog(since: start)
+        XCTAssertEqual(lines.filter { $0 == "[system-log-test] <private>" }.count, 2, "\(lines)")
+        XCTAssertEqual(lines.filter { $0 == "[file-unavailable] [system-log-test] <private>" }.count, 1, "\(lines)")
+        XCTAssertFalse(lines.contains { $0.contains(host) }, "\(lines)")
     }
 
     // MARK: - Volume

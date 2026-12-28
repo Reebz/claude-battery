@@ -187,6 +187,34 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(store.accounts.count, 1)
     }
 
+    // MARK: - One entry per person per organization (issue #64)
+
+    @MainActor
+    func testAddAccount_sameOrgForAnotherPerson_isAccepted() {
+        let store = AccountStore(storage: makeStorage())
+        XCTAssertTrue(store.addAccount(makeAccount(email: "me@org.com", organizationId: "org-1")))
+        XCTAssertTrue(store.addAccount(makeAccount(email: "me.alt@org.com", organizationId: "org-1")))
+        XCTAssertFalse(store.addAccount(makeAccount(email: " ME@org.com", organizationId: "org-1")),
+                       "the same address in another case is the same person")
+        XCTAssertEqual(store.accounts.map(store.disambiguatedName(for:)), ["me@org.com", "me.alt@org.com"])
+    }
+
+    func testStored_findsThePersonsEntryThenAnUnnamedOne() {
+        let unnamed = makeAccount(email: "Account 1", organizationId: "org-1")
+        let mine = makeAccount(email: "me@org.com", organizationId: "org-1")
+        let mineAgain = makeAccount(email: "me@org.com", organizationId: "org-1")
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [unnamed, mine]), mine)
+        XCTAssertEqual(Account.stored(org: "org-1", person: "x@org.com", in: [mine, unnamed]), unnamed)
+        XCTAssertNil(Account.stored(org: "org-1", person: "x@org.com", in: [mine]), "somebody else's")
+        XCTAssertNil(Account.stored(org: "org-2", person: "me@org.com", in: [mine, unnamed]))
+        XCTAssertEqual(Account.stored(org: "org-1", person: "Account 2", in: [mine]), mine, "nobody to compare with")
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [mine, mineAgain]), mine)
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [mine, mineAgain], activeId: mineAgain.id),
+                       mineAgain, "of two that match, the active one")
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [unnamed, mine], activeId: unnamed.id),
+                       mine, "being active does not beat being theirs")
+    }
+
     // MARK: - Edge Case: removeAccount last account clears activeAccountId
 
     @MainActor
@@ -236,6 +264,120 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(store2.accounts.count, 1)
         XCTAssertEqual(store2.accounts.first, account)
         XCTAssertEqual(store2.activeAccountId, account.id)
+    }
+
+    // MARK: - Damaged storage and a second running copy
+
+    @MainActor
+    func testOneUnreadableEntry_keepsTheOthersThroughTheNextSignIn() throws {
+        let storage = makeStorage()
+        storage.saveAccounts(["a", "b", "c"].map { makeAccount(email: "\($0)@x.com", organizationId: "org-\($0)") })
+        let saved = try XCTUnwrap(defaults.data(forKey: "cb_accounts"))
+        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [[String: Any]])
+        var missingAField = entries[1]
+        missingAField["notificationThreshold"] = nil
+
+        let damages: [(String, Any)] = [("a missing field", missingAField), ("text", "gone"), ("null", NSNull())]
+        for (damage, entry) in damages {
+            defaults.set(try JSONSerialization.data(withJSONObject: [entries[0], entry, entries[2]]), forKey: "cb_accounts")
+
+            let store = AccountStore(storage: storage)
+            XCTAssertEqual(store.accounts.map(\.email), ["a@x.com", "c@x.com"], damage)
+
+            XCTAssertTrue(store.addAccount(makeAccount(email: "d@x.com", organizationId: "org-d")))
+            XCTAssertEqual(storage.readAccounts().map(\.email), ["a@x.com", "c@x.com", "d@x.com"], damage)
+        }
+    }
+
+    @MainActor
+    func testActiveAccountGoneFromTheList_firstAccountBecomesActive() {
+        let storage = makeStorage()
+        let work = makeAccount(email: "work@x.com", sessionKey: "sk-work", organizationId: "org-1")
+        let home = makeAccount(email: "home@x.com", sessionKey: "sk-home", organizationId: "org-2")
+        let first = AccountStore(storage: storage)
+        XCTAssertTrue(first.addAccount(work))
+        let second = AccountStore(storage: storage)  // another running copy, with the same storage
+        XCTAssertTrue(second.addAccount(home))
+        second.switchTo(home.id)
+        first.updateNickname(work.id, "Work")  // saves a list without the second copy's account
+        XCTAssertEqual(storage.getActiveAccountId(), home.id, "precondition: the active id names a missing entry")
+
+        let relaunched = AccountStore(storage: storage)
+
+        XCTAssertEqual(relaunched.accounts.map(\.id), [work.id])
+        XCTAssertEqual(relaunched.activeAccount?.id, work.id, "an account that is still stored must be usable")
+        XCTAssertEqual(storage.getActiveAccountId(), work.id)
+        XCTAssertEqual(jarCookie("sessionKey"), "sk-work", "the first poll after launch must use its session")
+    }
+
+    @MainActor
+    func testNoReadableEntry_leavesNoActiveAccount() throws {
+        // The menu bar icon reads the active id and the popover reads the account, so an id that names
+        // nothing shows "loading" beside a request to sign in.
+        let storage = makeStorage()
+        storage.setActiveAccountId(UUID())
+        defaults.set(Data(#"[{"id":1},null,"x"]"#.utf8), forKey: "cb_accounts")
+
+        let store = AccountStore(storage: storage)
+
+        XCTAssertEqual(store.accounts, [])
+        XCTAssertNil(store.activeAccountId)
+        XCTAssertNil(storage.getActiveAccountId())
+
+        let account = makeAccount()
+        XCTAssertTrue(store.addAccount(account))
+        XCTAssertEqual(store.activeAccountId, account.id, "one sign-in puts it right")
+    }
+
+    /// Stands in for a running copy of the app, because a test cannot start one.
+    private final class StandInCopy: NSRunningApplication, @unchecked Sendable {
+        private let pid: pid_t
+        private let launched: Date?
+        private let ended: Bool
+
+        init(pid: pid_t, launched: Date?, ended: Bool = false) {
+            self.pid = pid
+            self.launched = launched
+            self.ended = ended
+        }
+
+        override var processIdentifier: pid_t { pid }
+        override var launchDate: Date? { launched }
+        override var isTerminated: Bool { ended }
+        override func isEqual(_ object: Any?) -> Bool { (object as AnyObject?) === self }
+    }
+
+    @MainActor
+    func testRunningCopyCheck_ignoresTheAppItselfAndFindsAnotherCopy() throws {
+        let id = try XCTUnwrap(Bundle.main.bundleIdentifier)
+        let itself = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .filter { $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }
+        let other = StandInCopy(pid: 1, launched: .distantPast)
+        let justQuit = StandInCopy(pid: 1, launched: .distantPast, ended: true)
+
+        XCTAssertEqual(itself.count, 1, "the sandbox lets the app look up its own bundle id")
+        XCTAssertNil(AppDelegate.otherCopy(among: itself))
+        XCTAssertEqual(AppDelegate.otherCopy(among: itself + [other]), other)
+        XCTAssertNil(AppDelegate.otherCopy(among: itself + [justQuit]), "a copy that has ended refuses nobody")
+    }
+
+    @MainActor
+    func testRunningCopyCheck_ofTwoCopiesOnlyTheLaterOneGivesWay() {
+        // Two copies opened together, as at login, each see the other. If both gave way, none would run.
+        let nine = Date(timeIntervalSinceReferenceDate: 9)
+        let ten = Date(timeIntervalSinceReferenceDate: 10)
+        let cases: [(String, StandInCopy, StandInCopy)] = [
+            ("the launch time decides", .init(pid: 900, launched: nine), .init(pid: 100, launched: ten)),
+            ("then the process id", .init(pid: 100, launched: nine), .init(pid: 900, launched: nine)),
+            ("a first copy run from a shell has no launch time", .init(pid: 100, launched: nil), .init(pid: 900, launched: ten)),
+            ("nor has a second one", .init(pid: 100, launched: nine), .init(pid: 900, launched: nil))
+        ]
+        for (rule, first, second) in cases {
+            for running in [[first, second], [second, first]] {
+                XCTAssertNil(AppDelegate.otherCopy(among: running, than: first), rule)
+                XCTAssertEqual(AppDelegate.otherCopy(among: running, than: second), first, rule)
+            }
+        }
     }
 
     // MARK: - Display: disambiguatedName (issue #32 — two orgs of the same account)
@@ -391,6 +533,17 @@ final class AccountStoreTests: XCTestCase {
         let result = AccountStore.headerReplacingSessionKey(
             in: "sessionKeyBackup=keepme; sessionKey=old", with: "new")
         XCTAssertEqual(result, "sessionKeyBackup=keepme; sessionKey=new")
+    }
+
+    /// They belong to the old session, and Claude never saw them next to the new key.
+    func testHeaderReplacingSessionKeyDropsTheOldSessionsOtherCookies() {
+        let result = AccountStore.headerReplacingSessionKey(
+            in: "sessionKeyV3=old3; __cf_bm=cf; sessionKey=old; sessionKeyLC=1; sessionKeyV3LC=1", with: "new")
+        XCTAssertEqual(result, "__cf_bm=cf; sessionKey=new")
+        // Two shapes v1.77 could save.
+        for saved in ["sessionKeyV3=old3;\n__cf_bm=cf;\nsessionKey=old", "Cookie: sessionKeyV3=old3; __cf_bm=cf; sessionKey=old"] {
+            XCTAssertEqual(AccountStore.headerReplacingSessionKey(in: saved, with: "new"), "__cf_bm=cf; sessionKey=new")
+        }
     }
 
     func testHeaderReplacingSessionKeyPreservesValuesContainingEquals() {
@@ -572,6 +725,74 @@ final class AccountStoreTests: XCTestCase {
 
         XCTAssertNil(store.accounts.first?.rateLimitTier, "the tier still clears")
         XCTAssertEqual(store.accounts.first?.ratioMeasurement?.weeklyPointsConsumed, 32)
+    }
+
+    @MainActor
+    func testUpdatePlan_publishesOnceForAnyChangeAndNotAtAllForNone() {
+        let storage = makeStorage()
+        let store = AccountStore(storage: storage)
+        var account = accountWithAMeasurement(tier: "default_claude_max_5x")
+        account.capabilities = ["chat", "claude_max"]
+        account.billingType = "stripe_subscription"
+        account.organizationName = "Acme"
+        _ = store.addAccount(account)
+        var publishes = 0
+        let cancellable = store.objectWillChange.sink { _ in publishes += 1 }
+        defer { cancellable.cancel() }
+
+        // The poll asks for the plan several times a day, and nearly every answer is this one.
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_5x", capabilities: ["chat", "claude_max"],
+                         billingType: "stripe_subscription", organizationName: "Acme")
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_5x", capabilities: ["chat", "claude_max"],
+                         billingType: "stripe_subscription")
+        XCTAssertEqual(publishes, 0, "an unchanged plan is not news")
+
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_5x", capabilities: ["chat", "claude_max"],
+                         billingType: "stripe_subscription", organizationName: "Acme Ltd")
+        XCTAssertEqual(publishes, 1, "a new name alone still counts")
+        XCTAssertEqual(storage.readAccounts().first?.organizationName, "Acme Ltd")
+
+        store.updatePlan(account.id, rateLimitTier: "default_claude_max_20x", capabilities: ["claude_max"],
+                         billingType: "prepaid", organizationName: "Acme Inc")
+        XCTAssertEqual(publishes, 2, "one change, however many fields it touches")
+        let stored = storage.readAccounts().first
+        XCTAssertEqual(stored?.rateLimitTier, "default_claude_max_20x")
+        XCTAssertEqual(stored?.capabilities, ["claude_max"])
+        XCTAssertEqual(stored?.billingType, "prepaid")
+        XCTAssertEqual(stored?.organizationName, "Acme Inc")
+        XCTAssertNil(stored?.ratioMeasurement)
+    }
+
+    /// Free and Pro share a tier string, and Team can share one with Max, so the string alone misses a
+    /// plan change between them.
+    @MainActor
+    func testUpdatePlan_onlyAPlanCapabilityThatComesOrGoes_clearsTheMeasurement() {
+        let changes: [(old: [String]?, new: [String]?, isAPlanChange: Bool)] = [
+            (["chat"], ["chat", "claude_pro"], true),
+            (["chat", "claude_pro"], ["chat"], true),
+            (["chat", "claude_pro"], ["chat", "claude_max"], true),
+            (["chat", "claude_max"], ["chat", "raven"], true),
+            (["chat", "claude_max"], ["chat"], true),
+            (["chat"], ["chat", "raven"], true),
+            (["chat", "claude_max"], ["claude_max", "chat"], false),
+            (["chat", "claude_max"], ["chat", "claude_max", "something_new"], false),
+            (nil, ["chat", "claude_pro"], false),
+            (["chat", "claude_pro"], nil, false),
+        ]
+        for (index, (old, new, isAPlanChange)) in changes.enumerated() {
+            let store = AccountStore(storage: makeStorage())
+            var account = accountWithAMeasurement(tier: "default_claude_ai")
+            account.organizationId = "org-\(index)"
+            account.capabilities = old
+            XCTAssertTrue(store.addAccount(account))
+
+            store.updatePlan(account.id, rateLimitTier: "default_claude_ai", capabilities: new)
+
+            let entry = store.accounts.first { $0.id == account.id }
+            XCTAssertEqual(entry?.capabilities, new)
+            XCTAssertEqual(entry?.ratioMeasurement == nil, isAPlanChange,
+                           "\(String(describing: old)) to \(String(describing: new))")
+        }
     }
 
     @MainActor

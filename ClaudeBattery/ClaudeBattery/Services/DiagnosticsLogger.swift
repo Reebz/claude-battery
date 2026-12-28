@@ -14,7 +14,9 @@ import os
 /// Single path: every gated event (nav decisions, cookie NAMES, capture trigger, loginState
 /// transitions, org-discovery HTTP status, session-start/end) is written to the on-disk
 /// `diag-*.jsonl` synchronously with `synchronize()` so a crash near the failure point preserves
-/// the line, AND mirrored to `os.Logger.notice` for live Console.app debugging. Only the
+/// the line, AND mirrored to `os.Logger.notice` for live Console.app debugging. Only the kind is
+/// readable there. The record is marked private, because it can name the host of a company's sign-in
+/// page and the user agreed to have that in the file, not in the system log. Only the
 /// `diag-*.jsonl` file is ever exported (uncontrolled OSLog content is never harvested into the
 /// archive — a denylist redactor cannot prove absence-of-secrets over arbitrary log text).
 ///
@@ -101,11 +103,11 @@ final class DiagnosticsLogger: @unchecked Sendable {
     func emitMilestone(kind: String, payload: @autoclosure () -> [String: Any]) {
         guard diagnosticLoggingEnabled else { return }
         let line = redactedLine(kind: kind, payload: payload())
-        logger.notice("[\(kind, privacy: .public)] \(line, privacy: .public)")
+        logger.notice("[\(kind, privacy: .public)] \(line, privacy: .private)")
         writeQueue.async { [weak self] in
             guard let self else { return }
             self.ensureSessionStartedLocked()
-            self.writeLineLocked(line)
+            self.writeLineLocked(line, kind: kind)
         }
     }
 
@@ -213,20 +215,20 @@ final class DiagnosticsLogger: @unchecked Sendable {
             "file": url.lastPathComponent,
             "dir": (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath,
             "directoryOverride": directoryOverride == nil ? "(none)" : "(set)"
-        ])))
+        ])), kind: "path-resolved")
         writeLineLocked(SecretRedactor.redact(serialize(kind: "session-start", payload: [
             "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "(unknown)",
             "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "(unknown)",
             "macos": ProcessInfo.processInfo.operatingSystemVersionString,
             "locale": Locale.current.identifier,
             "bundleId": Bundle.main.bundleIdentifier ?? "(unknown)"
-        ])))
+        ])), kind: "session-start")
     }
 
     /// Write a single already-serialized, already-redacted line. Must be called on `writeQueue`.
-    private func writeLineLocked(_ line: String) {
+    private func writeLineLocked(_ line: String, kind: String) {
         guard let handle = fileHandle else {
-            logger.notice("[file-unavailable] \(line, privacy: .public)")
+            logger.notice("[file-unavailable] [\(kind, privacy: .public)] \(line, privacy: .private)")
             return
         }
         guard let data = (line + "\n").data(using: .utf8) else { return }

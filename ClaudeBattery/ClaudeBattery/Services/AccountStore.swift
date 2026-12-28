@@ -9,10 +9,11 @@ class AccountStore: ObservableObject {
     @Published var accounts: [Account] = []
     @Published var activeAccountId: UUID?
 
-    /// One entry per organization, shared across every email. Raised from 5 to 10 so a two-email,
-    /// three-org user has room (D5, issue #41). Costs no API traffic: polling only ever runs against
-    /// the active entry. The limit message and the store tests both read this constant, so it is the
-    /// only place the number lives in code.
+    /// One entry per person per organization, shared across every email, so a second person in an
+    /// organization takes a slot of their own. Raised from 5 to 10 so a two-email, three-org user has
+    /// room (issue #41). Costs no polling traffic: polling only ever runs against the active entry.
+    /// The limit messages and the store tests all read this constant, so it is the only place the
+    /// number lives in code.
     static let maxAccounts = 10
 
     var activeAccount: Account? {
@@ -28,6 +29,11 @@ class AccountStore: ObservableObject {
         accounts.count < Self.maxAccounts
     }
 
+    /// The stored entry for `person` in `org` (`Account.stored`), over the live list.
+    func entry(org: String, person: String?) -> Account? {
+        Account.stored(org: org, person: person, in: accounts, activeId: activeAccountId)
+    }
+
     private let storage: StorageService
 
     init(storage: StorageService) {
@@ -35,10 +41,11 @@ class AccountStore: ObservableObject {
         self.accounts = storage.readAccounts()
         self.activeAccountId = storage.getActiveAccountId()
 
-        // If we have accounts but no active one, select the first
-        if activeAccountId == nil, let first = accounts.first {
-            activeAccountId = first.id
-            storage.setActiveAccountId(first.id)
+        // If there is no active account, or it is not in the list, select the first. An empty list
+        // clears the id, because the menu bar icon takes any id as signed in.
+        if activeAccount == nil {
+            activeAccountId = accounts.first?.id
+            storage.setActiveAccountId(activeAccountId)
         }
 
         // Prime the ClaudeAPI cookie jar from the active account's captured cookies.
@@ -57,8 +64,8 @@ class AccountStore: ObservableObject {
             return false
         }
 
-        // Check for duplicate organizationId
-        if accounts.contains(where: { $0.organizationId == account.organizationId }) {
+        // The same organization is a duplicate only for the same person
+        if entry(org: account.organizationId, person: account.email) != nil {
             logger.warning("Cannot add account — duplicate organizationId: \(account.organizationId)")
             return false
         }
@@ -132,14 +139,16 @@ class AccountStore: ObservableObject {
 
     /// Return `header` with its `sessionKey=` pair carrying `sessionKey`, every other cookie left
     /// as it was. Appends the pair when the header has none, so the result always authenticates.
+    /// The other cookies claude.ai keeps for the old session come out: the new key was checked without
+    /// them, and they can be another person's.
     /// `nonisolated static` and pure so it is unit-testable without a store, the same shape as
     /// `AuthManager.selectOrg`. Splits on ";" rather than "; " for the RFC 6265 reason spelled out
     /// in `ClaudeAPI.injectCookies`: a bare semicolon is valid and must not swallow the next pair.
     nonisolated static func headerReplacingSessionKey(in header: String, with sessionKey: String) -> String {
-        var pairs = header
+        var pairs = ClaudeAPI.cookieHeaderOnOneLine(header)
             .components(separatedBy: ";")
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && !$0.hasPrefix("sessionKeyV3") && !$0.hasPrefix("sessionKeyLC") }
         var replaced = false
         for i in pairs.indices where pairs[i].hasPrefix("sessionKey=") {
             pairs[i] = "sessionKey=\(sessionKey)"
@@ -151,10 +160,14 @@ class AccountStore: ObservableObject {
         return pairs.joined(separator: "; ")
     }
 
+    /// The capabilities that name a plan. Free and Pro share a tier string and differ only in these,
+    /// and a Team organization ("raven") can carry a Max one.
+    private static let planCapabilities: Set<String> = ["claude_pro", "claude_max", "raven"]
+
     /// Rewrite an account's stored plan from a fresh organizations response. Called on every
-    /// re-auth route and not only at add time, because a user can change plan between two sign-ins
-    /// and a stale tier would convert the Session dial against capacities the account no longer has
-    /// (R4).
+    /// re-auth route, and by `UsageService` a few times a day, and not only at add time, because a
+    /// user can change plan at any moment and a stale tier would convert the Session dial against
+    /// capacities the account no longer has.
     ///
     /// A nil OVERWRITES a stored value rather than being skipped as "no news". Absence is real
     /// information - the plan no longer maps, or the field has gone from the response - and a nil
@@ -165,11 +178,21 @@ class AccountStore: ObservableObject {
     /// No cookie-jar work here, unlike `updateSessionKey`: this writes display fields and touches
     /// no credentials, so it is safe to call in either order around a jar-priming write.
     ///
+    /// Writes once, and only when something changed. `accounts` is `@Published`, so every assignment
+    /// into it publishes, and most answers repeat the plan already stored (issue #11).
+    ///
     /// `billingType` is defaulted because nothing reads it for the dial - it exists so the
     /// diagnostics export can carry it (R6) - and a caller with no organizations response in hand
     /// has no honest value to pass. Every sign-in route has the org and passes it.
-    func updatePlan(_ id: UUID, rateLimitTier: String?, capabilities: [String]?, billingType: String? = nil) {
+    ///
+    /// `organizationName` is the exception to the nil rule: it only labels the entry, so an answer
+    /// without a name keeps the last one.
+    func updatePlan(_ id: UUID, rateLimitTier: String?, capabilities: [String]?, billingType: String? = nil,
+                    organizationName: String? = nil) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let stored = accounts[index]
+        var updated = stored
+        if let organizationName { updated.organizationName = organizationName }
         // A CONFIRMED plan change also throws the running measurement away. Those points were spent
         // against capacities the account no longer has, the lifetime totals have no decay to work
         // that out on their own, and the measurement OUTRANKS the tier being written here
@@ -183,14 +206,20 @@ class AccountStore: ObservableObject {
         // A string to nil is just as likely to mean the field stopped arriving as a real change,
         // and it would wipe every account's measurement at once, taking with it the one thing that
         // still converts the dial when the table cannot (D3).
-        if let previous = accounts[index].rateLimitTier,
-           let incoming = rateLimitTier,
-           previous != incoming {
-            accounts[index].ratioMeasurement = nil
+        //
+        // The same goes for the capabilities, where only the ones that name a plan count.
+        if let previous = stored.rateLimitTier, let incoming = rateLimitTier, previous != incoming {
+            updated.ratioMeasurement = nil
         }
-        accounts[index].rateLimitTier = rateLimitTier
-        accounts[index].capabilities = capabilities
-        accounts[index].billingType = billingType
+        if let previous = stored.capabilities, let incoming = capabilities,
+           Self.planCapabilities.intersection(previous) != Self.planCapabilities.intersection(incoming) {
+            updated.ratioMeasurement = nil
+        }
+        updated.rateLimitTier = rateLimitTier
+        updated.capabilities = capabilities
+        updated.billingType = billingType
+        guard updated != stored else { return }
+        accounts[index] = updated
         persist()
     }
 
@@ -216,8 +245,9 @@ class AccountStore: ObservableObject {
     }
 
     /// Rewrite a stored entry's email label. The plain setter, matching `updatePlan` and
-    /// `updateNickname`; the rule about WHICH labels may be rewritten lives in
-    /// `AuthManager.repairPlaceholderEmail`, because it needs the sign-in that found the address.
+    /// `updateNickname`; the rules about WHICH labels may be rewritten live in
+    /// `AuthManager.repairPlaceholderEmail` and `AuthManager.correctOwner`, because they need the
+    /// answer that found the address.
     ///
     /// Leaves `nickname` alone. `Account.displayName` is `nickname ?? email`, so an account the user
     /// has renamed keeps showing that name and only the label underneath it changes.

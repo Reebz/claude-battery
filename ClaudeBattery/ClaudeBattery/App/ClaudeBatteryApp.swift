@@ -30,36 +30,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController!
     private var cancellables = Set<AnyCancellable>()
 
+    /// The copy of this app, if any, that was already running when this one started. Two copies
+    /// opened together, as at login, see each other, so only the later one may find the other or both
+    /// would quit. The process id decides when the launch times are equal or one is missing, as it is
+    /// for a copy run from a shell.
+    static func otherCopy(among running: [NSRunningApplication],
+                          than me: NSRunningApplication = .current) -> NSRunningApplication? {
+        running.first { other in
+            guard other != me, !other.isTerminated else { return false }
+            if let theirs = other.launchDate, let mine = me.launchDate, theirs != mine { return theirs < mine }
+            return other.processIdentifier < me.processIdentifier
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        // The unit tests run inside this app, under its real bundle id. Without this check the test
+        // host opens the developer's own saved accounts, polls claude.ai with their session and
+        // shows its windows.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        #endif
+
+        // macOS starts a second process when the app is opened from another folder. Each copy keeps the
+        // whole account list in memory and saves all of it, so two at once undo each other's changes.
+        // Checked before anything reads or writes storage.
+        if let other = Self.otherCopy(among: NSRunningApplication.runningApplications(
+            withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")) {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Claude Battery is already running"
+            alert.informativeText = "The running copy was opened from \(other.bundleURL?.path ?? "an unknown location"). To use the copy you just opened, right-click the Claude Battery icon in the menu bar, choose Quit, then open this copy again."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+
         storage = StorageService()
         accountStore = AccountStore(storage: storage)
         authManager = AuthManager(storage: storage, accountStore: accountStore)
         usageService = UsageService(storage: storage, accountStore: accountStore)
 
-        // Wire auth failure callback
-        usageService.onAuthFailure = { [weak self] in
-            self?.usageService.stopPolling()
-            self?.authManager.handleAuthFailure()
-        }
-
-        // Wire auth success callback — restarts polling after any successful
-        // authentication, including re-auth to the same org where $activeAccountId
-        // doesn't change and the Combine subscriber below won't fire.
-        authManager.onAuthSuccess = { [weak self] in
-            self?.usageService.switchAccount()
-        }
-
-        // Pause polling across the network windows of a manual sign-in (R11, issue #41). Two narrow
-        // callbacks rather than handing AuthManager the polling service, which it has never held
-        // and does not need to know about (KTD7). A poll answered mid-sign-in picks up whichever
-        // cookies are in the shared jar when the request goes out, so it can be answered with the
-        // pasted account's credentials and 403 a healthy account into an expired state.
-        authManager.onSuspendPolling = { [weak self] in
-            self?.usageService.suspendPolling()
-        }
-        authManager.onResumePolling = { [weak self] in
-            self?.usageService.resumePolling()
-        }
+        Self.connect(accountStore, authManager, usageService).forEach { $0.store(in: &cancellables) }
 
         // Say how many organizations a browser sign-in repaired (R6, issue #41). The manual paste
         // path returns its confirmation and Settings prints it inline; this path closes its window
@@ -101,25 +113,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Start polling if we have an active account, or auto-present
         // sign-in if this is a fresh install with no accounts
-        if accountStore.activeAccount != nil {
+        if let active = accountStore.activeAccount {
             usageService.startPolling()
+            Task { await authManager.correctOwner(of: active.id) }
         } else if accountStore.accounts.isEmpty {
             authManager.presentLogin()
         }
+    }
 
-        // Observe active account changes to start/stop polling
-        accountStore.$activeAccountId
-            .dropFirst()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] activeId in
-                guard let self else { return }
-                if activeId != nil {
-                    self.usageService.switchAccount()
-                } else {
-                    self.usageService.stopPolling()
+    /// What polling, sign-in and the account list tell each other. Keep the result for as long as they
+    /// should. Separate from the launch, which the unit tests skip, so they can connect their own.
+    static func connect(_ accountStore: AccountStore, _ authManager: AuthManager,
+                        _ usageService: UsageService) -> [AnyCancellable] {
+        // Stops polling and nothing else: a failed poll is about the stored account and says nothing
+        // about a sign-in that is open.
+        usageService.onAuthFailure = { [weak usageService] in usageService?.stopPolling() }
+
+        // Restarts polling after any successful authentication. The subscriber below also fires when
+        // the account already active is made active again, but not when a paste refreshes that account
+        // in place.
+        authManager.onAuthSuccess = { [weak usageService] in usageService?.switchAccount() }
+
+        // Pause polling across the network windows of a manual sign-in (R11, issue #41). Two narrow
+        // callbacks rather than handing AuthManager the polling service, which it has never held
+        // and does not need to know about (KTD7). A poll answered mid-sign-in picks up whichever
+        // cookies are in the shared jar when the request goes out, so it can be answered with the
+        // pasted account's credentials and 403 a healthy account into an expired state.
+        authManager.onSuspendPolling = { [weak usageService] in usageService?.suspendPolling() }
+        authManager.onResumePolling = { [weak usageService] in usageService?.resumePolling() }
+
+        return [
+            accountStore.$activeAccountId
+                .dropFirst()
+                .receive(on: RunLoop.main)
+                .sink { [weak authManager, weak usageService] activeId in
+                    if let activeId {
+                        usageService?.switchAccount()
+                        Task { await authManager?.correctOwner(of: activeId) }
+                    } else {
+                        usageService?.stopPolling()
+                    }
+                },
+            // The check at launch can come before the network is up. A good poll shows that it is.
+            usageService.$lastSuccessfulFetch
+                .compactMap { $0 }
+                .receive(on: RunLoop.main)
+                .sink { [weak accountStore, weak authManager] _ in
+                    guard let active = accountStore?.activeAccountId else { return }
+                    Task { await authManager?.correctOwner(of: active) }
                 }
-            }
-            .store(in: &cancellables)
+        ]
     }
 
     func applicationWillTerminate(_ notification: Notification) {

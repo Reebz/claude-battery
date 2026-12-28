@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import WebKit
 @testable import ClaudeBattery
@@ -8,6 +9,8 @@ final class AuthManagerTests: XCTestCase {
     private var mockSession: MockHTTPSession!
     /// Temp directory of the injected `DiagnosticsLogger` (blocked-navigation record tests).
     private var diagDir: URL?
+    /// What `makePolling` connected, kept for the length of the test.
+    private var connections: [AnyCancellable] = []
 
     override func setUp() {
         super.setUp()
@@ -20,6 +23,7 @@ final class AuthManagerTests: XCTestCase {
     }
 
     override func tearDown() {
+        connections = []
         ClaudeAPI.clearClaudeCookies()
         UserDefaults.standard.removePersistentDomain(forName: suiteName)
         defaults = nil
@@ -38,7 +42,10 @@ final class AuthManagerTests: XCTestCase {
     private func makeAuthManager() -> AuthManager {
         let storage = StorageService(defaults: defaults, prefix: "cb_")
         let accountStore = AccountStore(storage: storage)
-        return AuthManager(storage: storage, accountStore: accountStore, session: mockSession)
+        let auth = AuthManager(storage: storage, accountStore: accountStore, session: mockSession)
+        // Never the real browser. A test that expects a page there sets its own.
+        auth.openInBrowser = { XCTFail("opened in the browser: \($0)") }
+        return auth
     }
 
     /// Create an HTTPCookie with the given properties, defaulting to a valid session cookie.
@@ -202,8 +209,8 @@ final class AuthManagerTests: XCTestCase {
     // MARK: - "Finishing sign-in…" overlay (U2)
 
     @MainActor
-    private func makeLoginWebView() -> WKWebView {
-        WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: WKWebViewConfiguration())
+    private func makeLoginWebView() -> LoadRecordingWebView {
+        LoadRecordingWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: WKWebViewConfiguration())
     }
 
     @MainActor
@@ -287,6 +294,40 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.loginState, .idle, "State resets to idle so the user can retry")
     }
 
+    /// The card lies inside the web view, and AppKit hands on what a view does not take.
+    @MainActor
+    func testOverlay_keepsClicksAndScrollingOffThePageUnderIt() throws {
+        let scroll = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 40, wheel2: 0, wheel3: 0)
+            .flatMap(NSEvent.init(cgEvent:)))
+        func click(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        for state in [LoginState.signingIn, .error("boom"), .error(AuthManager.ssoCardMessage)] {
+            let auth = makeAuthManager()
+            let login = makeLoginWebView()
+            auth.loginWebView = login
+            auth.loginState = state
+            login.layoutSubtreeIfNeeded()
+            let label = try XCTUnwrap(overlayViews(login).first { $0 is NSTextField })
+            for (part, target) in [("blank part", login.hitTest(NSPoint(x: 5, y: 5))), ("text", label)] {
+                let target = try XCTUnwrap(target)
+                XCTAssertTrue(overlayViews(login).contains(target), "setup: \(state) \(part)")
+                target.mouseDown(with: try click(.leftMouseDown))
+                target.mouseDragged(with: try click(.leftMouseDragged))
+                target.mouseUp(with: try click(.leftMouseUp))
+                target.rightMouseDown(with: try click(.rightMouseDown))
+                target.rightMouseDragged(with: try click(.rightMouseDragged))
+                target.rightMouseUp(with: try click(.rightMouseUp))
+                target.otherMouseDown(with: try click(.otherMouseDown))
+                target.otherMouseDragged(with: try click(.otherMouseDragged))
+                target.otherMouseUp(with: try click(.otherMouseUp))
+                target.scrollWheel(with: scroll)
+                XCTAssertEqual(login.mouseEvents, [], "\(state) \(part)")
+            }
+        }
+    }
+
     @MainActor
     func testRetryLogin_resetsCaptureState() {
         let auth = makeAuthManager()
@@ -300,6 +341,71 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertNil(auth.pendingSessionKey, "Retry clears the stale pending key")
         XCTAssertEqual(auth.loginOverlayKind, .none)
         XCTAssertEqual(auth.loginState, .idle)
+        XCTAssertEqual(webView.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login"])
+        XCTAssertFalse(webView.isLoading, "a test must not open the real login page")
+    }
+
+    // MARK: - Whose address a new account gets
+
+    @MainActor
+    private func jarSessionKey() -> String? {
+        HTTPCookieStorage.shared.cookies(for: URL(string: "https://claude.ai")!)?.first { $0.name == "sessionKey" }?.value
+    }
+
+    @MainActor
+    func testPaste_switchingAccountMeanwhileStillSavesThePastedPersonsAddress() async {
+        let store = AccountStore(storage: StorageService(defaults: defaults, prefix: "cb_"))
+        let server = SessionKeyedServer(jarKey: { MainActor.assumeIsolated { self.jarSessionKey() } })
+        let auth = AuthManager(storage: StorageService(defaults: defaults, prefix: "cb_"), accountStore: store, session: server)
+        let c = Account(email: "c@test.com", sessionKey: "sk-C", organizationId: "org-C", allCookieHeader: "sessionKey=sk-C")
+        let d = Account(email: "d@test.com", sessionKey: "sk-D", organizationId: "org-D", allCookieHeader: "sessionKey=sk-D")
+        _ = store.addAccount(c)
+        _ = store.addAccount(d)
+        server.hold(path: "/api/organizations", key: "sk-A")
+
+        let paste = Task { await auth.manualSignIn("sessionKey=sk-A; __cf_bm=cfA") }
+        let parked = await waitUntil { server.parked == 1 }
+        XCTAssertTrue(parked)
+        store.switchTo(d.id)
+        server.releaseAll()
+        _ = await paste.value
+
+        XCTAssertEqual(store.accounts.first { $0.organizationId == "org-A" }?.email, "a@test.com")
+    }
+
+    @MainActor
+    func testPaste_twoOverlappingPastesEachSaveTheirOwnAddress() async {
+        let store = AccountStore(storage: StorageService(defaults: defaults, prefix: "cb_"))
+        let server = SessionKeyedServer(jarKey: { MainActor.assumeIsolated { self.jarSessionKey() } })
+        let auth = AuthManager(storage: StorageService(defaults: defaults, prefix: "cb_"), accountStore: store, session: server)
+        server.hold(path: "/api/organizations", key: "sk-A")
+
+        let first = Task { await auth.manualSignIn("sessionKey=sk-A; __cf_bm=cfA") }
+        let firstParked = await waitUntil { server.parked == 1 }
+        XCTAssertTrue(firstParked)
+        server.hold(path: "/api/account", key: "sk-B")
+        let second = Task { await auth.manualSignIn("sessionKey=sk-B; __cf_bm=cfB") }
+        let bothParked = await waitUntil { server.parked == 2 }
+        XCTAssertTrue(bothParked)
+        server.releaseAll()
+        _ = await first.value
+        _ = await second.value
+
+        XCTAssertEqual(store.accounts.first { $0.organizationId == "org-A" }?.email, "a@test.com")
+        XCTAssertEqual(store.accounts.first { $0.organizationId == "org-B" }?.email, "b@test.com")
+    }
+
+    // MARK: - Test host
+
+    /// The tests run inside the app, under the app's own bundle id, so its launch path would open the
+    /// developer's saved accounts and poll claude.ai with their session. Checks windows only: reading
+    /// the stored account list here would be the very thing the guard prevents.
+    @MainActor
+    func testTestHost_doesNotRunTheAppLaunchPath() {
+        XCTAssertFalse(NSApp.windows.contains { $0.title.hasPrefix("Sign in to Claude") },
+                       "the test host opened the real sign-in window")
+        XCTAssertFalse(NSApp.windows.contains { $0.className.contains("StatusBar") },
+                       "the test host put an icon in the menu bar")
     }
 
     // MARK: - Forced email-code modal copy (U3)
@@ -316,8 +422,10 @@ final class AuthManagerTests: XCTestCase {
     @MainActor
     func testEmailCodeAlert_copyGuidesToEmailAndManualFallback() {
         let copy = AuthManager.makeEmailCodeAlert().informativeText
-        XCTAssertTrue(copy.contains("enter the code Claude sends you"),
-                      "Copy must steer to the email-code path")
+        XCTAssertTrue(copy.contains("choose \"Continue with email\". Claude emails you a link or a code."),
+                      "Copy must steer to the email path and say what arrives: \(copy)")
+        XCTAssertTrue(copy.contains("If the link shows a code in your browser, enter it in this window under \"Enter verification code\"."),
+                      "The link opens in the browser, so the copy must say where its code goes: \(copy)")
         XCTAssertTrue(copy.lowercased().contains("manually under settings"),
                       "Copy must point stuck users (Google/passkey accounts) to the paste floor (G1-B-safe)")
     }
@@ -394,6 +502,66 @@ final class AuthManagerTests: XCTestCase {
     }
 
     @MainActor
+    func testParsePastedCredentials_headerNameAndLineBreaksComeOff_andEveryCookieStays() {
+        for (pasted, header) in [
+            ("Cookie: a=1; sessionKey=sk-good", "a=1; sessionKey=sk-good" as String?),
+            ("Cookie: sessionKey=sk-good; __cf_bm=x\n", "sessionKey=sk-good; __cf_bm=x"),
+            ("COOKIE:sessionKey=sk-good; a=1", "sessionKey=sk-good; a=1"),
+            ("cookie: sessionKey=sk-good", nil),
+            ("Cookie: sk-good", nil),
+            ("a=1; b=2\nsessionKey=sk-good", "a=1; b=2; sessionKey=sk-good"),
+            ("a=1; b=2;\r\n  sessionKey=sk-good", "a=1; b=2; sessionKey=sk-good"),
+            ("Cookie:\na=1; sessionKey=sk-good", "a=1; sessionKey=sk-good"),
+            ("cookie: a=1\n\ncookie: sessionKey=sk-good", "a=1; sessionKey=sk-good")
+        ] {
+            let parsed = AuthManager.parsePastedCredentials(pasted)
+            XCTAssertEqual(parsed?.sessionKey, "sk-good", pasted.debugDescription)
+            XCTAssertEqual(parsed?.cookieHeader, header, pasted.debugDescription)
+        }
+    }
+
+    /// The account, the check of whose session it is, and the cookie jar must all mean the same one.
+    @MainActor
+    func testParsePastedCredentials_twoSessions_onlyTheOneTheJarKeepsIsUsed() {
+        for (pasted, header) in [("sessionKey=sk-old; a=1; sessionKey=sk", "a=1; sessionKey=sk" as String?),
+                                 ("sessionKey=sk-old; a=1\nsessionKey=sk; b=2", "a=1; sessionKey=sk; b=2"),
+                                 ("sessionKey=sk-old; sessionKey=sk", nil),
+                                 ("sessionKey=sk; a=1; sessionKey=sk", "sessionKey=sk; a=1; sessionKey=sk")] {
+            let parsed = AuthManager.parsePastedCredentials(pasted)
+            XCTAssertEqual(parsed?.sessionKey, "sk", pasted)
+            XCTAssertEqual(parsed?.cookieHeader, header, pasted)
+            ClaudeAPI.activateCookies(sessionKey: "sk", cookieHeader: pasted.replacingOccurrences(of: "\n", with: ";"))
+            XCTAssertEqual(jarSessionKey(), "sk", "the jar's own choice: \(pasted)")
+        }
+    }
+
+    /// Only the ends are trimmed, as before.
+    @MainActor
+    func testParsePastedCredentials_cleanHeaderComesBackByteForByte() {
+        for header in ["a=1;b=2;sessionKey=sk-good", "a=1;  sessionKey=sk-good;", "sessionKey=sk-good; a=\"x y\"; b==\t=",
+                       "sessionKey=sk-good; note=Cookie: x"] {
+            let parsed = AuthManager.parsePastedCredentials(" \(header) ")
+            XCTAssertEqual(parsed?.sessionKey, "sk-good", header)
+            XCTAssertEqual(parsed?.cookieHeader, header)
+        }
+    }
+
+    /// With the header's name left on, the first cookie goes out as "Cookie: __cf_bm" and Claude never
+    /// sees it.
+    @MainActor
+    func testManualSignIn_wholeCookieLine_sendsAndStoresEveryCookie() async {
+        let auth = makeAuthManager()
+        mockSession.responseData = Data(#"[{"uuid": "org-line"}]"#.utf8)
+
+        let result = await auth.manualSignIn("Cookie: __cf_bm=cf;\nsessionKey=sk-line")
+
+        XCTAssertEqual(result, .success("Account 1", refreshedCount: 0))
+        XCTAssertEqual(auth.accountStore.accounts.first?.allCookieHeader, "__cf_bm=cf; sessionKey=sk-line")
+        let sent = HTTPCookieStorage.shared.cookies(for: URL(string: "https://claude.ai")!) ?? []
+        XCTAssertEqual(sent.map { "\($0.name)=\($0.value)" }.sorted(), ["__cf_bm=cf", "sessionKey=sk-line"])
+    }
+
+    @MainActor
     func testManualSignIn_garbageDoesNotHitNetwork() async {
         let auth = makeAuthManager()
         let result = await auth.manualSignIn("not a cookie header")
@@ -463,43 +631,23 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.accountStore.accounts.count, 0)
     }
 
-    // MARK: - extractEmail branches (the org-body -> Account.email path; previously untested)
+    // MARK: - An address in the organizations answer is never used
 
     @MainActor
-    func testManualSignIn_extractsEmailFromModelEmailAddress() async {
-        let auth = makeAuthManager()
-        mockSession.responseData = #"[{"uuid":"org1","email_address":"model@example.com"}]"#.data(using: .utf8)!
-        mockSession.responseStatusCode = 200
-        _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
-        XCTAssertEqual(auth.accountStore.accounts.first?.email, "model@example.com")
-    }
-
-    @MainActor
-    func testManualSignIn_extractsEmailFromRawBillingEmail() async {
-        let auth = makeAuthManager()
-        mockSession.responseData = #"[{"uuid":"org1","billing_email":"billing@example.com"}]"#.data(using: .utf8)!
-        mockSession.responseStatusCode = 200
-        _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
-        XCTAssertEqual(auth.accountStore.accounts.first?.email, "billing@example.com")
-    }
-
-    @MainActor
-    func testManualSignIn_extractsEmailFromNestedBilling() async {
-        let auth = makeAuthManager()
-        mockSession.responseData = #"[{"uuid":"org1","billing":{"email":"nested@example.com"}}]"#.data(using: .utf8)!
-        mockSession.responseStatusCode = 200
-        _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
-        XCTAssertEqual(auth.accountStore.accounts.first?.email, "nested@example.com")
-    }
-
-    @MainActor
-    func testManualSignIn_emailAddressTakesPrecedenceOverRawKeys() async {
-        let auth = makeAuthManager()
-        mockSession.responseData = #"[{"uuid":"org1","email_address":"model@example.com","billing_email":"billing@example.com"}]"#.data(using: .utf8)!
-        mockSession.responseStatusCode = 200
-        _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
-        XCTAssertEqual(auth.accountStore.accounts.first?.email, "model@example.com",
-                       "model email_address must win over a raw billing_email")
+    func testManualSignIn_addressInTheOrgBodyIsNotTheirs() async {
+        // The address decides whose entry this is, and a billing address is shared by everyone in the
+        // organization. Only `/api/account` says who is signing in.
+        for body in [#"[{"uuid":"org1","email_address":"model@example.com"}]"#,
+                     #"[{"uuid":"org1","billing_email":"billing@example.com"}]"#,
+                     #"[{"uuid":"org1","billing":{"email":"nested@example.com"}}]"#] {
+            for status in [403, 500] {
+                let auth = appStoring()
+                mockSession.responseData = Data(body.utf8)
+                stubAccountEndpoint(email: nil, statusCode: status)
+                _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
+                XCTAssertEqual(auth.accountStore.accounts.map(\.email), ["Account 1"], "\(body) \(status)")
+            }
+        }
     }
 
     @MainActor
@@ -602,7 +750,7 @@ final class AuthManagerTests: XCTestCase {
     @MainActor
     func testCompleteManualSignIn_withoutPendingContextIsInvalid() {
         let auth = makeAuthManager()
-        let org = Organization(uuid: "org-x", name: nil, billingType: nil, emailAddress: nil)
+        let org = Organization(uuid: "org-x", name: nil, billingType: nil)
         XCTAssertEqual(auth.completeManualSignIn(org: org), .invalidInput,
                        "Completing with no stashed context is a programming error, surfaced as invalid")
     }
@@ -652,7 +800,7 @@ final class AuthManagerTests: XCTestCase {
                        "While the org picker is shown, the active account's jar must be restored (P1 multi-org path)")
 
         // Completing the pick re-primes the jar to the chosen account.
-        _ = auth.completeManualSignIn(org: Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil))
+        _ = auth.completeManualSignIn(org: Organization(uuid: "org-b", name: nil, billingType: nil))
         XCTAssertEqual(jarSessionKey(), "sk-Y", "After choosing an org, the jar holds the new account")
     }
 
@@ -828,6 +976,19 @@ final class AuthManagerTests: XCTestCase {
         for host in ["evilhcaptcha.com", "hcaptcha.com.evil.com",
                      "newassets.hcaptcha.com.attacker.net", "hcaptcha.co"] {
             XCTAssertFalse(auth.isAllowedDomain(host), "\(host) must be rejected (pattern #2)")
+        }
+    }
+
+    /// Cloudflare's "verify you are human" box draws in a frame on exactly this host.
+    @MainActor
+    func testDecidePolicy_cloudflareVerificationBoxLoads_andLookalikesStayBlocked() {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        XCTAssertEqual(decide(auth, login, makeSubframeAction("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2")), .allow)
+        for host in ["evilchallenges.cloudflare.com", "challenges.cloudflare.com.evil.com", "cloudflare.com",
+                     "dash.cloudflare.com", "challenges-cloudflare.com", "challenges.cloudflare.com@evil.com"] {
+            XCTAssertEqual(decide(auth, login, makeSubframeAction("https://\(host)/turnstile")), .cancel, "\(host) must be rejected")
         }
     }
 
@@ -1045,7 +1206,7 @@ final class AuthManagerTests: XCTestCase {
     // MARK: - selectOrg (pure org-selection rule shared by both sign-in paths, MAINT-3)
 
     func testSelectOrg_singleOrg_takesIt() {
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
         guard case .single(let org) = AuthManager.selectOrg(orgs: [a], accounts: []) else {
             return XCTFail("a single org should be selected directly")
         }
@@ -1056,8 +1217,8 @@ final class AuthManagerTests: XCTestCase {
         // Issue #32: the silent auto-match is gone. When one org of a multi-org account is already
         // stored, selectOrg must return .needsChoice (not reuse the stored org) so the picker can
         // offer the second, un-added org.
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
-        let b = Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
+        let b = Organization(uuid: "org-b", name: nil, billingType: nil)
         let acct = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-b", allCookieHeader: nil)
         guard case .needsChoice(let choices) = AuthManager.selectOrg(orgs: [a, b], accounts: [acct]) else {
             return XCTFail("one-of-two orgs stored must still require a choice, not silently auto-match")
@@ -1066,8 +1227,8 @@ final class AuthManagerTests: XCTestCase {
     }
 
     func testSelectOrg_multiOrg_allAlreadyStored_reportsAllAdded() {
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
-        let b = Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
+        let b = Organization(uuid: "org-b", name: nil, billingType: nil)
         let acctA = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         let acctB = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-b", allCookieHeader: nil)
         guard case .allAlreadyAdded(let orgs) = AuthManager.selectOrg(orgs: [a, b], accounts: [acctA, acctB]) else {
@@ -1077,13 +1238,33 @@ final class AuthManagerTests: XCTestCase {
     }
 
     func testSelectOrg_multiOrg_noExistingMatch_requiresChoice_neverOrgsZero() {
-        let a = Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)
-        let b = Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+        let a = Organization(uuid: "org-a", name: nil, billingType: nil)
+        let b = Organization(uuid: "org-b", name: nil, billingType: nil)
         let unrelated = Account(email: "x@test.com", sessionKey: "sk", organizationId: "org-z", allCookieHeader: nil)
         guard case .needsChoice(let choices) = AuthManager.selectOrg(orgs: [a, b], accounts: [unrelated]) else {
             return XCTFail("multi-org with no existing match must require a choice, never blindly orgs[0]")
         }
         XCTAssertEqual(choices.map(\.uuid), ["org-a", "org-b"])
+    }
+
+    func testSelectOrg_leavesOutAPIOnlyOrganizations() {
+        func org(_ id: String, _ capabilities: [String]?) -> Organization {
+            Organization(uuid: id, name: nil, billingType: nil, capabilities: capabilities)
+        }
+        let api = org("org-api", ["api"]), max = org("org-max", ["claude_max", "chat"]), team = org("org-team", ["chat", "api"])
+        guard case .single(let only) = AuthManager.selectOrg(orgs: [api, max], accounts: []) else {
+            return XCTFail("one organization has a plan, so there is nothing to choose")
+        }
+        XCTAssertEqual(only.uuid, "org-max")
+        guard case .needsChoice(let choices) = AuthManager.selectOrg(orgs: [api, max, team, org("org-old", nil)], accounts: []) else {
+            return XCTFail("several organizations with a plan are still a choice")
+        }
+        XCTAssertEqual(choices.map(\.uuid), ["org-max", "org-team", "org-old"])
+        let stored = ["org-api", "org-max", "org-team"].map { Account(email: "me@x.com", sessionKey: "sk", organizationId: $0) }
+        guard case .allAlreadyAdded(let added) = AuthManager.selectOrg(orgs: [api, max, team], accounts: stored) else {
+            return XCTFail("every organization is stored")
+        }
+        XCTAssertEqual(added.map(\.uuid), ["org-max", "org-team"])
     }
 
     // MARK: - matchedAccounts (the set one sign-in repairs, R1/KTD1, issue #41)
@@ -1095,9 +1276,9 @@ final class AuthManagerTests: XCTestCase {
         // Three orgs come back, two are stored. Stored order wins over response order, because the
         // callers write in this order and the active-entry gate reads the ids out of it.
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-c", name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-b", name: nil, billingType: nil),
+            Organization(uuid: "org-c", name: nil, billingType: nil)
         ]
         let acctC = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-c", allCookieHeader: nil)
         let acctA = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
@@ -1108,8 +1289,8 @@ final class AuthManagerTests: XCTestCase {
 
     func testMatchedAccounts_noStoredOrgMatches_returnsEmpty() {
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-b", name: nil, billingType: nil)
         ]
         let unrelated = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-z", allCookieHeader: nil)
         XCTAssertTrue(AuthManager.matchedAccounts(orgs: orgs, accounts: [unrelated]).isEmpty,
@@ -1119,7 +1300,7 @@ final class AuthManagerTests: XCTestCase {
     func testMatchedAccounts_excludesStoredOrgAbsentFromList() {
         // R4: an entry the credentials do not list can never be written to, so it can never be
         // added, removed or reordered by a refresh.
-        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)]
+        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil)]
         let acctA = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         let acctB = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-b", allCookieHeader: nil)
         let matched = AuthManager.matchedAccounts(orgs: orgs, accounts: [acctA, acctB])
@@ -1131,8 +1312,8 @@ final class AuthManagerTests: XCTestCase {
         // AE4: a second claude.ai login's entry is out of the set, so its stored credentials
         // survive a refresh of this login's orgs.
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: "me@x.com"),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: "me@x.com")
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-b", name: nil, billingType: nil)
         ]
         let mine = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         let theirs = Account(email: "other@y.com", sessionKey: "sk-other", organizationId: "org-other", allCookieHeader: nil)
@@ -1145,8 +1326,8 @@ final class AuthManagerTests: XCTestCase {
         // A repeated uuid in the response must not make the caller write the same entry twice, or
         // the reported count (R6) would overstate what was repaired.
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil),
-            Organization(uuid: "org-a", name: "Acme again", billingType: nil, emailAddress: nil)
+            Organization(uuid: "org-a", name: nil, billingType: nil),
+            Organization(uuid: "org-a", name: "Acme again", billingType: nil)
         ]
         let acctA = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", allCookieHeader: nil)
         XCTAssertEqual(AuthManager.matchedAccounts(orgs: orgs, accounts: [acctA]).count, 1,
@@ -2205,7 +2386,7 @@ final class AuthManagerTests: XCTestCase {
                         allCookieHeader: "sessionKey=sk-b-old; __cf_bm=cf-b")
         _ = auth.accountStore.addAccount(b)
         let orgs = ["org-a", "org-b", "org-c"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
@@ -2248,7 +2429,7 @@ final class AuthManagerTests: XCTestCase {
             stored.append(acct)
         }
         let orgs = (stored.map(\.organizationId) + ["org-new"]).map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
         guard let unstored = orgs.first(where: { $0.uuid == "org-new" }) else {
             return XCTFail("fixture must offer the unstored org")
@@ -2282,7 +2463,7 @@ final class AuthManagerTests: XCTestCase {
         }
         let before = auth.accountStore.accounts.map(\.organizationId)
         let orgs = ["org-a", "org-b", "org-c", "org-d"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         _ = auth.addOrReactivateWebViewAccount(org: orgs[1], orgs: orgs, sessionKey: "sk-fresh",
@@ -2483,7 +2664,7 @@ final class AuthManagerTests: XCTestCase {
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
         let orgs = ["org-a", "org-b", "org-c"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         _ = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
@@ -2505,7 +2686,7 @@ final class AuthManagerTests: XCTestCase {
             organizationId: "org-a", allCookieHeader: "sessionKey=sk-a-old"))
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
-        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)]
+        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil)]
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
                                                        cookieHeader: "sessionKey=sk-fresh; __cf_bm=cf-fresh",
@@ -2529,7 +2710,7 @@ final class AuthManagerTests: XCTestCase {
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
         let orgs = ["org-a", "org-b"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[1], orgs: orgs, sessionKey: "sk-fresh",
@@ -2556,7 +2737,7 @@ final class AuthManagerTests: XCTestCase {
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
         let orgs = ["org-a", "org-b", "org-c"].map {
-            Organization(uuid: $0, name: nil, billingType: nil, emailAddress: nil)
+            Organization(uuid: $0, name: nil, billingType: nil)
         }
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[2], orgs: orgs, sessionKey: "sk-fresh",
@@ -2586,7 +2767,7 @@ final class AuthManagerTests: XCTestCase {
         let auth = makeAuthManager()
         var confirmations: [String] = []
         auth.onSignInConfirmation = { confirmations.append($0) }
-        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil)]
+        let orgs = [Organization(uuid: "org-a", name: nil, billingType: nil)]
 
         let wrote = auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-fresh",
                                                        cookieHeader: "sessionKey=sk-fresh; __cf_bm=cf-fresh",
@@ -2757,7 +2938,7 @@ final class AuthManagerTests: XCTestCase {
                        "the limit failure is still an exit, and it still resumes")
 
         let noContext = await pauseEvents(prefix: "u9l_") { auth in
-            let org = Organization(uuid: "org-x", name: nil, billingType: nil, emailAddress: nil)
+            let org = Organization(uuid: "org-x", name: nil, billingType: nil)
             XCTAssertEqual(auth.completeManualSignIn(org: org), .invalidInput)
         }
         XCTAssertEqual(noContext, ["suspend", "resume"],
@@ -2932,6 +3113,529 @@ final class AuthManagerTests: XCTestCase {
                        "and the prime really did happen afterwards, so the assertion above is not vacuous")
     }
 
+    // MARK: - A refusal that is not about the credentials, and API organizations
+
+    private static let regionRefusal = (status: 403, body: Data(#"{"type":"error","error":{"type":"permission_error","message":"Claude isn't available in your region.","details":{"error_code":"region_unavailable"}}}"#.utf8),
+                                        headers: [String: String]?.none, message: "Claude isn't available in your region. Check your VPN, then try again.")
+    private static let cloudflareRefusal = (status: 403, body: Data("<!DOCTYPE html><title>Just a moment...</title>".utf8),
+                                            headers: Optional(["cf-mitigated": "challenge", "Content-Type": "text/html; charset=UTF-8"]),
+                                            message: "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again.")
+
+    @MainActor
+    func testSignIn_regionBlockOrCloudflareCheck_isNamedAndLeavesTheActiveAccountsCookies() async {
+        for refusal in [Self.regionRefusal, Self.cloudflareRefusal] {
+            mockSession.responseStatusCode = refusal.status
+            mockSession.responseData = refusal.body
+            mockSession.responseHeaders = refusal.headers
+            for route in Route.allCases {
+                let auth = appStoring(("me@x.com", "org-old", "sk-old"))
+
+                let outcome = await signIn(auth, key: "sk-new", by: route)
+
+                XCTAssertEqual(outcome, .stopped(refusal.message), "\(route)")
+                XCTAssertEqual(jarSessionKey(), "sk-old", "\(route)")
+                XCTAssertEqual(rows(auth), ["me@x.com org-old sk-old"], "\(route)")
+            }
+        }
+    }
+
+    @MainActor
+    func testWindowSignIn_tryAgainAfterARegionBlockOrCloudflareCheck_reusesTheCapturedSession() async {
+        answer("sk-new", account: .email("me@x.com"))
+        for refusal in [Self.regionRefusal, Self.cloudflareRefusal] {
+            let auth = appStoring()
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let webView = LoadRecordingWebView(frame: .zero, configuration: config)
+            let cookies = config.websiteDataStore.httpCookieStore
+            await cookies.setCookie(makeCookie(value: "sk-new"))
+            auth.loginWebView = webView
+            mockSession.responseStatusCode = refusal.status
+            mockSession.responseData = refusal.body
+            mockSession.responseHeaders = refusal.headers
+            auth.captureSessionCookie(from: await cookies.allCookies())
+            await waitUntil { auth.loginState.isError }
+            XCTAssertEqual(auth.loginState, .error(refusal.message))
+
+            // The VPN is back. After Try Again the cookie timer reads the window's cookies again.
+            mockSession.responseStatusCode = 200
+            mockSession.responseData = orgList("org-new")
+            mockSession.responseHeaders = nil
+            auth.retryLogin()
+            auth.captureSessionCookie(from: await cookies.allCookies())
+
+            let finished = await waitUntil { !auth.accountStore.accounts.isEmpty }
+            XCTAssertTrue(finished, refusal.message)
+            XCTAssertEqual(rows(auth), ["me@x.com org-new sk-new"])
+        }
+    }
+
+    // MARK: - Try again in the sign-in window
+
+    /// An open sign-in window with its own cookies: the ones claude.ai leaves behind for session `key`.
+    @MainActor
+    private func openLoginWindow(_ auth: AuthManager, holding key: String) async -> (page: LoadRecordingWebView, cookies: WKHTTPCookieStore) {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let page = LoadRecordingWebView(frame: .zero, configuration: config)
+        let cookies = config.websiteDataStore.httpCookieStore
+        await cookies.setCookie(makeCookie(value: key))
+        await cookies.setCookie(makeCookie(name: "sessionKeyV3", value: "\(key)-v3", domain: ".claude.ai"))
+        await cookies.setCookie(makeCookie(name: "__cf_bm", value: "cf"))
+        auth.loginWebView = page
+        return (page, cookies)
+    }
+
+    @MainActor
+    func testTryAgain_afterARefusedSession_reloadsOnceWithoutItAndKeepsTheOtherCookies() async {
+        for (name, status, body) in [
+            ("401", 401, ""),
+            ("403", 403, #"{"error":{"details":{"error_code":"account_session_invalid"}}}"#),
+            ("no organizations", 200, "[]"),
+            ("only an API organization", 200, #"[{"uuid":"org-api","capabilities":["api"]}]"#)
+        ] {
+            mockSession = MockHTTPSession()
+            mockSession.responseStatusCode = status
+            mockSession.responseData = Data(body.utf8)
+            let auth = appStoring()
+            let window = await openLoginWindow(auth, holding: "sk-refused")
+            let refused = await window.cookies.allCookies()
+            auth.captureSessionCookie(from: refused)
+            let failed = await waitUntil { auth.loginState.isError }
+            XCTAssertTrue(failed, name)
+
+            auth.overlayRetryTapped()
+            auth.overlayRetryTapped()
+            // The cookie timer can fire before the refused cookies are gone.
+            auth.captureSessionCookie(from: refused)
+            await waitUntil { !window.page.loads.isEmpty }
+            let left = await window.cookies.allCookies()
+            auth.captureSessionCookie(from: left)
+            // Time for the second press to do whatever it is going to do.
+            try? await Task.sleep(nanoseconds: 100_000_000)
+
+            XCTAssertEqual(left.map(\.name), ["__cf_bm"], name)
+            XCTAssertEqual(window.page.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login"], name)
+            XCTAssertEqual(auth.loginState, .idle, "\(name): the user is left on the sign-in form")
+            XCTAssertEqual(mockSession.capturedRequests.count, 1, "\(name): the refused session was sent again")
+        }
+    }
+
+    /// A new window loads the page itself, once its first sheet is closed.
+    @MainActor
+    func testTryAgain_afterARefusedSession_doesNothingToAWindowOpenedMeanwhile() async {
+        mockSession.responseStatusCode = 401
+        let auth = appStoring()
+        let first = await openLoginWindow(auth, holding: "sk-refused")
+        auth.captureSessionCookie(from: await first.cookies.allCookies())
+        await waitUntil { auth.loginState.isError }
+
+        auth.overlayRetryTapped()
+        auth.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        let second = await openLoginWindow(auth, holding: "sk-next")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let removed = await first.cookies.allCookies().map(\.name)
+        XCTAssertEqual(removed, ["__cf_bm"], "setup: the removal has finished")
+        XCTAssertEqual(first.page.loads.count + second.page.loads.count, 0)
+        let kept = await second.cookies.allCookies().map(\.name).sorted()
+        XCTAssertEqual(kept, ["__cf_bm", "sessionKey", "sessionKeyV3"])
+    }
+
+    /// The region block and the Cloudflare check have their own test above.
+    @MainActor
+    func testTryAgain_afterAFailureThatIsNotAboutTheSession_finishesWithTheCapturedOne() async {
+        func store(_ email: String, _ org: String, in auth: AuthManager) {
+            _ = auth.accountStore.addAccount(Account(email: email, sessionKey: "sk-old", organizationId: org))
+        }
+        typealias Step = @MainActor (AuthManager) -> Void
+        let connectionError = "Connection error. Please try again."
+        let failures: [(name: String, message: String, cause: Step, cure: Step)] = [
+            ("offline", connectionError,
+             { _ in self.mockSession.responseError = URLError(.notConnectedToInternet) },
+             { _ in self.mockSession.responseError = nil }),
+            ("server error", connectionError,
+             { _ in self.mockSession.responseStatusCode = 500; self.mockSession.responseData = Data("oops".utf8) },
+             { _ in self.mockSession.responseStatusCode = 200; self.mockSession.responseData = self.orgList("org-new") }),
+            ("nobody could say who is signing in", connectionError,
+             { store("me@x.com", "org-new", in: $0); self.answer("sk-new", account: .failure(.timedOut)) },
+             { _ in self.answer("sk-new", account: .email("me@x.com")) }),
+            ("an entry could not be checked", AuthManager.entryNotCheckedMessage(name: "Account 1"),
+             { store("Account 1", "org-new", in: $0)
+               self.answer("sk-old", account: .failure(.timedOut), organizations: .failure(.timedOut)) },
+             { $0.accountStore.removeAccount($0.accountStore.accounts[0].id) }),
+            ("entry limit", AuthManager.accountLimitMessage,
+             { auth in (0..<AccountStore.maxAccounts).forEach { store("other@x.com", "org-\($0)", in: auth) } },
+             { $0.accountStore.removeAccount($0.accountStore.accounts[0].id) }),
+            ("cancelled picker", "Sign-in cancelled.",
+             { self.mockSession.responseData = self.orgList("org-other", "org-new"); $0.orgPickerStandIn = { _, _ in nil } },
+             { $0.orgPickerStandIn = { orgs, _ in orgs.last } })
+        ]
+        for (name, message, cause, cure) in failures {
+            mockSession = MockHTTPSession()
+            mockSession.responseData = orgList("org-new")
+            answer("sk-new", account: .email("me@x.com"))
+            let auth = appStoring()
+            let window = await openLoginWindow(auth, holding: "sk-new")
+            cause(auth)
+            auth.captureSessionCookie(from: await window.cookies.allCookies())
+            await waitUntil { auth.loginState.isError }
+            XCTAssertEqual(auth.loginState, .error(message), name)
+
+            cure(auth)
+            auth.overlayRetryTapped()
+            XCTAssertEqual(window.page.loads.count, 1, name)
+            auth.captureSessionCookie(from: await window.cookies.allCookies())
+
+            let finished = await waitUntil { self.rows(auth).contains("me@x.com org-new sk-new") }
+            XCTAssertTrue(finished, "\(name): \(auth.loginState) \(rows(auth))")
+        }
+    }
+
+    /// The window read no cookies to send, so Claude never judged this session.
+    @MainActor
+    func testTryAgain_afterTheCookiesCouldNotBeRead_finishesWithTheSession() async {
+        mockSession.responseData = orgList("org-new")
+        answer("sk-new", account: .email("me@x.com"))
+        let auth = appStoring()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        auth.loginWebView = LoadRecordingWebView(frame: .zero, configuration: config)
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+        await waitUntil { auth.loginState.isError }
+        XCTAssertEqual(auth.loginState, .error("Sign-in could not be completed. Please try again."))
+
+        let cookies = config.websiteDataStore.httpCookieStore
+        await cookies.setCookie(makeCookie(value: "sk-new"))
+        auth.overlayRetryTapped()
+        auth.captureSessionCookie(from: await cookies.allCookies())
+
+        let finished = await waitUntil { self.rows(auth) == ["me@x.com org-new sk-new"] }
+        XCTAssertTrue(finished, "\(auth.loginState) \(rows(auth))")
+    }
+
+    // MARK: - A sign-in page that cannot load
+
+    private static let pageNotReached = LoginState.error("The sign-in page couldn't be reached. Check your internet connection or VPN, then try again.")
+
+    @MainActor
+    private func failLoad(_ auth: AuthManager, _ webView: WKWebView, _ code: Int, domain: String = NSURLErrorDomain) {
+        auth.webView(webView, didFailProvisionalNavigation: nil, withError: NSError(domain: domain, code: code))
+    }
+
+    @MainActor
+    func testPageThatCannotLoad_showsTheCard_andEachTryAgainLoadsItOnce() {
+        for code in [NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost, NSURLErrorTimedOut,
+                     NSURLErrorCannotConnectToHost, NSURLErrorSecureConnectionFailed] {
+            let auth = makeAuthManager()
+            let login = makeLoginWebView()
+            auth.loginWebView = login
+            auth.loginWindowController = NSWindowController(window: nil)
+
+            failLoad(auth, login, code)
+            XCTAssertEqual(auth.loginState, Self.pageNotReached, "\(code)")
+            XCTAssertTrue(hasMountedOverlay(login), "\(code)")
+
+            auth.overlayRetryTapped()
+            XCTAssertEqual(login.loads.count, 1, "\(code)")
+            XCTAssertFalse(hasMountedOverlay(login), "\(code)")
+
+            failLoad(auth, login, code)
+            XCTAssertEqual(auth.loginState, Self.pageNotReached, "\(code): still offline")
+
+            // Where the popover's Try Again and Settings' Add Account end up.
+            auth.presentLogin()
+            XCTAssertEqual(login.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login", "https://claude.ai/login"], "\(code)")
+            XCTAssertEqual(auth.loginState, .idle, "\(code)")
+
+            auth.presentLogin()
+            XCTAssertEqual(login.loads.count, 2, "\(code): a window without an error keeps its page")
+        }
+    }
+
+    /// The open window can be behind others when the popover's Try Again is pressed.
+    @MainActor
+    func testPresentLogin_withAnErrorShowing_bringsTheOpenWindowForward() {
+        let auth = makeAuthManager()
+        let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 40, height: 40),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil) }
+        auth.loginWindowController = NSWindowController(window: window)
+        auth.loginState = Self.pageNotReached
+
+        auth.presentLogin()
+
+        XCTAssertTrue(window.isVisible)
+    }
+
+    @MainActor
+    func testPageThatCannotLoad_blockedReplacedOrTooLateToMatter_leavesTheStateAlone() {
+        let auth = makeAuthManager()
+        failLoad(auth, makeLoginWebView(), NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .idle, "the window is closed")
+
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        failLoad(auth, login, 102, domain: "WebKitErrorDomain")
+        XCTAssertEqual(auth.loginState, .idle, "blocked")
+        failLoad(auth, login, NSURLErrorCancelled)
+        XCTAssertEqual(auth.loginState, .idle, "replaced or cancelled")
+
+        auth.loginState = .error("Sign-in cancelled.")
+        failLoad(auth, login, NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .error("Sign-in cancelled."), "another card is already up")
+
+        auth.loginState = .idle
+        auth.captureSessionCookie(from: [makeCookie()])
+        failLoad(auth, login, NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .signingIn, "finishing sign-in")
+        auth.loginState = .idle
+        failLoad(auth, login, NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .idle, "a captured session alone keeps the card away")
+    }
+
+    /// Once the first bytes are in, WebKit reports a lost connection through its other failure callback.
+    @MainActor
+    func testPageThatFailsPartway_showsTheCard_unlessItWasReplaced() {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let webKit: WKNavigationDelegate = auth
+
+        webKit.webView?(login, didFail: nil, withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        XCTAssertEqual(auth.loginState, .idle, "replaced or cancelled")
+
+        webKit.webView?(login, didFail: nil, withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        XCTAssertEqual(auth.loginState, Self.pageNotReached)
+        XCTAssertTrue(hasMountedOverlay(login))
+    }
+
+    /// The popup covers the sign-in page, so Try again would reload under a blank pane.
+    @MainActor
+    func testPopupThatCannotLoad_isTakenDownAndShowsTheCard() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let popup = try XCTUnwrap(auth.webView(login, createWebViewWith: WKWebViewConfiguration(),
+                                               for: makeNilTargetAction("about:blank", navigationType: .other),
+                                               windowFeatures: WKWindowFeatures()))
+
+        failLoad(auth, popup, NSURLErrorNotConnectedToInternet)
+
+        XCTAssertEqual(auth.loginState, Self.pageNotReached)
+        XCTAssertNil(popup.superview)
+        XCTAssertNil(auth.popupWebView)
+    }
+
+    @MainActor
+    func testManualSignIn_bareKeyRefused_isToldTheRegionButStillAskedForTheFullHeaderByACloudflareCheck() async {
+        let auth = makeAuthManager()
+        mockSession.responseStatusCode = 403
+        mockSession.responseHeaders = Self.cloudflareRefusal.headers
+        mockSession.responseData = Self.cloudflareRefusal.body
+        let blocked = await auth.manualSignIn("sk-ant-bare-key")
+        XCTAssertEqual(blocked, .authFailed(suggestFullHeader: true), "the missing cookies are what Cloudflare stopped it for")
+
+        mockSession.responseHeaders = nil
+        mockSession.responseData = Self.regionRefusal.body
+        let region = await auth.manualSignIn("sk-ant-bare-key")
+        XCTAssertEqual(region, .regionUnavailable, "the full header would be refused in the same way")
+    }
+
+    @MainActor
+    func testSignIn_organizationsListAnswers404_isAConnectionError() async {
+        // "Not found" only means a lost organization where one organization was asked for.
+        mockSession.responseStatusCode = 404
+        mockSession.responseData = Data(#"{"type":"error","error":{"type":"not_found_error","message":"Not found"}}"#.utf8)
+        for route in Route.allCases {
+            let outcome = await signIn(appStoring(), key: "sk-new", by: route)
+            XCTAssertEqual(outcome, Self.connectionError, "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_onlyAPIOnlyOrganizations_saysSoAndStoresNothing() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-api-2","capabilities":["api","api_individual"]}]"#.utf8)
+        for route in Route.allCases {
+            let auth = appStoring()
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+            XCTAssertEqual(outcome, .stopped("No Claude organizations were found for this account. A Pro or Max plan may be required."), "\(route)")
+            XCTAssertEqual(rows(auth), [], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_planOrganizationBesideAnAPIOnlyOne_storesThePlanOneWithoutAPicker() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-max","capabilities":["claude_max","chat"]}]"#.utf8)
+        answer("sk-new", account: .email("me@x.com"))
+        for route in Route.allCases {
+            let auth = appStoring()
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@x.com org-max sk-new"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testWindowSignIn_activeEntryIsAPIOnly_endsOnAPlanOrganization() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-max","capabilities":["claude_max","chat"]},{"uuid":"org-pro","capabilities":["claude_pro","chat"]}]"#.utf8)
+        answer("sk-new", account: .email("me@x.com"))
+        let auth = appStoring(("me@x.com", "org-api", "sk-old"), ("me@x.com", "org-max", "sk-old"), ("me@x.com", "org-pro", "sk-old"))
+
+        let outcome = await signIn(auth, key: "sk-new", by: .window)
+
+        XCTAssertEqual(outcome, .done)
+        XCTAssertEqual(auth.accountStore.activeAccount?.organizationId, "org-max")
+        XCTAssertEqual(jarSessionKey(), "sk-new")
+        XCTAssertEqual(rows(auth), ["me@x.com org-api sk-new", "me@x.com org-max sk-new", "me@x.com org-pro sk-new"],
+                       "one sign-in repairs every entry this person has, the API one included")
+        XCTAssertEqual(auth.accountStore.accounts.first?.capabilities, ["api"], "so the next poll of that entry can say why it has no numbers")
+    }
+
+    @MainActor
+    func testSignIn_onePlanOrganizationBesideAStoredAPIOnlyOne_repairsBothEntries() async {
+        mockSession.responseData = Data(#"[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-max","capabilities":["claude_max","chat"]}]"#.utf8)
+        answer("sk-new", account: .email("me@x.com"))
+        for route in Route.allCases {
+            let auth = appStoring(("me@x.com", "org-api", "sk-old"), ("me@x.com", "org-max", "sk-old"))
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@x.com org-api sk-new", "me@x.com org-max sk-new"], "\(route)")
+            XCTAssertEqual(auth.accountStore.accounts.first?.capabilities, ["api"], "\(route)")
+            XCTAssertEqual(auth.accountStore.activeAccount?.organizationId, "org-max", "\(route)")
+            XCTAssertEqual(jarSessionKey(), "sk-new", "\(route)")
+        }
+
+        let auth = appStoring(("me@x.com", "org-api", "sk-old"), ("me@x.com", "org-max", "sk-old"))
+        guard case .success(_, let refreshed) = await auth.manualSignIn("sessionKey=sk-new; __cf_bm=cf-new") else {
+            return XCTFail("one organization has a plan, so there is nothing to choose")
+        }
+        XCTAssertEqual(refreshed, 2, "the paste box counts both")
+    }
+
+    // MARK: - Polling and account removal cannot disturb a sign-in in progress
+
+    /// A polling service on `auth`'s accounts, connected to it by the app's own code.
+    @MainActor
+    private func makePolling(for auth: AuthManager) -> UsageService {
+        let usage = UsageService(storage: StorageService(defaults: defaults, prefix: "cb_"),
+                                 accountStore: auth.accountStore, session: mockSession)
+        connections += AppDelegate.connect(auth.accountStore, auth, usage)
+        return usage
+    }
+
+    private func requestCount(_ pathSuffix: String) -> Int {
+        mockSession.capturedRequests.filter { $0.url?.path.hasSuffix(pathSuffix) ?? false }.count
+    }
+
+    @MainActor
+    func testPollFindsTheSessionExpired_whileThePickerIsOpen_startsNoSecondSignIn() async {
+        let auth = appStoring(("me@x.com", "org-old", "sk-old"))
+        let usage = makePolling(for: auth)
+        defer { usage.stopPolling() }
+        mockSession.urlOverrides["/usage"] = (Data(#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.utf8), 200)
+        mockSession.responseData = orgList("org-old", "org-new")
+        answer("sk-new", account: .email("me@x.com"))
+        usage.startPolling()
+        let polled = await waitUntil { usage.latestUsage != nil && !usage.isPolling }
+        XCTAssertTrue(polled, "precondition: the stored session still worked when the sign-in began")
+        let askedByThePoll = requestCount("/api/organizations")  // for the stored account's plan
+        mockSession.urlOverrides["/usage"] = (Data("{}".utf8), 403)
+        var pollKeys: [String?] = []
+        mockSession.beforeAnswer = { request in
+            if request.url?.path.hasSuffix("/usage") ?? false { pollKeys.append(self.jarSessionKey()) }
+        }
+
+        var pickers = 0
+        var stateAtThePicker: LoginState?
+        auth.orgPickerStandIn = { orgs, _ in
+            pickers += 1
+            // Polling runs again while the picker waits for the user, and that poll is refused.
+            let expired = await self.waitUntil { usage.pollError == .sessionExpired }
+            XCTAssertTrue(expired)
+            XCTAssertEqual(pollKeys, ["sk-old"], "the shared jar holds the stored account's cookies again by now")
+            stateAtThePicker = stateAtThePicker ?? auth.loginState
+            auth.captureSessionCookie(from: [self.makeCookie(value: "sk-new")])  // the next cookie timer tick
+            await self.waitUntil(timeout: 0.5) { pickers > 1 }
+            return orgs.first { $0.uuid == "org-new" }
+        }
+        auth.pendingCookieHeader = "sessionKey=sk-new; __cf_bm=cf-new"
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+
+        let finished = await waitUntil { auth.accountStore.activeAccount?.organizationId == "org-new" }
+        XCTAssertTrue(finished, "the pick still finishes the sign-in")
+        XCTAssertEqual(stateAtThePicker, .signingIn, "the refused poll was about the stored account, not this sign-in")
+        XCTAssertEqual(pickers, 1)
+        XCTAssertEqual(requestCount("/api/organizations"), askedByThePoll + 1)
+    }
+
+    @MainActor
+    func testSignOutOfAnotherAccount_duringASignIn_leavesTheSignInAlone() async {
+        let auth = appStoring(("c@x.com", "org-c", "sk-c"), ("d@x.com", "org-d", "sk-d"))
+        let other = auth.accountStore.accounts[1].id
+        mockSession.responseData = orgList("org-new")
+        answer("sk-new", account: .email("me@x.com"))
+        var stateAfterRemoval: LoginState?
+        mockSession.beforeAnswer = { request in
+            guard request.url?.path == "/api/organizations", stateAfterRemoval == nil else { return }
+            auth.signOut(accountId: other)
+            stateAfterRemoval = auth.loginState
+            auth.captureSessionCookie(from: [self.makeCookie(value: "sk-new")])  // the next cookie timer tick
+        }
+        auth.pendingCookieHeader = "sessionKey=sk-new; __cf_bm=cf-new"
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+
+        let finished = await waitUntil { auth.accountStore.activeAccount?.organizationId == "org-new" }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(stateAfterRemoval, .signingIn, "removing one account says nothing about the sign-in for another")
+        await waitUntil(timeout: 0.3) { requestCount("/api/organizations") > 1 }
+        XCTAssertEqual(requestCount("/api/organizations"), 1, "one sign-in, one organization request")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationId), ["org-c", "org-new"])
+        XCTAssertEqual(auth.loginState, .idle)
+    }
+
+    @MainActor
+    func testPopoverAndWake_whileTheOrganizationRequestIsOut_neverPollWithTheSignInsCookies() async {
+        let url = URL(string: "https://claude.ai")!
+        func jarSessionKey() -> String? {
+            ClaudeAPI.session.configuration.httpCookieStorage?.cookies(for: url)?.first { $0.name == "sessionKey" }?.value
+        }
+        for route in Route.allCases {
+            let auth = appStoring(("me@x.com", "org-old", "sk-old"))
+            let usage = makePolling(for: auth)
+            defer { usage.stopPolling() }
+            mockSession.urlOverrides["/usage"] = (Data(), 500)
+            mockSession.responseData = orgList("org-old", "org-new")
+            answer("sk-new", account: .email("me@x.com"))
+            await usage.pollUsage()
+            XCTAssertEqual(usage.consecutiveFailures, 1, "the popover only retries failing polls")
+
+            var pollKeys: [String?] = []
+            var pollsDuringTheRequest = -1
+            mockSession.beforeAnswer = { request in
+                // The cookies a request goes out with are whatever the shared jar holds at that moment.
+                if request.url?.path.hasSuffix("/usage") ?? false { pollKeys.append(jarSessionKey()) }
+                guard request.url?.path == "/api/organizations", pollsDuringTheRequest < 0 else { return }
+                XCTAssertEqual(jarSessionKey(), "sk-new", "precondition: the jar is the sign-in's by now")
+                usage.retryIfFailing()
+                NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+                await self.waitUntil(timeout: 0.3) { !pollKeys.isEmpty }
+                pollsDuringTheRequest = pollKeys.count
+            }
+
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+
+            XCTAssertEqual(outcome, .picker, "\(route)")
+            XCTAssertEqual(pollsDuringTheRequest, 0, "\(route)")
+            // Its answer and not its request, so it is over before the next route posts another wake.
+            let resumed = await waitUntil { usage.consecutiveFailures == 2 }
+            XCTAssertTrue(resumed, "\(route): the retry runs once the sign-in's request is answered")
+            XCTAssertEqual(Set(pollKeys), ["sk-old"], "\(route)")
+            mockSession.beforeAnswer = nil
+        }
+    }
+
     // MARK: - Plan tier: decoding the organizations response (S1, R4)
     // `rate_limit_tier` is the only field on this response that names a plan, and the decoder that
     // reads it is a plain JSONDecoder with no snake-case strategy, so these tests are what stands
@@ -3086,19 +3790,69 @@ final class AuthManagerTests: XCTestCase {
     }
 
     @MainActor
+    func testRepair_savesANewOrganizationNameAndKeepsTheLastOneWhenNoneArrives() async {
+        // The plan is the same in every answer, so the name alone has to be worth saving.
+        let auth = makeAuthManager()
+        XCTAssertTrue(auth.accountStore.addAccount(Account(
+            email: "me@x.com", sessionKey: "sk-old", organizationId: "org-a",
+            rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max"],
+            allCookieHeader: "sessionKey=sk-old; __cf_bm=cf-a")))
+        func answer(name: String) {
+            mockSession.responseData = Data(#"""
+            [{"uuid":"org-a",\#(name)"rate_limit_tier":"default_claude_max_5x","capabilities":["claude_max"]}]
+            """#.utf8)
+        }
+        func paste() async { _ = await auth.manualSignIn("sessionKey=sk-fresh; __cf_bm=cf-fresh") }
+        func signInWithTheWindow() async {
+            auth.pendingSessionKey = "sk-fresh"
+            auth.pendingCookieHeader = "sessionKey=sk-fresh; __cf_bm=cf-fresh"
+            await auth.fetchOrganizationId()
+        }
+        func nameAfterARelaunch() -> String? {
+            AccountStore(storage: StorageService(defaults: defaults, prefix: "cb_")).accounts.first?.organizationName
+        }
+
+        answer(name: #""name":"Acme","#)
+        await paste()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme", "an entry stored without a name gets one")
+
+        answer(name: #""name":"Acme Two","#)
+        await signInWithTheWindow()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Two", "the sign-in window picks up a new name")
+
+        answer(name: "")
+        await signInWithTheWindow()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Two", "no name in the answer keeps the last one")
+
+        answer(name: #""name":"   ","#)
+        await signInWithTheWindow()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Two", "a name made only of spaces is no name")
+
+        answer(name: #""name":"Acme Three","#)
+        await paste()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Three", "and so does the paste box")
+
+        answer(name: "")
+        await paste()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Three")
+        XCTAssertEqual(auth.accountStore.accounts.count, 1)
+        XCTAssertEqual(auth.accountStore.accounts.first?.sessionKey, "sk-fresh", "the entry was repaired each time")
+    }
+
+    @MainActor
     func testFetchOrganizationId_allStored_refreshesEveryEntrysPlanTier() async {
         // The multi-org repair route writes several entries in one sign-in, and each one takes ITS
         // OWN org's tier - not the first org's, which is the mistake a shared loop invites.
         let auth = makeAuthManager()
         for uuid in ["org-a", "org-b"] {
             let acct = Account(email: "me@x.com", sessionKey: "sk-\(uuid)-old", organizationId: uuid,
-                               rateLimitTier: "default_claude_pro",
+                               organizationName: "Old \(uuid)", rateLimitTier: "default_claude_pro",
                                allCookieHeader: "sessionKey=sk-\(uuid)-old; __cf_bm=cf-\(uuid)")
             XCTAssertTrue(auth.accountStore.addAccount(acct))
         }
         mockSession.responseData = #"""
-        [{"uuid":"org-a","rate_limit_tier":"default_claude_max_5x"},
-         {"uuid":"org-b","rate_limit_tier":"default_claude_max_20x"}]
+        [{"uuid":"org-a","name":"New org-a","rate_limit_tier":"default_claude_max_5x"},
+         {"uuid":"org-b","name":"New org-b","rate_limit_tier":"default_claude_max_20x"}]
         """#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
         auth.pendingSessionKey = "sk-fresh"
@@ -3111,6 +3865,8 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.accountStore.accounts.first { $0.organizationId == "org-b" }?.rateLimitTier,
                        "default_claude_max_20x",
                        "each entry takes its own org's tier, not whichever org came first")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     @MainActor
@@ -3119,17 +3875,17 @@ final class AuthManagerTests: XCTestCase {
         // a refreshed account converting on a stale tier.
         let auth = makeAuthManager()
         let a = Account(email: "me@x.com", sessionKey: "sk-a-old", organizationId: "org-a",
-                        rateLimitTier: "default_claude_pro",
+                        organizationName: "Old org-a", rateLimitTier: "default_claude_pro",
                         allCookieHeader: "sessionKey=sk-a-old; __cf_bm=cf-a")
         _ = auth.accountStore.addAccount(a)
         let b = Account(email: "me@x.com", sessionKey: "sk-b-old", organizationId: "org-b",
-                        rateLimitTier: "default_claude_pro",
+                        organizationName: "Old org-b", rateLimitTier: "default_claude_pro",
                         allCookieHeader: "sessionKey=sk-b-old; __cf_bm=cf-b")
         _ = auth.accountStore.addAccount(b)
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil,
+            Organization(uuid: "org-a", name: "New org-a", billingType: nil,
                          rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max"]),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil,
+            Organization(uuid: "org-b", name: "New org-b", billingType: nil,
                          rateLimitTier: "default_claude_max_20x", capabilities: ["claude_max"])
         ]
 
@@ -3142,6 +3898,8 @@ final class AuthManagerTests: XCTestCase {
                        "default_claude_max_5x", "the picked entry's plan is refreshed")
         XCTAssertEqual(auth.accountStore.accounts.first { $0.id == b.id }?.rateLimitTier,
                        "default_claude_max_20x", "and so is the sibling's, from the sibling's own org")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     @MainActor
@@ -3150,14 +3908,14 @@ final class AuthManagerTests: XCTestCase {
         let auth = makeAuthManager()
         for uuid in ["org-a", "org-b"] {
             let acct = Account(email: "me@x.com", sessionKey: "sk-\(uuid)-old", organizationId: uuid,
-                               rateLimitTier: "default_claude_pro",
+                               organizationName: "Old \(uuid)", rateLimitTier: "default_claude_pro",
                                allCookieHeader: "sessionKey=sk-\(uuid)-old; __cf_bm=cf-\(uuid)")
             XCTAssertTrue(auth.accountStore.addAccount(acct))
         }
         // Three orgs with one un-stored, so the route needs a pick rather than reporting all-stored.
         mockSession.responseData = #"""
-        [{"uuid":"org-a","rate_limit_tier":"default_claude_max_5x"},
-         {"uuid":"org-b","rate_limit_tier":"default_claude_max_20x"},
+        [{"uuid":"org-a","name":"New org-a","rate_limit_tier":"default_claude_max_5x"},
+         {"uuid":"org-b","name":"New org-b","rate_limit_tier":"default_claude_max_20x"},
          {"uuid":"org-c","rate_limit_tier":"default_claude_pro"}]
         """#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
@@ -3171,6 +3929,8 @@ final class AuthManagerTests: XCTestCase {
                        "default_claude_max_5x", "the picked entry's plan is refreshed")
         XCTAssertEqual(auth.accountStore.accounts.first { $0.organizationId == "org-b" }?.rateLimitTier,
                        "default_claude_max_20x", "and the sibling repaired by the same pick takes its own")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     @MainActor
@@ -3179,13 +3939,13 @@ final class AuthManagerTests: XCTestCase {
         let auth = makeAuthManager()
         for uuid in ["org-a", "org-b"] {
             let acct = Account(email: "me@x.com", sessionKey: "sk-\(uuid)-old", organizationId: uuid,
-                               rateLimitTier: "default_claude_pro",
+                               organizationName: "Old \(uuid)", rateLimitTier: "default_claude_pro",
                                allCookieHeader: "sessionKey=sk-\(uuid)-old; __cf_bm=cf-\(uuid)")
             XCTAssertTrue(auth.accountStore.addAccount(acct))
         }
         mockSession.responseData = #"""
-        [{"uuid":"org-a","rate_limit_tier":"default_claude_max_5x"},
-         {"uuid":"org-b","rate_limit_tier":"default_claude_max_20x"}]
+        [{"uuid":"org-a","name":"New org-a","rate_limit_tier":"default_claude_max_5x"},
+         {"uuid":"org-b","name":"New org-b","rate_limit_tier":"default_claude_max_20x"}]
         """#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
 
@@ -3195,13 +3955,15 @@ final class AuthManagerTests: XCTestCase {
                        "default_claude_max_5x")
         XCTAssertEqual(auth.accountStore.accounts.first { $0.organizationId == "org-b" }?.rateLimitTier,
                        "default_claude_max_20x")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     // MARK: - Real account names (S6, R7)
     // `email_address` is absent from the organizations response entirely - two live probes - so every
-    // branch of `extractEmail` returned nil and every account on every install was labelled
-    // "Account 1", "Account 2". The address comes from `GET /api/account` now, on both sign-in
-    // routes, and a re-auth replaces the placeholder an existing user is already carrying.
+    // account on every install was once labelled "Account 1", "Account 2". The address comes from
+    // `GET /api/account` now, on both sign-in routes, and a re-auth replaces the placeholder an
+    // existing user is already carrying.
 
     /// Stub the `/api/account` body without disturbing the organizations response the test set.
     /// `MockHTTPSession` matches an override by substring and no other path the app calls contains
@@ -3264,8 +4026,7 @@ final class AuthManagerTests: XCTestCase {
 
     @MainActor
     func testManualSignIn_accountEndpointWinsOverTheOrgBody() async {
-        // Order matters: `/api/account` is the field that actually exists today, so it is asked
-        // first and the org-body scan is only the fallback underneath it.
+        // An address on the organization is not the address of the person signing in.
         let auth = makeAuthManager()
         mockSession.responseData = #"[{"uuid":"org-1","email_address":"from-org@example.com"}]"#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
@@ -3274,20 +4035,6 @@ final class AuthManagerTests: XCTestCase {
         _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
 
         XCTAssertEqual(auth.accountStore.accounts.first?.email, "from-account@example.com")
-    }
-
-    @MainActor
-    func testManualSignIn_accountEndpointFailureFallsBackToTheOrgBody() async {
-        // The fallback is kept rather than deleted with the bug it failed to catch: if `/api/account`
-        // ever changes shape, an org body that does carry an address must still be used.
-        let auth = makeAuthManager()
-        mockSession.responseData = #"[{"uuid":"org-1","email_address":"from-org@example.com"}]"#.data(using: .utf8)!
-        mockSession.responseStatusCode = 200
-        stubAccountEndpoint(email: nil, statusCode: 500)
-
-        _ = await auth.manualSignIn("sessionKey=sk-x; __cf_bm=cf")
-
-        XCTAssertEqual(auth.accountStore.accounts.first?.email, "from-org@example.com")
     }
 
     @MainActor
@@ -3436,9 +4183,8 @@ final class AuthManagerTests: XCTestCase {
 
     @MainActor
     func testManualSignIn_reAuthDoesNotOverwriteARealAddress() async {
-        // An entry is labelled with whoever added it first (D7) and two claude.ai logins can share
-        // one org, so a real label is never rewritten - and the nickname on top of it is a separate
-        // field this code does not touch at all.
+        // Two claude.ai logins can share one org. The first owner keeps their address, their name
+        // for it and their session, and the second login gets an entry of its own.
         let auth = makeAuthManager()
         let existing = Account(email: "first-owner@example.com", sessionKey: "sk-old", organizationId: "org-a",
                                nickname: "Work", allCookieHeader: "sessionKey=sk-old; __cf_bm=cf-a")
@@ -3449,11 +4195,10 @@ final class AuthManagerTests: XCTestCase {
 
         _ = await auth.manualSignIn("sessionKey=sk-fresh; __cf_bm=cf-fresh")
 
-        XCTAssertEqual(auth.accountStore.accounts.first?.email, "first-owner@example.com",
-                       "a real stored address survives a re-auth by a different login")
-        XCTAssertEqual(auth.accountStore.accounts.first?.nickname, "Work")
-        XCTAssertEqual(auth.accountStore.accounts.first?.displayName, "Work",
-                       "and the name the user chose is still what the app shows")
+        XCTAssertEqual(auth.accountStore.accounts.first, existing,
+                       "address, nickname, session key and cookies all survive a sign-in by a different login")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.email), ["first-owner@example.com", "someone-else@example.com"])
+        XCTAssertEqual(auth.accountStore.accounts.map(\.sessionKey), ["sk-old", "sk-fresh"])
     }
 
     @MainActor
@@ -3487,7 +4232,7 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertTrue(auth.accountStore.addAccount(existing))
         mockSession.responseData = #"[{"uuid":"org-a"}]"#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
-        stubAccountEndpoint(email: nil, statusCode: 500)
+        stubAccountEndpoint(email: nil, statusCode: 403)
 
         _ = await auth.manualSignIn("sessionKey=sk-fresh; __cf_bm=cf-fresh")
 
@@ -3495,6 +4240,871 @@ final class AuthManagerTests: XCTestCase {
                        "the stored label is left exactly as it was")
         XCTAssertEqual(auth.accountStore.accounts.first?.sessionKey, "sk-fresh",
                        "and the credential repair still happened")
+    }
+
+    // MARK: - Two people in one organization (issue #64)
+    // An entry belongs to one person in one organization. A sign-in writes to that person's entries
+    // and to nobody else's. Most of these run the paste box and the sign-in window, because a fix
+    // for one of the two says nothing about the other.
+
+    private enum Route: CaseIterable { case paste, window }
+
+    private enum Outcome: Equatable {
+        case done
+        case picker
+        case stopped(String)
+    }
+
+    private static let connectionError = Outcome.stopped("Connection error. Please try again.")
+    private static func notChecked(_ name: String) -> Outcome {
+        .stopped("Couldn't check whether \"\(name)\" is this account. Try again, or remove it in Settings first.")
+    }
+
+    /// An app with these entries stored and the first one active. Written straight into the list, so
+    /// a test can start from two entries that `addAccount` would refuse to put side by side.
+    @MainActor
+    private func appStoring(_ entries: (email: String, org: String, key: String)...) -> AuthManager {
+        let auth = makeAuthManager()
+        auth.accountStore.accounts = entries.map {
+            Account(email: $0.email, sessionKey: $0.key, organizationId: $0.org,
+                    allCookieHeader: "sessionKey=\($0.key); __cf_bm=cf-\($0.key)")
+        }
+        auth.accountStore.activeAccountId = nil
+        if let first = auth.accountStore.accounts.first { auth.accountStore.switchTo(first.id) }
+        return auth
+    }
+
+    /// What claude.ai says to session `key` on the two paths that tell sessions apart.
+    private func answer(_ key: String, account: MockHTTPSession.Answer? = nil, organizations: MockHTTPSession.Answer? = nil) {
+        var answers: [String: MockHTTPSession.Answer] = [:]
+        answers["/api/account"] = account
+        answers["/api/organizations"] = organizations
+        mockSession.sessionAnswers[key] = answers
+    }
+
+    private func orgList(_ uuids: String...) -> Data {
+        Data("[\(uuids.map { #"{"uuid":"\#($0)","name":"\#($0)-name"}"# }.joined(separator: ","))]".utf8)
+    }
+
+    /// One sign-in, with the text its route would show. `pick` runs while the picker is open and
+    /// returns the uuid of the organization to take. Without it the sign-in ends at the picker.
+    @MainActor
+    private func signIn(_ auth: AuthManager, key: String, by route: Route, pick: (() -> String)? = nil) async -> Outcome {
+        switch route {
+        case .paste:
+            var result = await auth.manualSignIn("sessionKey=\(key); __cf_bm=cf-\(key)")
+            if let pick, case .needsOrgChoice(let orgs) = result {
+                let uuid = pick()
+                result = auth.completeManualSignIn(org: orgs.first { $0.uuid == uuid }!)
+            }
+            switch result {
+            case .success, .alreadySignedInAllOrgs: return .done
+            case .needsOrgChoice: return .picker
+            case let failed: return .stopped(AuthManager.failureMessage(failed) ?? "\(failed)")
+            }
+        case .window:
+            if let pick {
+                auth.orgPickerStandIn = { orgs, _ in
+                    let uuid = pick()
+                    return orgs.first { $0.uuid == uuid }
+                }
+            }
+            auth.pendingSessionKey = key
+            auth.pendingCookieHeader = "sessionKey=\(key); __cf_bm=cf-\(key)"
+            await auth.fetchOrganizationId()
+            guard case .error(let message) = auth.loginState else { return .done }
+            // The picker is a sheet on a window that does not exist here, so it reads as cancelled.
+            return message == "Sign-in cancelled." ? .picker : .stopped(message)
+        }
+    }
+
+    @MainActor
+    private func rows(_ auth: AuthManager) -> [String] {
+        auth.accountStore.accounts.map { "\($0.email) \($0.organizationId) \($0.sessionKey)" }
+    }
+
+    /// Requests that went out with a stored entry's own cookies.
+    private func requests(as key: String) -> [URLRequest] {
+        mockSession.capturedRequests.filter {
+            $0.value(forHTTPHeaderField: "Cookie")?.hasPrefix("sessionKey=\(key);") ?? false
+        }
+    }
+
+    // Sibling refresh first: a sign-in writes to more entries than the one it is for.
+
+    @MainActor
+    func testCompleteManualSignIn_secondPersonPicksTheirOwnOrg_leavesTheFirstPersonAlone() async {
+        let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
+        answer("sk-B", account: .email("me.alt@org.com"))
+        mockSession.responseData = orgList("org-shared", "org-alt")
+        guard case .needsOrgChoice(let orgs) = await auth.manualSignIn("sessionKey=sk-B; __cf_bm=cf-B") else {
+            return XCTFail("nothing is stored for this person, so both organizations are offered")
+        }
+
+        let result = auth.completeManualSignIn(org: orgs[1])
+
+        XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-alt sk-B"])
+        XCTAssertEqual(result, .success("me.alt@org.com", refreshedCount: 0), "nothing of this person's was refreshed")
+    }
+
+    @MainActor
+    func testAddOrReactivateWebViewAccount_secondPersonPicksTheirOwnOrg_leavesTheFirstPersonAlone() {
+        let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
+        let orgs = ["org-shared", "org-alt"].map { Organization(uuid: $0, name: nil, billingType: nil) }
+        var confirmation: String?
+        auth.onSignInConfirmation = { confirmation = $0 }
+
+        XCTAssertTrue(auth.addOrReactivateWebViewAccount(org: orgs[1], orgs: orgs, sessionKey: "sk-B",
+                                                         cookieHeader: "sessionKey=sk-B; __cf_bm=cf-B",
+                                                         email: "me.alt@org.com"))
+
+        XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-alt sk-B"])
+        XCTAssertNil(confirmation, "nothing of this person's was refreshed, so there is nothing to report")
+    }
+
+    @MainActor
+    func testCompleteManualSignIn_secondPersonPicksTheSharedOrg_reportsAnAddedAccount() async {
+        // The reported route: the second login lists the shared organization and one of its own.
+        let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
+        answer("sk-B", account: .email("me.alt@org.com"))
+        mockSession.responseData = orgList("org-shared", "org-alt")
+        guard case .needsOrgChoice(let orgs) = await auth.manualSignIn("sessionKey=sk-B; __cf_bm=cf-B") else {
+            return XCTFail("nothing is stored for this person, so both organizations are offered")
+        }
+        XCTAssertFalse(auth.pendingSignInHasStored(orgs[0]), "picking it adds an entry, so it is not \"already added\"")
+
+        guard case .success(let name, let refreshed) = auth.completeManualSignIn(org: orgs[0]) else {
+            return XCTFail("the pick adds an account")
+        }
+
+        XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-shared sk-B"])
+        XCTAssertEqual(AuthManager.signInConfirmation(name: name, refreshedCount: refreshed), "Signed in as me.alt@org.com.")
+
+        _ = await auth.manualSignIn("sessionKey=sk-B; __cf_bm=cf-B")
+        XCTAssertTrue(auth.pendingSignInHasStored(orgs[0]), "the second time round it is stored for this person")
+        XCTAssertFalse(auth.pendingSignInHasStored(orgs[1]))
+    }
+
+    @MainActor
+    func testAddOrReactivateWebViewAccount_secondPersonPicksTheSharedOrg_addsASecondEntry() {
+        let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
+        let orgs = ["org-shared", "org-alt"].map { Organization(uuid: $0, name: nil, billingType: nil) }
+
+        XCTAssertTrue(auth.addOrReactivateWebViewAccount(org: orgs[0], orgs: orgs, sessionKey: "sk-B",
+                                                         cookieHeader: "sessionKey=sk-B; __cf_bm=cf-B",
+                                                         email: "me.alt@org.com"))
+
+        XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-shared sk-B"])
+    }
+
+    @MainActor
+    func testSignIn_secondPersonInTheSameOrg_addsASecondEntry() async {
+        mockSession.responseData = orgList("org-shared")
+        // The spaces must not reach the label of the new entry.
+        answer("sk-B", account: .email(" me.alt@org.com "))
+        for route in Route.allCases {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
+
+            let outcome = await signIn(auth, key: "sk-B", by: route)
+
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-shared sk-B"], "\(route)")
+            XCTAssertEqual(auth.accountStore.activeAccount?.sessionKey, "sk-B", "\(route)")
+        }
+        XCTAssertEqual(requests(as: "sk-A").count, 0, "two real addresses are compared, and nobody is asked")
+    }
+
+    @MainActor
+    func testSignIn_bothPeopleStored_repairsOnlyTheirOwnEntries() async {
+        mockSession.responseData = orgList("org-shared", "org-alt")
+        // The same person, however claude.ai cases the address.
+        answer("sk-B2", account: .email(" Me.Alt@org.com"))
+        for route in Route.allCases {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-A"), ("me.alt@org.com", "org-shared", "sk-B"),
+                                  ("me.alt@org.com", "org-alt", "sk-B"))
+
+            let outcome = await signIn(auth, key: "sk-B2", by: route)
+
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-shared sk-B2",
+                                        "me.alt@org.com org-alt sk-B2"], "\(route)")
+            XCTAssertEqual(auth.accountStore.activeAccount?.sessionKey, route == .window ? "sk-B2" : "sk-A",
+                           "the window shows the person who signed in, and a paste switches nobody")
+        }
+    }
+
+    @MainActor
+    func testFetchOrganizationId_pickerMarksOnlyThisPersonsOrgs() async {
+        mockSession.responseData = orgList("org-shared", "org-alt")
+        answer("sk-B2", account: .email("me.alt@org.com"))
+        let auth = appStoring(("me@org.com", "org-shared", "sk-A"), ("me.alt@org.com", "org-alt", "sk-B"))
+        var shown: [String] = []
+        auth.orgPickerStandIn = { _, titles in
+            shown = titles
+            return nil
+        }
+
+        _ = await signIn(auth, key: "sk-B2", by: .window)
+
+        XCTAssertEqual(shown, ["org-shared-name", "org-alt-name (already added)"],
+                       "picking the shared organization adds an entry, so it is not \"already added\"")
+    }
+
+    @MainActor
+    func testSignIn_everyOrgStoredButNotAllForThisPerson_stillOffersThePicker() async {
+        mockSession.responseData = orgList("org-shared", "org-alt")
+        answer("sk-B2", account: .email("me.alt@org.com"))
+        for route in Route.allCases {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-A"), ("me.alt@org.com", "org-alt", "sk-B"))
+
+            let outcome = await signIn(auth, key: "sk-B2", by: route)
+
+            XCTAssertEqual(outcome, .picker, "the shared organization can still be added for this person: \(route)")
+            XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-alt sk-B"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_secondPersonWithEverySlotTaken_showsTheLimitAndWritesNothing() async {
+        mockSession.responseData = orgList("org-shared")
+        answer("sk-B", account: .email("me.alt@org.com"))
+        for route in Route.allCases {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-A"))
+            for i in 1..<AccountStore.maxAccounts {
+                _ = auth.accountStore.addAccount(Account(email: "me@org.com", sessionKey: "sk-\(i)", organizationId: "org-\(i)"))
+            }
+            let before = auth.accountStore.accounts
+            XCTAssertEqual(before.count, 10, "precondition")
+
+            let outcome = await signIn(auth, key: "sk-B", by: route)
+
+            XCTAssertEqual(outcome, .stopped(route == .paste ? "You can have up to 10 accounts. Remove one first."
+                : "You can have up to 10 accounts. Remove one first in Settings, then try again."))
+            XCTAssertEqual(auth.accountStore.accounts, before, "\(route)")
+        }
+    }
+
+    // Entries nobody is named on: their own session says whose they are.
+
+    @MainActor
+    func testSignIn_unnamedEntryOfSomeoneElse_getsTheirAddressAndIsKept() async {
+        mockSession.responseData = orgList("org-shared")
+        answer("sk-A", account: .email("me@org.com"))
+        answer("sk-B", account: .email("me.alt@org.com"))
+        for route in Route.allCases {
+            let auth = appStoring(("Account 3", "org-shared", "sk-A"))
+
+            let outcome = await signIn(auth, key: "sk-B", by: route)
+
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me@org.com org-shared sk-A", "me.alt@org.com org-shared sk-B"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_unnamedEntryOfTheSamePerson_isRepairedNotDuplicated() async {
+        mockSession.responseData = orgList("org-a")
+        answer("sk-new", account: .email("me@org.com"))
+        // Its session still works, or is refused, or gets no name or refusal here and is then refused
+        // its organizations (the mock's default for a stored session).
+        let answers: [MockHTTPSession.Answer] = [
+            .email("me@org.com"), .http(401),
+            .http(403, body: #"{"error":{"details":{"error_code":"account_session_invalid"}}}"#),
+            .http(200), .http(404), .http(500), .http(403, headers: ["cf-mitigated": "challenge"])
+        ]
+        for old in answers {
+            answer("sk-old", account: old)
+            for route in Route.allCases {
+                let auth = appStoring(("Account 3", "org-a", "sk-old"))
+
+                let outcome = await signIn(auth, key: "sk-new", by: route)
+
+                XCTAssertEqual(outcome, .done, "\(route) \(old)")
+                XCTAssertEqual(rows(auth), ["me@org.com org-a sk-new"], "\(route) \(old)")
+            }
+        }
+    }
+
+    @MainActor
+    func testSignIn_unnamedEntryThatCannotBeChecked_isNamedInTheMessage() async {
+        // Cloudflare can refuse an old entry's cookies every time, so the message must not blame the
+        // connection and has to say what to remove.
+        mockSession.responseData = orgList("org-a", "org-new")
+        answer("sk-B", account: .email("me@org.com"))
+        let unusable: [MockHTTPSession.Answer] = [
+            .http(403, headers: ["cf-mitigated": "challenge"]),
+            .http(403, body: "<html>Just a moment...</html>", headers: ["Content-Type": "text/html; charset=UTF-8"]),
+            .http(403, body: #"{"error":{"details":{"error_code":"region_unavailable"}}}"#),
+            .http(500), .http(429), .http(404), .failure(.timedOut)
+        ]
+        for unusable in unusable {
+            answer("sk-A", account: unusable, organizations: unusable)
+            for route in Route.allCases {
+                let auth = appStoring(("Account 3", "org-a", "sk-A"))
+                let before = auth.accountStore.accounts
+
+                let outcome = await signIn(auth, key: "sk-B", by: route)
+
+                XCTAssertEqual(outcome, Self.notChecked("Account 3"), "\(route) \(unusable)")
+                XCTAssertEqual(auth.accountStore.accounts, before, "\(route) \(unusable)")
+                XCTAssertEqual(jarSessionKey(), "sk-A", "the active account keeps its cookies: \(route)")
+            }
+        }
+        XCTAssertEqual(Set(requests(as: "sk-A").compactMap { $0.url?.path }), ["/api/account", "/api/organizations"],
+                       "both questions carry the entry's whole cookie header, or Cloudflare would refuse more of them")
+    }
+
+    @MainActor
+    func testSignIn_severalEntriesCannotBeChecked_theFirstIsNamedAsTheListShowsIt() async {
+        mockSession.responseData = orgList("org-a", "org-b")
+        answer("sk-B", account: .email("me@org.com"))
+        for key in ["sk-1", "sk-2"] { answer(key, account: .http(500), organizations: .http(500)) }
+        for route in Route.allCases {
+            let auth = appStoring(("Account 2", "org-a", "sk-1"), ("Account 2", "org-b", "sk-2"))
+            auth.accountStore.accounts[0].organizationName = "Acme"
+            auth.accountStore.accounts[1].organizationName = "Beta"
+
+            let outcome = await signIn(auth, key: "sk-B", by: route)
+
+            XCTAssertEqual(outcome, Self.notChecked("Account 2 (Acme)"), "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_ownEntryBesideAnUnnamedOne_repairsTheirOwnAndLeavesTheOther() async {
+        // The sign-in would write to their own entry, so it need not settle whose the other one is.
+        mockSession.responseData = orgList("org-a")
+        answer("sk-new", account: .email("me@org.com"))
+        answer("sk-1", account: .http(500), organizations: .http(500))
+        for route in Route.allCases {
+            let auth = appStoring(("Account 1", "org-a", "sk-1"), ("me@org.com", "org-a", "sk-2"))
+
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["Account 1 org-a sk-1", "me@org.com org-a sk-new"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_everyUnnamedEntryIsAskedBeforeOneIsTaken() async {
+        // Naming the first entry makes the second the one this sign-in would take over.
+        mockSession.responseData = orgList("org-a")
+        answer("sk-B", account: .email("me.alt@org.com"))
+        answer("sk-1", account: .email("me@org.com"))
+        answer("sk-2", account: .http(500), organizations: .http(500))
+        for route in Route.allCases {
+            let auth = appStoring(("Account 1", "org-a", "sk-1"), ("Account 2", "org-a", "sk-2"))
+
+            let outcome = await signIn(auth, key: "sk-B", by: route)
+
+            XCTAssertEqual(outcome, Self.notChecked("Account 2"), "\(route)")
+            XCTAssertEqual(auth.accountStore.accounts.map(\.sessionKey), ["sk-1", "sk-2"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testSignIn_oneEntryCannotBeChecked_nothingElseIsWrittenEither() async {
+        // The first entry says whose it is, the second cannot be checked, and the message names the
+        // second as the account list does.
+        mockSession.responseData = orgList("org-a", "org-b")
+        answer("sk-B", account: .email("me.alt@org.com"))
+        answer("sk-1", account: .email("me@org.com"))
+        answer("sk-2", account: .failure(.timedOut), organizations: .failure(.timedOut))
+        for route in Route.allCases {
+            let auth = appStoring(("Account 1", "org-a", "sk-1"), ("Account 2", "org-b", "sk-2"))
+            auth.accountStore.updateNickname(auth.accountStore.accounts[1].id, "Work")
+            let before = auth.accountStore.accounts
+
+            let outcome = await signIn(auth, key: "sk-B", by: route)
+
+            XCTAssertEqual(outcome, Self.notChecked("Work"), "\(route)")
+            XCTAssertEqual(auth.accountStore.accounts, before, "\(route)")
+        }
+    }
+
+    // The person signing in cannot be named.
+
+    @MainActor
+    func testSignIn_personUnnamed_storedSessionStillWorks_writesNothing() async {
+        mockSession.responseData = orgList("org-shared")
+        let nameless: [MockHTTPSession.Answer] = [.http(200, body: #"{"uuid":"acct"}"#), .email(""), .email("  "),
+                                                  .http(401), .http(403), .http(404)]
+        for own in nameless {
+            answer("sk-B", account: own)
+            for (email, name) in [("me@org.com", "me@org.com"), ("Account 3", "Account 3")] {
+                answer("sk-A", account: .email("me@org.com"))
+                for route in Route.allCases {
+                    let auth = appStoring((email, "org-shared", "sk-A"))
+                    let before = auth.accountStore.accounts
+
+                    let outcome = await signIn(auth, key: "sk-B", by: route)
+
+                    XCTAssertEqual(outcome, Self.notChecked(name), "\(route) \(own)")
+                    XCTAssertEqual(auth.accountStore.accounts, before, "\(route) \(own)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSignIn_accountEndpointRefusesEveryone_storedSessionStillListsItsOrgs_writesNothing() async {
+        // The refusal is about the endpoint, not the session, so the organizations answer decides.
+        mockSession.responseData = orgList("org-shared")
+        answer("sk-A", account: .http(403), organizations: .http(200, body: #"[{"uuid":"org-shared"}]"#))
+        answer("sk-B", account: .http(403))
+        for email in ["me@org.com", "Account 3"] {
+            for route in Route.allCases {
+                let auth = appStoring((email, "org-shared", "sk-A"))
+                let before = auth.accountStore.accounts
+
+                let outcome = await signIn(auth, key: "sk-B", by: route)
+
+                XCTAssertEqual(outcome, Self.notChecked(email), "\(route)")
+                XCTAssertEqual(auth.accountStore.accounts, before, "\(route)")
+            }
+        }
+    }
+
+    @MainActor
+    func testSignIn_personUnnamed_storedSessionRefused_isRepaired() async {
+        // If `/api/account` ever goes away, an expired account must still be recoverable.
+        mockSession.responseData = orgList("org-a")
+        for status in [401, 403, 404] {
+            answer("sk-old", account: .http(status), organizations: .http(401))
+            answer("sk-new", account: .http(status))
+            for route in Route.allCases {
+                let auth = appStoring(("me@org.com", "org-a", "sk-old"))
+
+                let outcome = await signIn(auth, key: "sk-new", by: route)
+
+                XCTAssertEqual(outcome, .done, "\(route) \(status)")
+                XCTAssertEqual(rows(auth), ["me@org.com org-a sk-new"], "\(route) \(status)")
+            }
+        }
+    }
+
+    /// Nobody can say which of the two is this person's.
+    @MainActor
+    func testSignIn_personUnnamed_twoEntriesInOneOrg_bothRefused_writesNothing() async {
+        mockSession.responseData = orgList("org-a")
+        for route in Route.allCases {
+            answer("sk-1", account: .http(401), organizations: .http(401))
+            answer("sk-2", account: .http(401), organizations: .http(401))
+            answer("sk-new", account: .http(404))
+            let auth = appStoring(("Account 1", "org-a", "sk-1"), ("Account 2", "org-a", "sk-2"))
+            let before = rows(auth)
+
+            let outcome = await signIn(auth, key: "sk-new", by: route)
+
+            XCTAssertEqual(outcome, Self.notChecked("Account 1"), "\(route)")
+            XCTAssertEqual(rows(auth), before, "\(route)")
+        }
+    }
+
+    @MainActor
+    func testCompleteManualSignIn_orgFromAnEarlierPaste_writesNothing_andOffersTheRightOnes() async {
+        let auth = appStoring(("me@x.com", "org-z", "sk-z"))
+        answer("sk-1", account: .email("one@x.com"), organizations: nil)
+        mockSession.responseData = orgList("org-a", "org-b")
+        guard case .needsOrgChoice(let firstChoice) = await auth.manualSignIn("sessionKey=sk-1; a=1") else { return XCTFail("no picker") }
+        answer("sk-2", account: .email("two@x.com"))
+        mockSession.responseData = orgList("org-c", "org-d")
+        guard case .needsOrgChoice = await auth.manualSignIn("sessionKey=sk-2; a=1") else { return XCTFail("no second picker") }
+        let before = rows(auth)
+
+        let result = auth.completeManualSignIn(org: firstChoice[0])
+
+        guard case .needsOrgChoice(let offered) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(offered.map(\.uuid), ["org-c", "org-d"])
+        XCTAssertEqual(rows(auth), before)
+
+        _ = auth.completeManualSignIn(org: offered[1])
+        XCTAssertEqual(rows(auth), before + ["two@x.com org-d sk-2"], "the newer paste still finishes")
+    }
+
+    @MainActor
+    func testSignIn_personUnnamed_twoPeopleStored_writesNothing() async {
+        // Both sessions are dead, and still nothing says which of the two entries this is. In two
+        // organizations as well: one session is one person's, so one of the entries is someone else's.
+        for (secondOrg, orgs) in [("org-shared", orgList("org-shared")), ("org-b", orgList("org-shared", "org-b"))] {
+            mockSession.responseData = orgs
+            for route in Route.allCases {
+                let auth = appStoring(("me@org.com", "org-shared", "sk-A"), ("me.alt@org.com", secondOrg, "sk-B"))
+                let before = auth.accountStore.accounts
+
+                let outcome = await signIn(auth, key: "sk-new", by: route)
+
+                XCTAssertEqual(outcome, Self.notChecked("me@org.com"), "\(route) \(secondOrg)")
+                XCTAssertEqual(auth.accountStore.accounts, before, "\(route) \(secondOrg)")
+            }
+        }
+    }
+
+    @MainActor
+    func testSignIn_ownLookupGetsNoUsableAnswer_writesNothing() async {
+        // Even with a stored session that Claude refuses. The picker would offer the organization that
+        // is not stored, and the refresh behind it would write over the one that is.
+        let unusable: [MockHTTPSession.Answer] = [
+            .failure(.timedOut), .http(500),
+            .http(403, headers: ["cf-mitigated": "challenge"]),
+            .http(403, body: "<html></html>", headers: ["Content-Type": "text/html"]),
+            .http(403, body: #"{"error":{"details":{"error_code":"region_unavailable"}}}"#)
+        ]
+        for own in unusable {
+            answer("sk-B", account: own)
+            for stored in [own, .http(401)] {
+                answer("sk-A", account: stored, organizations: stored)
+                for (email, orgs) in [("me@org.com", orgList("org-a")), ("Account 3", orgList("org-a")),
+                                      ("me@org.com", orgList("org-a", "org-new"))] {
+                    mockSession.responseData = orgs
+                    for route in Route.allCases {
+                        let auth = appStoring((email, "org-a", "sk-A"))
+                        let before = auth.accountStore.accounts
+
+                        let outcome = await signIn(auth, key: "sk-B", by: route)
+
+                        XCTAssertEqual(outcome, Self.connectionError, "\(route) \(own) \(stored)")
+                        XCTAssertEqual(auth.accountStore.accounts, before, "\(route) \(own) \(stored)")
+                        XCTAssertEqual(jarSessionKey(), "sk-A", "the active account keeps its cookies: \(route)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(requests(as: "sk-A").count, 0, "no answer could change the outcome, so the user does not wait for one")
+    }
+
+    @MainActor
+    func testSignIn_personUnknownAndOrgNotStored_addsAnUnnamedEntry() async {
+        mockSession.responseData = orgList("org-new")
+        for own: MockHTTPSession.Answer in [.http(403), .http(500), .failure(.timedOut)] {
+            answer("sk-B", account: own)
+            for route in Route.allCases {
+                let auth = appStoring(("me@org.com", "org-a", "sk-A"))
+
+                let outcome = await signIn(auth, key: "sk-B", by: route)
+
+                XCTAssertEqual(outcome, .done, "\(route) \(own)")
+                XCTAssertEqual(rows(auth), ["me@org.com org-a sk-A", "Account 2 org-new sk-B"], "\(route) \(own)")
+            }
+        }
+    }
+
+    // Answers that arrive after the entry changed.
+
+    @MainActor
+    func testSignIn_entryChangedWhileItWasBeingAsked_writesNothing() async {
+        mockSession.responseData = orgList("org-a")
+        answer("sk-new", account: .email("me@org.com"))
+        for oldAnswer: MockHTTPSession.Answer in [.http(401), .email("someone@org.com")] {
+            answer("sk-old", account: oldAnswer)
+            for change in ["new session", "removed"] {
+                for route in Route.allCases {
+                    let auth = appStoring(("Account 3", "org-a", "sk-old"))
+                    let id = auth.accountStore.accounts[0].id
+                    mockSession.beforeAnswer = { request in
+                        guard request.value(forHTTPHeaderField: "Cookie")?.contains("sk-old") ?? false else { return }
+                        if change == "removed" { auth.accountStore.removeAccount(id) } else { auth.accountStore.updateSessionKey(id, "sk-other") }
+                    }
+
+                    let outcome = await signIn(auth, key: "sk-new", by: route)
+                    mockSession.beforeAnswer = nil
+
+                    XCTAssertEqual(outcome, Self.notChecked("Account 3"), "\(route) \(change)")
+                    XCTAssertEqual(rows(auth), change == "removed" ? [] : ["Account 3 org-a sk-other"], "\(route) \(change)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSignIn_entryChangedWhileThePickerWasOpen_writesNothing() async {
+        // The refused session was checked before the picker appeared, and the pick refreshes that
+        // entry too. The user can take minutes over it.
+        mockSession.responseData = orgList("org-a", "org-b", "org-c")
+        answer("sk-new", account: .email("me@org.com"))
+        for change in ["none", "new session", "removed", "another entry", "another entry in org-c"] {
+            for route in Route.allCases {
+                let auth = appStoring(("Account 3", "org-a", "sk-old"))
+                let id = auth.accountStore.accounts[0].id
+                var before: [String] = []
+
+                let outcome = await signIn(auth, key: "sk-new", by: route) {
+                    switch change {
+                    case "new session":
+                        // What another sign-in does when it gets there first.
+                        auth.accountStore.updateSessionKey(id, "sk-other")
+                        auth.accountStore.updateEmail(id, "other@org.com")
+                    case "removed": auth.accountStore.removeAccount(id)
+                    case "another entry", "another entry in org-c":
+                        XCTAssertTrue(auth.accountStore.addAccount(Account(email: "Account 2", sessionKey: "sk-2",
+                                                                           organizationId: change == "another entry" ? "org-b" : "org-c")))
+                    default: break
+                    }
+                    before = self.rows(auth)
+                    return "org-b"
+                }
+
+                if change == "none" {
+                    XCTAssertEqual(outcome, .done, "\(route)")
+                    XCTAssertEqual(rows(auth), ["me@org.com org-a sk-new", "me@org.com org-b sk-new"], "\(route)")
+                } else {
+                    let name = ["new session": "other@org.com", "removed": "Account 3"][change] ?? "Account 2"
+                    XCTAssertEqual(outcome, Self.notChecked(name), "\(route) \(change)")
+                    XCTAssertEqual(rows(auth), before, "\(route) \(change)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSignIn_entryOfSomeoneElseChangedWhileThePickerWasOpen_doesNotStopThePick() async {
+        // It answered with another person's address before the picker, so this sign-in never writes to it.
+        mockSession.responseData = orgList("org-a", "org-b")
+        answer("sk-old", account: .email("other@org.com"))
+        answer("sk-new", account: .email("me@org.com"))
+        for change in ["new session", "removed"] {
+            for route in Route.allCases {
+                let auth = appStoring(("Account 3", "org-a", "sk-old"))
+                let id = auth.accountStore.accounts[0].id
+
+                let outcome = await signIn(auth, key: "sk-new", by: route) {
+                    if change == "removed" { auth.accountStore.removeAccount(id) } else { auth.accountStore.updateSessionKey(id, "sk-other") }
+                    return "org-b"
+                }
+
+                XCTAssertEqual(outcome, .done, "\(route) \(change)")
+                XCTAssertEqual(rows(auth), (change == "removed" ? [] : ["other@org.com org-a sk-other"]) + ["me@org.com org-b sk-new"],
+                               "\(route) \(change)")
+            }
+        }
+    }
+
+    @MainActor
+    func testFetchOrganizationId_windowClosedWhileAStoredSessionIsAsked_writesNothing() async {
+        let auth = appStoring(("Account 3", "org-a", "sk-A"))
+        let before = auth.accountStore.accounts
+        mockSession.responseData = orgList("org-a")
+        answer("sk-A", account: .email("me@org.com"))
+        answer("sk-B", account: .email("me.alt@org.com"))
+        var signIn: Task<Void, Never>?
+        mockSession.beforeAnswer = { request in
+            if request.value(forHTTPHeaderField: "Cookie")?.contains("sk-A") ?? false { signIn?.cancel() }
+        }
+        auth.pendingSessionKey = "sk-B"
+        auth.pendingCookieHeader = "sessionKey=sk-B; __cf_bm=cf-B"
+
+        signIn = Task { await auth.fetchOrganizationId() }
+        await signIn?.value
+
+        XCTAssertEqual(auth.accountStore.accounts, before, "not even the address the stored session answered with")
+    }
+
+    @MainActor
+    func testManualSignIn_storedEntriesAreAskedTogether() async {
+        // Asked one by one, a dead connection would cost one timeout for each of up to ten entries.
+        let auth = appStoring(("Account 1", "org-a", "sk-1"), ("Account 2", "org-b", "sk-2"))
+        mockSession.responseData = orgList("org-a", "org-b")
+        answer("sk-new", account: .email("me@org.com"))
+        var waiting: [CheckedContinuation<Void, Never>] = []
+        mockSession.beforeAnswer = { request in
+            guard ["sk-1;", "sk-2;"].contains(where: { request.value(forHTTPHeaderField: "Cookie")?.contains($0) ?? false }) else { return }
+            await withCheckedContinuation { waiting.append($0) }
+        }
+
+        let paste = Task { await auth.manualSignIn("sessionKey=sk-new; __cf_bm=cf-new") }
+        let together = await waitUntil(timeout: 2) { waiting.count == 2 }
+        mockSession.beforeAnswer = nil
+        waiting.forEach { $0.resume() }
+        _ = await paste.value
+
+        XCTAssertTrue(together)
+    }
+
+    @MainActor
+    func testSignIn_twoEntriesOfOnePersonInOneOrg_repairsTheActiveOne() async {
+        // Only a corrected address can leave two such entries behind. Also when the sign-in is for
+        // another organization and this one is refreshed along with it.
+        answer("sk-new", account: .email("me@org.com"))
+        for (orgs, added) in [(orgList("org-a"), []), (orgList("org-a", "org-b"), ["sk-new"])] {
+            mockSession.responseData = orgs
+            for route in Route.allCases {
+                for active in [0, 1, 2] {
+                    let auth = appStoring(("me@org.com", "org-a", "sk-0"), ("me@org.com", "org-a", "sk-1"), ("x@y.com", "org-x", "sk-2"))
+                    auth.accountStore.switchTo(auth.accountStore.accounts[active].id)
+
+                    let outcome = await signIn(auth, key: "sk-new", by: route) { "org-b" }
+
+                    XCTAssertEqual(outcome, .done, "\(route)")
+                    XCTAssertEqual(auth.accountStore.accounts.map(\.sessionKey),
+                                   (active == 1 ? ["sk-0", "sk-new", "sk-2"] : ["sk-new", "sk-1", "sk-2"]) + added,
+                                   "\(route), entry \(active) active")
+                }
+            }
+        }
+    }
+
+    // MARK: - The check at launch: whose session an entry really holds
+
+    @MainActor
+    func testCorrectOwner_overwrittenEntryGetsItsRealAddress_andTheMissingPersonCanBeAddedAgain() async {
+        for route in Route.allCases {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-B"))
+            answer("sk-B", account: .email("me.alt@org.com"))
+            answer("sk-A", account: .email("me@org.com"))
+
+            await auth.correctOwner(of: auth.accountStore.accounts[0].id)
+            XCTAssertEqual(rows(auth), ["me.alt@org.com org-shared sk-B"])
+
+            mockSession.responseData = orgList("org-shared")
+            let outcome = await signIn(auth, key: "sk-A", by: route)
+
+            XCTAssertEqual(outcome, .done, "\(route)")
+            XCTAssertEqual(rows(auth), ["me.alt@org.com org-shared sk-B", "me@org.com org-shared sk-A"], "\(route)")
+        }
+    }
+
+    @MainActor
+    func testCorrectOwner_nicknameGoesOnlyWithAnAddressThatWasWrong() async {
+        answer("sk-B", account: .email("me.alt@org.com"))
+        // The nickname was given to the other person, and the popover shows nothing but the nickname.
+        let renamed = appStoring(("me@org.com", "org-shared", "sk-B"))
+        renamed.accountStore.updateNickname(renamed.accountStore.accounts[0].id, "me@org.com")
+        await renamed.correctOwner(of: renamed.accountStore.accounts[0].id)
+        XCTAssertEqual(renamed.accountStore.accounts[0].displayName, "me.alt@org.com")
+
+        let unnamed = appStoring(("Account 3", "org-shared", "sk-B"))
+        unnamed.accountStore.updateNickname(unnamed.accountStore.accounts[0].id, "Work")
+        await unnamed.correctOwner(of: unnamed.accountStore.accounts[0].id)
+        XCTAssertEqual(unnamed.accountStore.accounts[0].email, "me.alt@org.com")
+        XCTAssertEqual(unnamed.accountStore.accounts[0].displayName, "Work", "this one was always theirs")
+    }
+
+    @MainActor
+    func testCorrectOwner_anyOtherAnswerChangesNothing() async {
+        let others: [MockHTTPSession.Answer] = [.email(" ME@org.com"), .http(200), .http(401), .http(403), .http(500),
+                                                .http(403, headers: ["cf-mitigated": "challenge"]), .failure(.timedOut)]
+        for other in others {
+            answer("sk-A", account: other)
+            let auth = appStoring(("me@org.com", "org-a", "sk-A"))
+            auth.accountStore.updateNickname(auth.accountStore.accounts[0].id, "Work")
+            let before = auth.accountStore.accounts
+
+            await auth.correctOwner(of: before[0].id)
+
+            XCTAssertEqual(auth.accountStore.accounts, before, "\(other)")
+        }
+        XCTAssertEqual(Set(mockSession.capturedRequests.compactMap { $0.url?.path }), ["/api/account"], "one question, asked once")
+    }
+
+    @MainActor
+    func testCorrectOwner_asksOnceForEachAccount() async {
+        let auth = appStoring(("me@org.com", "org-a", "sk-1"), ("x@y.com", "org-x", "sk-2"))
+        let ids = auth.accountStore.accounts.map(\.id)
+
+        for id in [ids[0], ids[1], ids[0], ids[1]] { await auth.correctOwner(of: id) }
+
+        XCTAssertEqual(requests(as: "sk-1").count, 1, "switching back and forth does not ask again")
+        XCTAssertEqual(requests(as: "sk-2").count, 1)
+    }
+
+    /// The network is often not up yet when the app opens at login.
+    @MainActor
+    func testCorrectOwner_noAnswerAtFirst_isAskedAgain_butNotForEver() async {
+        for (failures, corrected) in [(1, true), (2, true), (3, false)] {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-B"))
+            let id = auth.accountStore.accounts[0].id
+            let before = requests(as: "sk-B").count
+            answer("sk-B", account: .failure(.notConnectedToInternet))
+            for _ in 0..<failures { await auth.correctOwner(of: id) }
+            answer("sk-B", account: .email("me.alt@org.com"))
+            for _ in 0..<2 { await auth.correctOwner(of: id) }
+
+            XCTAssertEqual(auth.accountStore.accounts[0].email, corrected ? "me.alt@org.com" : "me@org.com", "\(failures) failures")
+            XCTAssertEqual(requests(as: "sk-B").count - before, corrected ? failures + 1 : 3, "\(failures) failures")
+        }
+    }
+
+    @MainActor
+    func testAppWiring_aGoodPollAsksAgainWhoseSessionItIs() async {
+        let auth = appStoring(("me@org.com", "org-shared", "sk-B"))
+        let usage = makePolling(for: auth)
+        defer { usage.stopPolling() }
+        mockSession.urlOverrides["/usage"] = (Data(#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.utf8), 200)
+        answer("sk-B", account: .failure(.notConnectedToInternet))
+        await auth.correctOwner(of: auth.accountStore.accounts[0].id)
+        answer("sk-B", account: .email("me.alt@org.com"))
+
+        await usage.pollUsage()
+
+        let corrected = await waitUntil { auth.accountStore.accounts[0].email == "me.alt@org.com" }
+        XCTAssertTrue(corrected)
+    }
+
+    @MainActor
+    func testAppWiring_aFailedSignInLeavesPollingRunning_andASwitchAsksForThatAccount() async {
+        let auth = appStoring(("me@org.com", "org-a", "sk-1"), ("x@y.com", "org-x", "sk-2"))
+        let usage = makePolling(for: auth)
+        defer { usage.stopPolling() }
+        mockSession.urlOverrides["/usage"] = (Data(#"{"five_hour":{"utilization":10},"seven_day":{"utilization":20}}"#.utf8), 200)
+        usage.startPolling()
+        await waitUntil { usage.latestUsage != nil && !usage.isPolling }
+        answer("sk-new", organizations: .http(500))
+        let polls = requestCount("org-a/usage")
+        _ = await auth.manualSignIn("sessionKey=sk-new; __cf_bm=cf-new")
+        let resumed = await waitUntil { requestCount("org-a/usage") > polls }
+        XCTAssertTrue(resumed, "a failed sign-in gives polling back")
+
+        // No good poll, so only the switch itself can ask.
+        mockSession.urlOverrides["/usage"] = (Data(), 500)
+        auth.accountStore.switchTo(auth.accountStore.accounts[1].id)
+        let asked = await waitUntil { requests(as: "sk-2").contains { $0.url?.path == "/api/account" } }
+        XCTAssertTrue(asked)
+        let polled = await waitUntil { requestCount("org-x/usage") > 0 }
+        XCTAssertTrue(polled, "and polls the account the user switched to")
+    }
+
+    @MainActor
+    func testCorrectOwner_lateAnswerForAChangedEntry_changesNothing() async {
+        answer("sk-B", account: .email("me.alt@org.com"))
+        for change in ["new session", "removed"] {
+            let auth = appStoring(("me@org.com", "org-shared", "sk-B"))
+            let id = auth.accountStore.accounts[0].id
+            mockSession.beforeAnswer = { _ in
+                if change == "removed" { auth.accountStore.removeAccount(id) } else { auth.accountStore.updateSessionKey(id, "sk-A") }
+            }
+
+            await auth.correctOwner(of: id)
+
+            XCTAssertEqual(rows(auth), change == "removed" ? [] : ["me@org.com org-shared sk-A"])
+        }
+    }
+
+    @MainActor
+    func testCorrectOwner_personAlreadyStoredForThatOrg_isStillWritten() async {
+        answer("sk-B", account: .email("me.alt@org.com"))
+        let auth = appStoring(("me@org.com", "org-shared", "sk-B"), ("me.alt@org.com", "org-shared", "sk-B2"))
+
+        await auth.correctOwner(of: auth.accountStore.accounts[0].id)
+
+        XCTAssertEqual(rows(auth), ["me.alt@org.com org-shared sk-B", "me.alt@org.com org-shared sk-B2"],
+                       "the user can remove the extra one in Settings")
+    }
+
+    @MainActor
+    func testLoggedState_leavesOutTheNameOfAnEntryThatWasNotChecked() {
+        // The name can be an address or a nickname, and the diagnostics log promises to hold neither.
+        let logged = AuthManager.loggedState(.error(AuthManager.entryNotCheckedMessage(name: "Jane at Acme")))
+        XCTAssertFalse(logged.contains("Jane"), logged)
+        XCTAssertTrue(logged.hasPrefix("error: "), logged)
+        XCTAssertEqual(AuthManager.loggedState(.error("Sign-in cancelled.")), "error: Sign-in cancelled.")
+
+        let auth = makeAuthManager()
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+        auth.loginState = .error(AuthManager.entryNotCheckedMessage(name: "Jane at Acme"))
+        XCTAssertEqual(records(kind: "login-state", from: diagnostics).map { $0["state"] as? String }, [logged],
+                       "and that is what the record holds")
     }
 
     // MARK: - Blocked navigation feedback and diagnostics (U4, issue #49)
@@ -3525,6 +5135,25 @@ final class AuthManagerTests: XCTestCase {
         var decided: WKNavigationActionPolicy?
         auth.webView(webView, decidePolicyFor: action) { decided = $0 }
         return decided
+    }
+
+    @MainActor
+    func testSignInRecords_allGoToTheSameLog() async {
+        let auth = makeAuthManager()
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+        mockSession.responseData = orgList("org-a")
+
+        auth.handleCookieCaptured(makeCookie(domain: "evil-claude.ai"))
+        auth.pendingCookieHeader = "sessionKey=sk-new; __cf_bm=cf-new"
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+        let added = await waitUntil { !auth.accountStore.accounts.isEmpty }
+        XCTAssertTrue(added)
+        _ = await auth.manualSignIn("sessionKey=sk-other; a=1")
+
+        XCTAssertEqual(records(kind: "cookie-rejected", from: diagnostics).count, 1)
+        XCTAssertEqual(records(kind: "session-cookie-captured", from: diagnostics).count, 1)
+        XCTAssertEqual(records(kind: "org-discovery-status", from: diagnostics).map { $0["path"] as? String }, ["webview", "manual"])
     }
 
     /// An enabled `DiagnosticsLogger` on a per-test temp directory, injected into the manager so
@@ -3868,7 +5497,7 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(Set(payload.keys), ["code", "domain"], "exactly code and domain: \(payload)")
         XCTAssertEqual(payload["code"] as? Int, 102)
         XCTAssertEqual(payload["domain"] as? String, "WebKitErrorDomain", "the domain string is recorded verbatim")
-        XCTAssertEqual(auth.loginState, .idle, "nav-failed never touches the login state")
+        XCTAssertEqual(auth.loginState, .idle, "a blocked or cancelled load leaves the login state alone")
         XCTAssertEqual(auth.loginOverlayKind, .none)
         let raw = (try? String(contentsOf: diagnostics.currentSessionFileURL!, encoding: .utf8)) ?? ""
         XCTAssertFalse(raw.contains("LEAKEDCODE") || raw.contains("idp.example"), "the failing URL never reaches the file: \(raw)")
@@ -3900,7 +5529,7 @@ final class AuthManagerTests: XCTestCase {
         auth.retryLogin()
         auth.webView(login, didFailProvisionalNavigation: nil, withError: cancelled)
         XCTAssertEqual(records(kind: "nav-failed", from: diagnostics).count, 3)
-        XCTAssertEqual(auth.loginState, .idle, "nav-failed never touches the login state")
+        XCTAssertEqual(auth.loginState, .idle, "a blocked or cancelled load leaves the login state alone")
     }
 
     // MARK: - SSO card (issue #49)
@@ -4185,6 +5814,323 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.loginState, .idle, "An allowed popup never touches the login state")
     }
 
+    // MARK: - Links and popups on the sign-in page
+
+    /// What WebKit does when the page in `webView` asks for a new window.
+    @MainActor
+    private func openWindow(_ auth: AuthManager, from webView: WKWebView, _ url: String, _ type: WKNavigationType) -> WKWebView? {
+        auth.webView(webView, createWebViewWith: WKWebViewConfiguration(), for: makeNilTargetAction(url, navigationType: type),
+                     windowFeatures: WKWindowFeatures())
+    }
+
+    @MainActor
+    func testClickedLinkForANewWindow_opensInTheBrowserAndLeavesTheFormInView() {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+        var opened: [String] = []
+        auth.openInBrowser = { opened.append($0.absoluteString) }
+
+        XCTAssertNil(openWindow(auth, from: login, "https://www.anthropic.com/legal/privacy?lang=en#top", .linkActivated))
+        XCTAssertEqual(opened, ["https://www.anthropic.com/legal/privacy?lang=en#top"])
+        XCTAssertNil(auth.popupWebView)
+        XCTAssertEqual(login.subviews.filter { $0 is WKWebView }, [])
+        XCTAssertEqual(auth.loginState, .idle)
+
+        // The browser gets only what the window itself may show.
+        XCTAssertNil(openWindow(auth, from: login, "https://policies.example/privacy", .linkActivated))
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(records(kind: "nav-decision", from: diagnostics).map { $0["host"] as? String }, ["policies.example"])
+        XCTAssertEqual(auth.loginState, .idle)
+
+        // A link without a new window is a step of the sign-in.
+        let step = WebKitFakes.action(url: "https://claude.ai/login/code", targetFrame: WebKitFakes.frame(isMainFrame: true),
+                                      navigationType: .linkActivated)
+        XCTAssertEqual(decide(auth, login, step), .allow)
+        XCTAssertEqual(opened.count, 1)
+
+        // Google opens its sign-in from script.
+        let popup = openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other)
+        XCTAssertNotNil(popup)
+        XCTAssertTrue(popup?.superview === login)
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    /// Which of the two WebKit calls a link, on a real page. No address is loaded: the relay lets
+    /// nothing but about:blank through.
+    @MainActor
+    func testRealPage_linksGoToTheBrowser_scriptPopupsMount_andStepsStayInTheWindow() async throws {
+        let auth = makeAuthManager()
+        var opened: [String] = []
+        auth.openInBrowser = { opened.append($0.absoluteString) }
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let login = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: config)
+        let relay = OfflineRelay(auth: auth)
+        login.navigationDelegate = relay
+        login.uiDelegate = relay
+        auth.loginWebView = login
+        login.loadHTMLString("""
+            <a id=terms target=_blank rel=noopener href="https://www.anthropic.com/legal/terms">Terms</a>
+            <a id=step href="https://claude.ai/login/code">Enter verification code</a>
+            <button id=google onclick="window.open('https://accounts.google.com/o/oauth2', 'g', 'width=400,height=600')">Google</button>
+            <a id=blank href="#" onclick="window.open('about:blank'); return false">Google</a>
+            """, baseURL: nil)
+        let loaded = await waitUntil(timeout: 20) { relay.finished }
+        XCTAssertTrue(loaded, "setup")
+        func press(_ id: String) async throws {
+            _ = try await login.evaluateJavaScript("document.getElementById('\(id)').click(); 1")
+        }
+
+        try await press("terms")
+        await waitUntil { !opened.isEmpty || auth.popupWebView != nil }
+        XCTAssertEqual(opened, ["https://www.anthropic.com/legal/terms"])
+        XCTAssertNil(auth.popupWebView)
+
+        try await press("step")
+        await waitUntil { !relay.steps.isEmpty }
+        XCTAssertEqual(relay.steps, ["https://claude.ai/login/code"])
+        XCTAssertNil(auth.popupWebView)
+
+        for id in ["google", "blank"] {
+            try await press(id)
+            let mounted = await waitUntil { auth.popupWebView?.superview === login }
+            XCTAssertTrue(mounted, id)
+            auth.popupBackTapped()
+            XCTAssertNil(auth.popupWebView, id)
+        }
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    /// Google's Help, Privacy and Terms are such links, on hosts the window may show.
+    @MainActor
+    func testWindowRequestedByThePopup_leavesThePopupOnScreen() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        var opened: [String] = []
+        auth.openInBrowser = { opened.append($0.absoluteString) }
+        let google = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+
+        XCTAssertNil(openWindow(auth, from: google, "https://support.google.com/accounts", .linkActivated))
+        XCTAssertEqual(opened, ["https://support.google.com/accounts"])
+        for url in ["https://support.google.com/accounts", "about:blank"] {
+            XCTAssertNil(openWindow(auth, from: google, url, .other), url)
+        }
+
+        XCTAssertTrue(google.superview === login)
+        XCTAssertTrue(auth.popupWebView === google)
+        XCTAssertEqual(google.subviews.filter { $0 is WKWebView }, [])
+        XCTAssertEqual(opened.count, 1)
+    }
+
+    /// A sign-in window with its title-bar links, built the way `presentLogin` builds it and never shown.
+    @MainActor
+    private func makeTitledWindow(_ auth: AuthManager) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 640), styleMask: [.titled, .closable, .resizable],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        auth.addTitlebarLinks(to: window)
+        return window
+    }
+
+    /// The links a user can see and click. AppKit draws an item at the side of the title bar whatever
+    /// its `isHidden` says, so this looks at the buttons.
+    @MainActor
+    private func visibleTitlebarLinks(_ window: NSWindow) -> [NSButton] {
+        window.layoutIfNeeded()
+        return window.titlebarAccessoryViewControllers.flatMap { $0.view.subviews }
+            .compactMap { $0 as? NSButton }.filter { $0.window === window && !$0.isHiddenOrHasHiddenAncestor }
+    }
+
+    /// A hidden link leaves its room to the one that shows, or that one would sit on the title.
+    @MainActor
+    func testTitlebarLinks_eachShowsAtTheEdgeOfTheWindowOnlyWhileItIsNeeded() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let window = makeTitledWindow(auth)
+        func titles() -> [String] { visibleTitlebarLinks(window).map(\.title) }
+        func rightEdge() throws -> CGFloat {
+            let link = try XCTUnwrap(visibleTitlebarLinks(window).first)
+            return link.convert(link.bounds, to: nil).maxX
+        }
+        XCTAssertEqual(titles(), [])
+
+        decide(auth, login, makeMainFrameAction("https://login.microsoftonline.com/t/oauth2/authorize"))
+        XCTAssertEqual(titles(), ["Sign in manually instead"])
+        let edge = try rightEdge()
+
+        _ = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+        XCTAssertEqual(titles(), ["Sign in manually instead", "Back to sign-in"])
+        let links = visibleTitlebarLinks(window).map { $0.convert($0.bounds, to: nil) }
+        XCTAssertLessThan(try XCTUnwrap(links.last).maxX, try XCTUnwrap(links.first).minX, "side by side")
+
+        decide(auth, login, makeMainFrameAction("https://claude.ai/sso-callback"))
+        XCTAssertEqual(titles(), ["Back to sign-in"])
+        XCTAssertEqual(try rightEdge(), edge, accuracy: 1)
+
+        auth.popupBackTapped()
+        XCTAssertEqual(titles(), [])
+    }
+
+    @MainActor
+    func testBackLink_showsOnlyWhileAPopupIsOpen() throws {
+        let ends: [(name: String, end: @MainActor (AuthManager, WKWebView) -> Void)] = [
+            ("the link", { auth, _ in auth.popupBackTapped() }),
+            ("the popup closing itself", { $0.webViewDidClose($1) }),
+            ("a blocked page", { self.decide($0, $1, self.makeMainFrameAction("https://acme.okta.com/app/sso")) }),
+            ("a page that cannot load", { self.failLoad($0, $1, NSURLErrorNotConnectedToInternet) })
+        ]
+        for (name, end) in ends {
+            let auth = makeAuthManager()
+            let login = makeLoginWebView()
+            auth.loginWebView = login
+            let window = makeTitledWindow(auth)
+            XCTAssertEqual(visibleTitlebarLinks(window), [], "no popup yet")
+
+            let popup = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+            XCTAssertEqual(visibleTitlebarLinks(window).map(\.title), ["Back to sign-in"], name)
+
+            end(auth, popup)
+            XCTAssertEqual(visibleTitlebarLinks(window), [], name)
+            XCTAssertNil(popup.superview, name)
+        }
+    }
+
+    @MainActor
+    func testBackLinkTapped_closesThePopupAndResetsTheTitle_andKeepsThePageUnderIt() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        auth.loginWindowController = NSWindowController(window: window)
+        let back = AuthManager.makePopupBackLinkAccessory(target: auth)
+        let popup = try XCTUnwrap(openWindow(auth, from: login, "https://accounts.google.com/o/oauth2", .other))
+        window.title = "Sign in to Claude: accounts.google.com"
+
+        let button = try XCTUnwrap(back.view.subviews.compactMap { $0 as? NSButton }.first)
+        XCTAssertEqual(button.title, "Back to sign-in")
+        button.performClick(nil)
+
+        XCTAssertNil(auth.popupWebView)
+        XCTAssertNil(popup.superview)
+        // Or a late failure of the closed popup would put the error card over the form.
+        XCTAssertNil(popup.navigationDelegate)
+        XCTAssertNil(popup.uiDelegate)
+        XCTAssertEqual(window.title, "Sign in to Claude")
+        XCTAssertTrue(auth.loginWebView === login)
+        XCTAssertEqual(login.loads, [], "the page keeps the code or address already typed")
+        XCTAssertEqual(auth.loginState, .idle)
+    }
+
+    // MARK: - The 10-minute timeout
+
+    /// The email step and the code step are one page, so no load reports that the user moved on.
+    @MainActor
+    func testLoginTimeout_startsAgainWhenTheWindowLosesOrGainsFocus() async throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let window: NSWindowDelegate = auth
+        auth.webView(login, didFinish: nil)
+        var deadline = try XCTUnwrap(auth.loginTimeoutDeadline)
+        var timeout = try XCTUnwrap(auth.loginTimeoutTask)
+        XCTAssertEqual(deadline.timeIntervalSinceNow, 600, accuracy: 5)
+
+        for (name, change) in [("left for the email", { window.windowDidResignKey?(Notification(name: NSWindow.didResignKeyNotification)) }),
+                               ("came back with the code", { window.windowDidBecomeKey?(Notification(name: NSWindow.didBecomeKeyNotification)) })] {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            change()
+            let moved = try XCTUnwrap(auth.loginTimeoutDeadline)
+            XCTAssertGreaterThan(moved, deadline, name)
+            XCTAssertEqual(moved.timeIntervalSinceNow, 600, accuracy: 5, name)
+            deadline = moved
+            let restarted = try XCTUnwrap(auth.loginTimeoutTask)
+            XCTAssertTrue(timeout.isCancelled, "\(name): the earlier one no longer closes the window")
+            XCTAssertFalse(restarted.isCancelled, name)
+            timeout = restarted
+        }
+    }
+
+    @MainActor
+    func testLoginTimeout_focusNeverStartsOneThatIsNotRunning() async {
+        mockSession.responseData = orgList("org-new")
+        let auth = makeAuthManager()
+        let window: NSWindowDelegate = auth
+        func changeFocus() {
+            window.windowDidResignKey?(Notification(name: NSWindow.didResignKeyNotification))
+            window.windowDidBecomeKey?(Notification(name: NSWindow.didBecomeKeyNotification))
+        }
+        changeFocus()
+        XCTAssertNil(auth.loginTimeoutDeadline, "none was started")
+
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        auth.webView(login, didFinish: nil)
+        let timeout = auth.loginTimeoutTask
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+        await login.configuration.websiteDataStore.httpCookieStore.setCookie(makeCookie(value: "sk-new"))
+        let finished = await waitUntil(timeout: 20) { auth.loginWebView == nil }
+        XCTAssertTrue(finished, "setup: \(auth.loginState)")
+        XCTAssertNil(auth.loginTimeoutDeadline, "the sign-in is finished")
+        XCTAssertEqual(timeout?.isCancelled, true)
+        // A closing window loses focus after its teardown.
+        changeFocus()
+        XCTAssertNil(auth.loginTimeoutDeadline, "a cancelled timeout stays cancelled")
+    }
+
+    // MARK: - What the sign-in window writes down
+
+    /// The user turns logging on to report a sign-in that is stuck, and the cookies no longer change.
+    @MainActor
+    func testCookieNames_areWrittenOnceWhenLoggingIsTurnedOnDuringASignIn() async {
+        let auth = makeAuthManager()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let login = LoadRecordingWebView(frame: .zero, configuration: config)
+        await config.websiteDataStore.httpCookieStore.setCookie(makeCookie(name: "activitySessionId", value: "a"))
+        auth.loginWebView = login
+        // Another web view closing reads the cookies the way the timer does.
+        func readCookies() async {
+            for _ in 0..<3 {
+                auth.webViewDidClose(WKWebView(frame: .zero, configuration: WKWebViewConfiguration()))
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        auth.diagnostics = DiagnosticsLogger(directoryOverride: FileManager.default.temporaryDirectory, enabledOverride: false)
+        await readCookies()
+
+        let on = makeDiagnostics()
+        auth.diagnostics = on
+        await readCookies()
+
+        let written = records(kind: "cookie-store-poll", from: on)
+        XCTAssertEqual(written.map { $0["names"] as? [[String: String]] }, [[["name": "activitySessionId", "domain": "claude.ai"]]])
+    }
+
+    /// The host can be the user's employer.
+    @MainActor
+    func testBlockedPopup_hostIsInTheDiagnosticsFileAndNotInTheSystemLog() throws {
+        let host = "idp-\(UUID().uuidString.prefix(8).lowercased()).example"
+        let start = Date()
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let diagnostics = makeDiagnostics()
+        auth.diagnostics = diagnostics
+
+        XCTAssertNil(openWindow(auth, from: login, "https://\(host)/sso?code=x", .other))
+
+        XCTAssertEqual(records(kind: "nav-decision", from: diagnostics).map { $0["host"] as? String }, [host])
+        let lines = try readableSystemLog(since: start)
+        XCTAssertTrue(lines.contains("Blocked popup to disallowed URL (scheme https)"), "\(lines)")
+        XCTAssertFalse(lines.contains { $0.contains(host) }, "\(lines)")
+    }
+
     // MARK: - LoginState equality
 
     func testLoginStateEquality() {
@@ -4275,4 +6221,105 @@ final class FakeNavigationAction: WKNavigationAction {
     override var targetFrame: WKFrameInfo? { fakeTargetFrame }
     override var sourceFrame: WKFrameInfo { fakeSourceFrame }
     override var navigationType: WKNavigationType { fakeNavigationType }
+}
+
+/// Records what the sign-in window was asked to load and loads nothing, so no test reaches claude.ai.
+/// Records the clicks and scrolling that reach the page as well.
+final class LoadRecordingWebView: WKWebView {
+    private(set) var loads: [URLRequest] = []
+    private(set) var mouseEvents: [NSEvent.EventType] = []
+
+    override func load(_ request: URLRequest) -> WKNavigation? {
+        loads.append(request)
+        return nil
+    }
+
+    override func mouseDown(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func mouseDragged(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func mouseUp(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func rightMouseDown(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func rightMouseDragged(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func rightMouseUp(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func otherMouseDown(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func otherMouseDragged(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func otherMouseUp(with event: NSEvent) { mouseEvents.append(event.type) }
+    override func scrollWheel(with event: NSEvent) { mouseEvents.append(event.type) }
+}
+
+/// Stands between a real page and the manager under test. It asks the manager everything WebKit asks,
+/// then lets only about:blank load, so a test page never reaches the network.
+@MainActor
+private final class OfflineRelay: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private let auth: AuthManager
+    private(set) var finished = false
+    /// Addresses the manager let the page itself move to.
+    private(set) var steps: [String] = []
+
+    init(auth: AuthManager) { self.auth = auth }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished = true }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        auth.webView(webView, decidePolicyFor: action) { policy in
+            guard let url = action.request.url, url.scheme != "about", action.targetFrame != nil else {
+                return decisionHandler(policy)
+            }
+            if policy == .allow { self.steps.append(url.absoluteString) }
+            decisionHandler(.cancel)
+        }
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        let popup = auth.webView(webView, createWebViewWith: configuration, for: action, windowFeatures: windowFeatures)
+        return action.request.url?.scheme == "about" ? popup : nil
+    }
+}
+
+/// Stands in for claude.ai when it matters WHOSE session a request carries. Each answer is decided by
+/// the session key the request goes out with: its own `Cookie` header when it ignores the shared jar,
+/// the jar's key otherwise, which is how URLSession builds the header. Session `sk-X` belongs to
+/// `x@test.com` in organization `org-X`. Requests can be held by path and key, then released.
+private final class SessionKeyedServer: HTTPDataFetching, @unchecked Sendable {
+    private let jarKey: () -> String?
+    private let lock = NSLock()
+    private var holds: [(path: String, key: String)] = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(jarKey: @escaping () -> String?) { self.jarKey = jarKey }
+
+    var parked: Int { lock.withLock { waiting.count } }
+
+    func hold(path: String, key: String) { lock.withLock { holds.append((path, key)) } }
+
+    func releaseAll() {
+        let released = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            defer { waiting = []; holds = [] }
+            return waiting
+        }
+        released.forEach { $0.resume() }
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = request.url!
+        let key: String
+        if request.httpShouldHandleCookies {
+            key = await MainActor.run { jarKey() } ?? ""
+        } else {
+            key = (request.value(forHTTPHeaderField: "Cookie") ?? "").components(separatedBy: "; ")
+                .first { $0.hasPrefix("sessionKey=") }.map { String($0.dropFirst("sessionKey=".count)) } ?? ""
+        }
+        if lock.withLock({ holds.contains { $0.path == url.path && $0.key == key } }) {
+            await withCheckedContinuation { continuation in lock.withLock { waiting.append(continuation) } }
+        }
+        let person = key.replacingOccurrences(of: "sk-", with: "")
+        let body: String
+        switch url.path {
+        case "/api/organizations": body = "[{\"uuid\":\"org-\(person)\",\"name\":\"Org \(person)\"}]"
+        case "/api/account": body = "{\"email_address\":\"\(person.lowercased())@test.com\"}"
+        default: body = "{}"
+        }
+        return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: person.isEmpty ? 403 : 200, httpVersion: nil, headerFields: nil)!)
+    }
 }

@@ -47,6 +47,16 @@ final class ModelsCardTests: XCTestCase {
         XCTAssertNotEqual(data.weeklyRemaining, 100)  // not a fabricated full bar (KTD6)
     }
 
+    func testModelBars_noWeeklyValue_leavesAllModelsOut() throws {
+        let json = """
+        { "limits": [
+            { "kind": "session", "percent": 25 },
+            { "kind": "weekly_scoped", "percent": 97, "scope": { "model": { "display_name": "Sonnet" } } }
+        ] }
+        """
+        XCTAssertEqual(UsagePopoverView.modelBars(for: try usage(from: json)).map(\.name), ["Sonnet"])
+    }
+
     // Two scoped limits sharing display_name "Sonnet" must key on their distinct model ids,
     // not the shared display name, so the ForEach keys stay unique. Exercises the modelId-first
     // `ModelUsage.id` defense (id = modelId ?? displayName), which the id:null fixtures above do not.

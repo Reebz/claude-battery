@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import ClaudeBattery
 
@@ -254,6 +255,23 @@ final class UsageDataTests: XCTestCase {
         XCTAssertNil(PlanRatio.forTier(nil), "no stored tier must not map to a ratio")
     }
 
+    /// Free and Pro share a tier string, and a Team seat can carry the Max 5x one, so the capabilities
+    /// decide. The rows are the ones claude.ai's organizations list was seen to return in November 2026.
+    func testPlanRatio_capabilitiesDecideWhereTheTierStringIsShared() {
+        func ratio(_ tier: String, _ capabilities: [String]?) -> Double? {
+            PlanRatio.resolve(measured: nil, tier: tier, capabilities: capabilities)
+        }
+        XCTAssertEqual(ratio("default_claude_ai", ["chat", "claude_pro"]), PlanRatio.pro)
+        XCTAssertNil(ratio("default_claude_ai", ["chat"]), "Free has no published ratio")
+        XCTAssertNil(ratio("default_claude_ai", nil), "Free or Pro, and nothing says which")
+        XCTAssertEqual(ratio("default_claude_max_5x", ["chat", "claude_max"]), PlanRatio.max5x)
+        XCTAssertEqual(ratio("default_claude_max_20x", ["chat", "claude_max"]), PlanRatio.max20x)
+        XCTAssertNil(ratio("default_claude_max_5x", ["chat", "raven"]), "a Team seat is not a Max 5x plan")
+        XCTAssertNil(ratio("default_raven", ["chat", "raven"]))
+        XCTAssertEqual(PlanRatio.resolve(measured: 0.09, tier: "default_claude_max_5x", capabilities: ["chat", "raven"]), 0.09,
+                       "a Team account still converts with what it measured itself")
+    }
+
     // MARK: - Which of the two ratios the dial gets (R5, D3)
 
     func testResolve_measurementWinsWhenItAgreesWithTheTable() {
@@ -399,9 +417,8 @@ final class UsageDataTests: XCTestCase {
     func testGauge_weeklyExhausted_readsZeroWithNoRatioEither() {
         // "On any ratio" includes having none. Zero is the one weekly value that needs no plan to
         // convert, so it is answered rather than deferred to R3/D4's fallback. Without this the
-        // dial read a full 100, in green, captioned "On Track", beside a Weekly card at 0% - the
-        // state EVERY account carried over from v1.60 is in, since `AccountStore.updatePlan` runs
-        // only on the sign-in and re-auth routes and a blocked user can never spend enough for the
+        // dial read a full 100, in green, captioned "On Track", beside a Weekly card at 0% - on
+        // every plan the table does not know, since a blocked user can never spend enough for the
         // measurement to reach its bar.
         let usage = makeUsage(session: 100, weekly: 0)
         XCTAssertNil(usage.planRatio, "precondition: nothing is known about this account's plan")
@@ -658,6 +675,26 @@ final class UsageServicePollTests: XCTestCase {
         accountStore = nil
         suiteName = nil
         super.tearDown()
+    }
+
+    // MARK: - The low-usage alert says which account it is about
+
+    @MainActor
+    func testLowUsageTitle_namesTheOrganizationOnlyWhenTwoEntriesShareAnEmail() {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        let work = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", organizationName: "Acme")
+        let home = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-b", organizationName: "Home")
+
+        XCTAssertTrue(accountStore.addAccount(work))
+        XCTAssertEqual(service.lowUsageTitle(for: work), "Claude Usage Low \u{2014} me@x.com")
+
+        XCTAssertTrue(accountStore.addAccount(home))
+        XCTAssertEqual(service.lowUsageTitle(for: work), "Claude Usage Low \u{2014} me@x.com (Acme)")
+        XCTAssertEqual(service.lowUsageTitle(for: home), "Claude Usage Low \u{2014} me@x.com (Home)")
+
+        accountStore.updateNickname(work.id, "Work")
+        let renamed = accountStore.accounts.first { $0.id == work.id }
+        XCTAssertEqual(renamed.map(service.lowUsageTitle), "Claude Usage Low \u{2014} Work")
     }
 
     // MARK: - Happy path: 200 with full JSON
@@ -981,11 +1018,175 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertNil(UsagePollError.from(statusCode: 429, body: Data()))
     }
 
+    func testIsCloudflareBlock_onlyA403WithTheChallengeHeaderOrAnHTMLPage() {
+        func isBlock(_ status: Int, _ headers: [String: String]) -> Bool {
+            UsageService.isCloudflareBlock(HTTPURLResponse(url: URL(string: "https://claude.ai")!, statusCode: status,
+                                                           httpVersion: "HTTP/1.1", headerFields: headers)!)
+        }
+        XCTAssertTrue(isBlock(403, ["CF-Mitigated": "Challenge"]))
+        XCTAssertTrue(isBlock(403, ["Content-Type": "text/html; charset=UTF-8"]))
+        XCTAssertFalse(isBlock(403, ["Content-Type": "application/json"]))
+        XCTAssertFalse(isBlock(403, ["Content-Type": "application/json", "cf-mitigated": "other"]))
+        XCTAssertFalse(isBlock(401, ["Content-Type": "text/html"]), "a refused session, whatever its body looks like")
+        XCTAssertFalse(isBlock(200, ["cf-mitigated": "challenge"]))
+    }
+
     func testIsRegionUnavailable_onlyMatchesTheRegionCode() {
         XCTAssertTrue(UsagePollError.isRegionUnavailable(regionUnavailableBody))
         XCTAssertFalse(UsagePollError.isRegionUnavailable(Data(#"{"type":"error","error":{"type":"permission_error","message":"Invalid authorization","details":{"error_code":"account_session_invalid"}}}"#.utf8)))
         XCTAssertFalse(UsagePollError.isRegionUnavailable(Data("<!DOCTYPE html><title>Just a moment...</title>".utf8)))
         XCTAssertFalse(UsagePollError.isRegionUnavailable(Data()))
+    }
+
+    // MARK: - Every refusal has its own reason
+
+    private static let expiredBody = Data(#"{"type":"error","error":{"type":"permission_error","message":"Invalid authorization","details":{"error_code":"account_session_invalid"}}}"#.utf8)
+    private static let apiOrganizationBody = Data(#"{"type":"error","error":{"type":"permission_error","message":"Invalid authorization for organization"}}"#.utf8)
+    private static let notFoundBody = Data(#"{"type":"error","error":{"type":"not_found_error","message":"Not found"}}"#.utf8)
+    private static let challengePage = Data("<!DOCTYPE html><title>Just a moment...</title>".utf8)
+
+    private func answerUsage(_ status: Int, _ body: Data = Data(), headers: [String: String]? = nil) {
+        mockSession.responseStatusCode = status
+        mockSession.responseData = body
+        mockSession.responseHeaders = headers
+    }
+
+    func testPollError_fromEveryRefusal() {
+        let plan = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org", capabilities: ["claude_max", "chat"])
+        let api = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org", capabilities: ["api"])
+        func reason(_ status: Int, _ body: Data, cloudflare: Bool = false, of account: Account? = nil) -> UsagePollError? {
+            UsagePollError.from(statusCode: status, body: body, isCloudflareBlock: cloudflare, usageOf: account)
+        }
+        XCTAssertEqual(reason(403, Self.challengePage, cloudflare: true, of: api), .connectionBlocked)
+        XCTAssertEqual(reason(403, regionUnavailableBody, of: api), .regionUnavailable)
+        XCTAssertEqual(reason(403, Self.apiOrganizationBody, of: api), .noPlanUsage)
+        XCTAssertEqual(reason(403, Self.apiOrganizationBody, of: plan), .sessionExpired)
+        XCTAssertEqual(reason(401, Data(), of: api), .sessionExpired, "a 401 is always about the session")
+        XCTAssertEqual(reason(404, Self.notFoundBody, of: plan), .organizationNotVisible)
+        XCTAssertNil(reason(404, Self.challengePage, of: plan), "only claude.ai's own answer says that")
+        XCTAssertNil(reason(404, Self.notFoundBody), "no organization was asked about")
+        XCTAssertNil(reason(500, Self.notFoundBody, of: api))
+    }
+
+    /// None of these is about the session, so the last reading stays up and polling carries on.
+    @MainActor
+    func testScheduledPoll_refusedForAnotherReasonThanTheSession_keepsTheReadingAndBacksOff() async throws {
+        let refusals: [(name: String, reason: UsagePollError, body: Data, headers: [String: String]?, capabilities: [String])] = [
+            ("challenge header", .connectionBlocked, Data(), ["cf-mitigated": "challenge"], ["chat"]),
+            ("HTML body", .connectionBlocked, Self.challengePage, ["Content-Type": "text/html; charset=UTF-8"], ["chat"]),
+            ("region", .regionUnavailable, regionUnavailableBody, nil, ["chat"]),
+            ("API organization", .noPlanUsage, Self.apiOrganizationBody, nil, ["customer_terms:standard", "api"]),
+        ]
+        for (name, reason, body, headers, capabilities) in refusals {
+            accountStore.updatePlan(testAccount.id, rateLimitTier: nil, capabilities: capabilities)
+            answerUsage(200)
+            let (service, scheduled) = try await serviceWithAScheduledPoll()
+            defer { service.stopPolling() }
+
+            answerUsage(403, body, headers: headers)
+            scheduled.fire()
+            let rearmed = await waitUntil { service.consecutiveFailures == 1 && service.timer !== scheduled }
+            XCTAssertTrue(rearmed)
+
+            XCTAssertEqual(service.pollError, reason, name)
+            XCTAssertNotNil(service.latestUsage, "\(name): the last reading stays up")
+            XCTAssertNotNil(service.timer, "\(name): the next poll is scheduled")
+            await service.pollUsage()
+            await service.pollUsage()
+            XCTAssertEqual(service.pollInterval, 300, "\(name): and it backs off")
+
+            answerUsage(200, fixtureData("usage_full"))
+            service.retryIfFailing()
+            let recovered = await waitUntil { service.pollError == nil && service.consecutiveFailures == 0 }
+            XCTAssertTrue(recovered, "\(name): Retry Now asks again")
+        }
+    }
+
+    @MainActor
+    func testScheduledPoll_organizationNotVisible_clearsTheReadingAndKeepsPolling() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+
+        answerUsage(404, Self.notFoundBody)
+        scheduled.fire()
+        let rearmed = await waitUntil { service.consecutiveFailures == 1 && service.timer !== scheduled }
+        XCTAssertTrue(rearmed)
+
+        XCTAssertEqual(service.pollError, .organizationNotVisible)
+        XCTAssertNil(service.latestUsage, "numbers of an organization this sign-in has left")
+        XCTAssertNotNil(service.timer, "polling carries on, in case the user is let back in")
+    }
+
+    @MainActor
+    func testPoll404_thatIsNotAboutTheOrganization_isAnOrdinaryFailure() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        // The credits path answers 404 for an organization that has no balance.
+        mockSession.urlOverrides["/prepaid/credits"] = (Self.notFoundBody, 404)
+        answerUsage(200, fixtureData("usage_full"))
+        await service.pollUsage()
+        XCTAssertNil(service.pollError)
+        XCTAssertNotNil(service.latestUsage)
+
+        answerUsage(404, Data("<html>404</html>".utf8))
+        await service.pollUsage()
+        XCTAssertNil(service.pollError)
+        XCTAssertEqual(service.consecutiveFailures, 1)
+        XCTAssertNotNil(service.latestUsage)
+    }
+
+    @MainActor
+    func testPoll403JSON_withNoKnownCode_expiresTheSession() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: nil, capabilities: ["claude_max", "chat"])
+        for body in [Self.expiredBody, Self.apiOrganizationBody, Data("{}".utf8)] {
+            let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+            answerUsage(200, fixtureData("usage_full"))
+            await service.pollUsage()
+            answerUsage(403, body, headers: ["Content-Type": "application/json"])
+            await service.pollUsage()
+            XCTAssertEqual(service.pollError, .sessionExpired)
+            XCTAssertNil(service.latestUsage)
+        }
+    }
+
+    /// Claude sends the region block and the Cloudflare check before it looks at the session.
+    @MainActor
+    func testSessionExpired_staysThroughARegionBlockAndACloudflareCheck() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answerUsage(403, Self.expiredBody)
+        await service.pollUsage()
+        XCTAssertEqual(service.pollError, .sessionExpired)
+
+        answerUsage(403, regionUnavailableBody)
+        await service.pollUsage()
+        XCTAssertEqual(service.pollError, .sessionExpired)
+
+        answerUsage(403, Self.challengePage, headers: ["cf-mitigated": "challenge"])
+        await service.pollUsage()
+        XCTAssertEqual(service.pollError, .sessionExpired)
+    }
+
+    /// No reason but an expired session outlives the next answer.
+    @MainActor
+    func testPollError_isReplacedByTheNextAnswer() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: nil, capabilities: ["api"])
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        let answers: [(status: Int, body: Data, headers: [String: String]?, reason: UsagePollError?)] = [
+            (403, Data(), ["cf-mitigated": "challenge"], .connectionBlocked),
+            (500, Data(), nil, nil),
+            (403, Self.apiOrganizationBody, nil, .noPlanUsage),
+            (403, regionUnavailableBody, nil, .regionUnavailable),
+            (404, Self.notFoundBody, nil, .organizationNotVisible),
+            (403, Data(), ["cf-mitigated": "challenge"], .connectionBlocked),
+            (200, fixtureData("usage_full"), nil, nil),
+            (404, Self.notFoundBody, nil, .organizationNotVisible),
+            (500, Data(), nil, nil),
+            (401, Data(), nil, .sessionExpired),
+        ]
+        for (index, answer) in answers.enumerated() {
+            answerUsage(answer.status, answer.body, headers: answer.headers)
+            await service.pollUsage()
+            XCTAssertEqual(service.pollError, answer.reason, "answer \(index)")
+        }
     }
 
     // MARK: - 500 server error
@@ -1162,6 +1363,89 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertNotNil(service.latestUsage)
         XCTAssertNil(service.latestUsage?.usageCredits?.balance,
                      "Credits balance should be nil when credits response is malformed")
+    }
+
+    /// A credits request that got no usable answer says nothing about the balance.
+    @MainActor
+    func testCreditsRequestFails_keepsTheLastBalance() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answer(usage: fixtureData("usage_full"), credits: (Self.twentyFiveDollars, 200))
+        await service.pollUsage()
+        XCTAssertEqual(service.latestUsage?.usageCredits?.balance?.major, 25)
+
+        for (body, status) in [("", 500), ("", 401), ("not json", 200)] {
+            answer(usage: usageResponse(session: 90, weekly: 40), credits: (body, status))
+            await service.pollUsage()
+            XCTAssertEqual(service.latestUsage?.sessionRemaining, 90, "precondition: the reading is the new one")
+            XCTAssertEqual(service.latestUsage?.usageCredits?.balance?.major, 25, "blanked by \(status) \(body)")
+            XCTAssertEqual(service.consecutiveFailures, 0)
+        }
+    }
+
+    @MainActor
+    func testCreditsBalanceSpent_hidesTheRow() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answer(usage: fixtureData("usage_full"), credits: (Self.twentyFiveDollars, 200))
+        await service.pollUsage()
+        XCTAssertNotNil(service.latestUsage?.usageCredits)
+
+        answer(usage: fixtureData("usage_full"), credits: (#"{"amount":0,"currency":"USD"}"#, 200))
+        await service.pollUsage()
+        XCTAssertNil(service.latestUsage?.usageCredits, "an answered zero is news, unlike a failed request")
+    }
+
+    @MainActor
+    func testCreditsBalance_isNotCarriedToAnotherAccountOrPastARefusalThatDropsTheReading() async {
+        let ends: [(String, (UsageService) async -> Void)] = [
+            ("account switch", { service in
+                service.switchAccount()
+                service.stopPolling()
+            }),
+            ("expired session", { [mockSession] service in
+                mockSession?.urlOverrides["/usage"] = (Data(), 401)
+                await service.pollUsage()
+            }),
+            ("organization no longer visible", { [mockSession] service in
+                mockSession?.urlOverrides["/usage"] = (Self.notFoundBody, 404)
+                await service.pollUsage()
+            }),
+        ]
+        for (name, end) in ends {
+            let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+            answer(usage: fixtureData("usage_full"), credits: (Self.twentyFiveDollars, 200))
+            await service.pollUsage()
+            XCTAssertEqual(service.latestUsage?.usageCredits?.balance?.major, 25, name)
+
+            await end(service)
+            XCTAssertNil(service.latestUsage, name)
+
+            answer(usage: fixtureData("usage_full"), credits: ("", 500))
+            await service.pollUsage()
+            XCTAssertNotNil(service.latestUsage, name)
+            XCTAssertNil(service.latestUsage?.usageCredits, "the old balance outlived the \(name)")
+        }
+    }
+
+    @MainActor
+    func testCreditsAnswerThatArrivesAfterAnAccountSwitch_isNotShownOnTheOtherAccount() async {
+        let other = Account(email: "other@example.com", sessionKey: "sk-ant-other-key", organizationId: "org-other-456")
+        XCTAssertTrue(accountStore.addAccount(other))
+        answer(usage: fixtureData("usage_full"), credits: (Self.twentyFiveDollars, 200))
+        holdRequests(to: "org-test-123/prepaid/credits")
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        defer { service.stopPolling() }
+        service.startPolling()
+        let asked = await waitUntil { heldRequests.count == 1 }
+        XCTAssertTrue(asked)
+
+        accountStore.switchTo(other.id)
+        service.switchAccount()
+        mockSession.beforeAnswer = { [mockSession] _ in mockSession?.urlOverrides["/prepaid/credits"] = (Data(), 500) }
+        releaseRequests()
+        let polled = await waitUntil { requestCount("org-other-456/prepaid/credits") == 1 && !service.isPolling }
+        XCTAssertTrue(polled)
+        XCTAssertNotNil(service.latestUsage)
+        XCTAssertNil(service.latestUsage?.usageCredits, "the first account's balance")
     }
 
     // MARK: - Auth failure clears latestUsage
@@ -1361,6 +1645,170 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertTrue(fetched,
                       "a repaired active account fetches again without the user switching accounts by hand")
         XCTAssertNotEqual(service.pollError, .sessionExpired)
+    }
+
+    // MARK: - The scheduled poll, and what else may poll during a sign-in
+
+    /// A service whose first poll succeeded, so the next one is scheduled. A test fires that timer
+    /// instead of waiting two minutes for it.
+    @MainActor
+    private func serviceWithAScheduledPoll() async throws -> (service: UsageService, scheduled: Timer) {
+        mockSession.responseData = fixtureData("usage_full")
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        service.onAuthFailure = { [weak service] in service?.stopPolling() }  // the app's wiring
+        service.startPolling()
+        let polled = await waitUntil { service.latestUsage != nil }
+        XCTAssertTrue(polled, "precondition: the first poll succeeded")
+        return (service, try XCTUnwrap(service.timer))
+    }
+
+    @MainActor
+    func testScheduledPoll_schedulesTheNextOneUntilTheSessionExpires() async throws {
+        let (service, first) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+
+        first.fire()
+        let rearmed = await waitUntil { service.timer !== first }
+        XCTAssertTrue(rearmed, "an ordinary poll schedules the next one")
+        let second = try XCTUnwrap(service.timer)
+
+        mockSession.responseStatusCode = 401
+        second.fire()
+        let expired = await waitUntil { service.pollError == .sessionExpired }
+        XCTAssertTrue(expired)
+
+        let rearmedAgain = await waitUntil(timeout: 0.5) { service.timer != nil }
+        XCTAssertFalse(rearmedAgain, "polling stopped with the session, so the poll that found it out must not schedule another")
+    }
+
+    @MainActor
+    func testScheduledPoll_interruptedByASignIn_doesNotRearmDuringThePause() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+        var answered = false
+        mockSession.beforeAnswer = { _ in
+            service.suspendPolling()
+            answered = true
+        }
+
+        scheduled.fire()
+        let interrupted = await waitUntil { answered }
+        XCTAssertTrue(interrupted, "the sign-in began while the scheduled poll was out")
+
+        let rearmed = await waitUntil(timeout: 0.5) { service.timer != nil }
+        XCTAssertFalse(rearmed, "a timer armed now would poll inside the pause")
+    }
+
+    /// A poll is up to three requests, so on a bad network it can outlast the two minutes to the next one.
+    @MainActor
+    func testScheduledPoll_dueWhileAPollIsStillOut_leavesThatPollForASwitchToCancel() async throws {
+        let other = Account(email: "other@example.com", sessionKey: "sk-ant-other-key", organizationId: "org-other-456")
+        XCTAssertTrue(accountStore.addAccount(other))
+        answer(usage: usageResponse(session: 11, weekly: 40))
+        holdRequests(to: "/api/organizations")
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        defer { service.stopPolling() }
+        service.startPolling()
+        let asked = await waitUntil { heldRequests.count == 1 }
+        XCTAssertTrue(asked)
+
+        let due = try XCTUnwrap(service.timer)
+        due.fire()
+        let rearmed = await waitUntil { service.timer !== due }
+        XCTAssertTrue(rearmed, "the next poll is still scheduled")
+
+        accountStore.switchTo(other.id)
+        service.switchAccount()
+        var shown: [Double] = []
+        let cancellable = service.$latestUsage.sink { if let reading = $0 { shown.append(reading.sessionRemaining) } }
+        defer { cancellable.cancel() }
+        mockSession.beforeAnswer = nil
+        answer(usage: usageResponse(session: 90, weekly: 40))
+        releaseRequests()
+        let polled = await waitUntil { requestCount("org-other-456/usage") == 1 && !service.isPolling }
+        XCTAssertTrue(polled, "the other account was not asked for")
+        XCTAssertEqual(Set(shown), [90], "the first account's numbers came up under the other one")
+    }
+
+    @MainActor
+    func testScheduledPoll_overtakenByAPauseOrAStop_neitherPollsNorRearms() async throws {
+        let interruptions: [(String, (UsageService) -> Void)] = [
+            ("pause", { $0.suspendPolling() }),
+            ("stop", { $0.stopPolling() }),
+        ]
+        for (name, interrupt) in interruptions {
+            let (service, scheduled) = try await serviceWithAScheduledPoll()
+            defer { service.stopPolling() }
+            let before = usageRequestCount()
+
+            // The timer only queues its poll, so the interruption lands before that poll has started.
+            scheduled.fire()
+            interrupt(service)
+
+            let polled = await waitUntil(timeout: 0.3) { usageRequestCount() > before }
+            XCTAssertFalse(polled, "\(name): the queued poll went out anyway")
+            XCTAssertNil(service.timer, "\(name): the queued poll scheduled another")
+        }
+    }
+
+    @MainActor
+    func testScheduledPoll_overtakenByAWake_staysStoppedWhenTheSessionExpired() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+        mockSession.responseStatusCode = 401
+
+        // An overdue timer and the wake arrive together when the Mac has been asleep.
+        scheduled.fire()
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        let expired = await waitUntil { service.pollError == .sessionExpired }
+        XCTAssertTrue(expired)
+
+        let rearmed = await waitUntil(timeout: 0.5) { service.timer != nil }
+        XCTAssertFalse(rearmed, "the poll that found the session expired must be the one that stopPolling cancels")
+    }
+
+    @MainActor
+    func testWake_afterTheSessionExpired_staysStopped() async throws {
+        let (service, scheduled) = try await serviceWithAScheduledPoll()
+        defer { service.stopPolling() }
+        mockSession.responseStatusCode = 401
+        scheduled.fire()
+        let expired = await waitUntil { service.pollError == .sessionExpired }
+        XCTAssertTrue(expired)
+        let before = usageRequestCount()
+
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+        XCTAssertNil(service.timer, "a wake must not re-arm an expired session")
+        let polled = await waitUntil(timeout: 0.3) { usageRequestCount() > before }
+        XCTAssertFalse(polled, "an expired session must not be polled again")
+    }
+
+    @MainActor
+    func testPopoverOrWake_duringASignIn_pollsOnlyOnTheResume() async {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        defer { service.stopPolling() }
+        mockSession.responseStatusCode = 500
+        let triggers: [(String, () -> Void)] = [
+            ("popover", { service.retryIfFailing() }),
+            ("wake", { NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil) }),
+        ]
+        for (name, trigger) in triggers {
+            service.stopPolling()
+            await service.pollUsage()
+            XCTAssertGreaterThan(service.consecutiveFailures, 0, "\(name): the popover only retries failing polls")
+            let before = usageRequestCount()
+
+            service.suspendPolling()
+            trigger()
+            let polled = await waitUntil(timeout: 0.3) { usageRequestCount() > before }
+            XCTAssertFalse(polled, "\(name): the shared jar holds the signing-in person's cookies")
+
+            // Nothing was running when the sign-in began, so only the recorded retry can poll here.
+            service.resumePolling()
+            let resumed = await waitUntil { usageRequestCount() > before }
+            XCTAssertTrue(resumed, "\(name): the retry runs once the jar is the active account's again")
+        }
     }
 
     // MARK: - The active account's plan reaching the dial (R1, R3)
@@ -1718,7 +2166,370 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertEqual(measurement.weeklyPointsConsumed, 0, "and neither half of that interval counts")
     }
 
+    // MARK: - The plan is asked for between sign-ins
+
+    /// Two requests follow the reading, and each can take a minute.
+    @MainActor
+    func testReading_isShownWhileThePlanCheckAndThenTheCreditsRequestAreOut() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max", "chat"])
+        answer(usage: usageResponse(session: 100, weekly: 8), organizations: organizations(tier: "default_claude_max_20x"),
+               credits: (Self.twentyFiveDollars, 200))
+        holdRequests(to: "/api/organizations", "/prepaid/credits")
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        let poll = Task { await service.pollUsage() }
+
+        let askedForThePlan = await waitUntil { requestCount("/api/organizations") == 1 && heldRequests.count == 1 }
+        XCTAssertTrue(askedForThePlan)
+        XCTAssertEqual(service.latestUsage?.planRatio, PlanRatio.max5x, "the numbers are in hand, so they are shown")
+        XCTAssertNotNil(service.lastSuccessfulFetch)
+        XCTAssertEqual(requestCount("/prepaid/credits"), 0, "one request at a time, the plan first")
+
+        releaseRequests()
+        let askedForCredits = await waitUntil { requestCount("/prepaid/credits") == 1 && heldRequests.count == 1 }
+        XCTAssertTrue(askedForCredits)
+        XCTAssertEqual(service.latestUsage?.planRatio, PlanRatio.max20x, "the new plan is shown before the balance is known")
+        XCTAssertNil(service.latestUsage?.usageCredits)
+
+        mockSession.beforeAnswer = nil
+        releaseRequests()
+        await poll.value
+        XCTAssertEqual(service.latestUsage?.usageCredits?.balance?.major, 25)
+        XCTAssertEqual(service.latestUsage?.planRatio, PlanRatio.max20x)
+    }
+
+    @MainActor
+    func testPlanChangedOnClaude_isPickedUpByTheNextDueCheckWithoutASignIn() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max", "chat"])
+        accountStore.updateRatioMeasurement(testAccount.id, measurementFromAnotherWindow(session: 400, weekly: 32))
+        answer(usage: reporterUsageResponse(), organizations: organizations(tier: "default_claude_max_5x"))
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 1, "a launch asks")
+        XCTAssertEqual(service.latestUsage?.planRatio ?? -1, 0.08, accuracy: 0.0001, "precondition: the measured ratio")
+        XCTAssertEqual(storage.readAccounts().first?.billingType, "stripe_subscription", "the plan record in the log carries it")
+
+        answer(usage: reporterUsageResponse(), organizations: organizations(tier: "default_claude_max_20x"))
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 1, "not on every poll")
+        XCTAssertEqual(service.latestUsage?.planRatio ?? -1, 0.08, accuracy: 0.0001)
+
+        service.planCheckedAt[testAccount.id] = Date().addingTimeInterval(-6 * 3600 + 60)
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 1, "not before the six hours are up")
+
+        service.planCheckedAt[testAccount.id] = Date().addingTimeInterval(-6 * 3600)
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 2)
+        XCTAssertEqual(service.latestUsage?.planRatio, PlanRatio.max20x, "the new plan's ratio, not one measured on the old plan")
+        XCTAssertEqual(storage.readAccounts().first?.rateLimitTier, "default_claude_max_20x")
+    }
+
+    @MainActor
+    func testPlanCheckFails_isNoFailedPollAndWaitsForTheNextTime() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max", "chat"])
+        let answers: [(String, String, Int)] = [("server error", "", 500), ("refused", "{}", 401), ("Cloudflare", "<html>", 403),
+                                                ("not a list", "<html>", 200), ("not our organization", "[]", 200)]
+        for (name, body, status) in answers {
+            let before = requestCount("/api/organizations")
+            answer(usage: reporterUsageResponse(), organizations: body, organizationsStatus: status)
+            let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+            service.onAuthFailure = { XCTFail("\(name): the session is not what failed") }
+            await service.pollUsage()
+            await service.pollUsage()
+            XCTAssertEqual(requestCount("/api/organizations"), before + 1, "\(name): asked again before it was due")
+            XCTAssertEqual(service.consecutiveFailures, 0, name)
+            XCTAssertNil(service.pollError, name)
+            XCTAssertNotNil(service.latestUsage, name)
+            XCTAssertEqual(accountStore.activeAccount?.rateLimitTier, "default_claude_max_5x", name)
+        }
+    }
+
+    @MainActor
+    func testPlanCheckGetsNoAnswer_isNoFailedPollAndTheCreditsAreStillAskedFor() async {
+        answer(usage: reporterUsageResponse(), credits: (Self.twentyFiveDollars, 200))
+        mockSession.beforeAnswer = { [mockSession] request in
+            mockSession?.responseError = request.url?.path == "/api/organizations" ? URLError(.timedOut) : nil
+        }
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        await service.pollUsage()
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 1)
+        XCTAssertEqual(service.consecutiveFailures, 0)
+        XCTAssertEqual(service.latestUsage?.usageCredits?.balance?.major, 25)
+    }
+
+    @MainActor
+    func testPlanCheckCutOffByAnAccountSwitch_isSentAgainWhenTheAccountIsBack() async {
+        let other = Account(email: "other@example.com", sessionKey: "sk-ant-other-key", organizationId: "org-other-456")
+        XCTAssertTrue(accountStore.addAccount(other))
+        answer(usage: reporterUsageResponse(), organizations: organizations(tier: "default_claude_max_20x"))
+        holdRequests(to: "/api/organizations")
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        defer { service.stopPolling() }
+        service.startPolling()
+        let asked = await waitUntil { heldRequests.count == 1 }
+        XCTAssertTrue(asked)
+
+        mockSession.beforeAnswer = nil
+        accountStore.switchTo(other.id)
+        service.switchAccount()
+        releaseRequests()
+        let askedForTheOther = await waitUntil { requestCount("/api/organizations") == 2 }
+        XCTAssertTrue(askedForTheOther, "each account has its own six hours")
+        XCTAssertNil(accountStore.accounts.first?.rateLimitTier, "the answer to a check that was cut off is not used")
+        XCTAssertEqual(requestCount("org-test-123/prepaid/credits"), 0, "the poll that was cut off went on")
+
+        accountStore.switchTo(testAccount.id)
+        service.switchAccount()
+        let askedAgain = await waitUntil { accountStore.accounts.first?.rateLimitTier == "default_claude_max_20x" }
+        XCTAssertTrue(askedAgain, "the check that was cut off counted as done")
+        XCTAssertEqual(requestCount("/api/organizations"), 3)
+    }
+
+    /// Its cookies come from the shared jar, which then belongs to somebody else.
+    @MainActor
+    func testPlanCheck_isNotSentWithAnotherSessionsCookies() async {
+        let other = Account(email: "other@example.com", sessionKey: "sk-ant-other-key", organizationId: "org-other-456")
+        XCTAssertTrue(accountStore.addAccount(other))
+        answer(usage: reporterUsageResponse(), organizations: organizations(tier: "default_claude_max_20x"))
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+
+        // A sign-in has the jar.
+        service.suspendPolling()
+        await service.pollUsage()
+        XCTAssertNotNil(service.latestUsage, "precondition: the poll itself went through")
+        XCTAssertEqual(requestCount("/api/organizations"), 0, "sent during a sign-in")
+        service.resumePolling()
+
+        // Another account is active and the poll has not been told to stop yet.
+        mockSession.beforeAnswer = { [accountStore] _ in accountStore?.switchTo(other.id) }
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 0, "sent with the next account's cookies")
+
+        mockSession.beforeAnswer = nil
+        accountStore.switchTo(testAccount.id)
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 1, "a check that was held back is still due")
+    }
+
+    @MainActor
+    func testPlanCheck_answerWithPartOfThePlanMissing_keepsTheStoredPlan() async {
+        let answers = [
+            #""capabilities":["chat"]"#,
+            #""rate_limit_tier":"","capabilities":["chat"]"#,
+            #""rate_limit_tier":"default_claude_ai""#,
+            #""rate_limit_tier":"default_claude_ai","capabilities":[{"name":"chat"}]"#,
+        ]
+        for (index, plan) in answers.enumerated() {
+            // Pro, whose ratio takes both the tier and the capabilities.
+            accountStore.updatePlan(testAccount.id, rateLimitTier: "default_claude_ai", capabilities: ["chat", "claude_pro"])
+            answer(usage: reporterUsageResponse(), organizations: #"[{"uuid":"org-test-123","name":"Acme",\#(plan)}]"#)
+            let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+            await service.pollUsage()
+            XCTAssertEqual(requestCount("/api/organizations"), index + 1)
+            XCTAssertEqual(accountStore.activeAccount?.rateLimitTier, "default_claude_ai", plan)
+            XCTAssertEqual(accountStore.activeAccount?.capabilities, ["chat", "claude_pro"], plan)
+            XCTAssertEqual(service.latestUsage?.planRatio, PlanRatio.pro, plan)
+        }
+    }
+
+    @MainActor
+    func testPlanCheck_onTheTierStringFreeAndProShare_convertsOnlyPro() async {
+        for (capabilities, shown) in [(["chat", "claude_pro"], 6 / 0.11), (["chat"], 100)] {
+            answer(usage: reporterUsageResponse(), organizations: organizations(tier: "default_claude_ai", capabilities: capabilities))
+            let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+            await service.pollUsage()
+            XCTAssertEqual(service.latestUsage?.sessionDisplayRemaining ?? -1, shown, accuracy: 0.01, "\(capabilities)")
+        }
+    }
+
+    // MARK: - An unchanged reading changes nothing stored
+
+    /// The plan check and the credits request each come back to the reading. One publish is one redraw.
+    @MainActor
+    func testUnchangedPoll_publishesTheReadingOnce() async {
+        // Pro, whose ratio takes both the tier and the capabilities.
+        answer(usage: reporterUsageResponse(), organizations: organizations(tier: "default_claude_ai", capabilities: ["chat", "claude_pro"]),
+               credits: (Self.twentyFiveDollars, 200))
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        await service.pollUsage()
+        service.planCheckedAt = [:]
+
+        var publishes = 0
+        let cancellable = service.$latestUsage.dropFirst().sink { _ in publishes += 1 }
+        defer { cancellable.cancel() }
+        await service.pollUsage()
+        XCTAssertEqual(requestCount("/api/organizations"), 2, "precondition: this poll checked the plan too")
+        XCTAssertEqual(requestCount("/prepaid/credits"), 2)
+        XCTAssertEqual(publishes, 1)
+        XCTAssertEqual(service.latestUsage?.planRatio, PlanRatio.pro)
+    }
+
+    /// Claude works the reset times out again for each answer, so they move by up to half a second.
+    @MainActor
+    func testResetTimesThatMoveByHalfASecond_doNotRepublishTheAccounts() async {
+        // The low-usage alert keeps a flag on the account too.
+        let key = "notificationsEnabled"
+        let before = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+
+        func both(_ session: String, _ weekly: String) -> Data {
+            usageResponse(session: 90, weekly: 60, sessionResets: session, weeklyResets: weekly)
+        }
+        func weeklyOnly(_ weekly: String) -> Data {
+            Data(#"{"five_hour":null,"seven_day":{"utilization":40,"resets_at":"\#(weekly)"}}"#.utf8)
+        }
+        func idleSession(_ weekly: String) -> Data {
+            Data(#"{"five_hour":{"utilization":0,"resets_at":null},"seven_day":{"utilization":40,"resets_at":"\#(weekly)"}}"#.utf8)
+        }
+        let (earlier, later) = ("2026-08-01T23:59:59.745000+00:00", "2026-08-02T00:00:00.353000+00:00")
+        let polls: [(String, Data, Data)] = [
+            ("both limits", both("2026-07-28T21:59:59.745000+00:00", earlier), both("2026-07-28T22:00:00.353000+00:00", later)),
+            ("weekly limit only", weeklyOnly(earlier), weeklyOnly(later)),
+            ("no session window open", idleSession(earlier), idleSession(later)),
+        ]
+        for alerts in [false, true] {
+            UserDefaults.standard.set(alerts, forKey: key)
+            for (name, first, second) in polls {
+                let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+                answer(usage: first)
+                await service.pollUsage()
+                var publishes = 0
+                let cancellable = accountStore.objectWillChange.sink { _ in publishes += 1 }
+                answer(usage: second)
+                await service.pollUsage()
+                cancellable.cancel()
+                XCTAssertEqual(publishes, 0, "\(name), alerts \(alerts ? "on" : "off"): same percentages, same windows")
+            }
+        }
+    }
+
+    // MARK: - The Session display follows each answer (#63)
+
+    @MainActor
+    func testFirstAnswerWithoutAFiveHourLimit_dropsTheSessionDisplay() async {
+        accountStore.updatePlan(testAccount.id, rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max", "chat"])
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answer(usage: usageResponse(session: 60, weekly: 60))
+        await service.pollUsage()
+        XCTAssertEqual(service.latestUsage?.hasSessionLimit, true)
+
+        answer(usage: Data(UsageDataTests.noSessionLimitJSON.utf8))
+        await service.pollUsage()
+        XCTAssertEqual(service.latestUsage?.hasSessionLimit, false, "the answer changed, so no sign-in is needed")
+    }
+
+    // MARK: - Answers with parts missing
+
+    /// The body is one a public claude.ai client recorded for a Free account. The weekly value it leaves
+    /// out reads as 100, which is not the recovery that re-arms the alert.
+    @MainActor
+    func testPoll_noLimitsReported_isNotAFullBattery_andLeavesASentAlertMarked() async throws {
+        let key = "notificationsEnabled"
+        let before = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        accountStore.updateDidNotify(testAccount.id, true)
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+
+        for body in [#"{"five_hour":null,"seven_day":null,"limits":[]}"#, #"{"five_hour":null,"seven_day":null,"limits":null}"#,
+                     #"{"five_hour":{"utilization":10},"seven_day":null}"#] {
+            answerUsage(200, Data(body.utf8))
+            await service.pollUsage()
+            XCTAssertEqual(service.consecutiveFailures, 0, "not an error: \(body)")
+            XCTAssertEqual(service.latestUsage?.weeklyPercentWasRead, false, body)
+            XCTAssertEqual(accountStore.activeAccount?.didNotifyBelowThreshold, true, "re-armed by \(body)")
+        }
+
+        answerUsage(200, usageResponse(session: 90, weekly: 100))
+        await service.pollUsage()
+        XCTAssertEqual(accountStore.activeAccount?.didNotifyBelowThreshold, false, "a full week that was read does re-arm it")
+    }
+
+    /// Dropping it would draw the week as a full 100%.
+    @MainActor
+    func testPoll_weeklyValueOfTheWrongType_keepsTheLastReading() async throws {
+        try await assertEachKeepsTheLastReading([
+            #"{"five_hour":{"utilization":25},"seven_day":"x"}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":[]}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":7}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":{"utilization":"40"}}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":null,"limits":"x"}"#,
+            #"{"five_hour":{"utilization":25},"limits":{"weekly_all":90}}"#,
+            #"{"five_hour":{"utilization":25},"limits":[{"kind":"session","percent":25},"x"]}"#,
+            #"{"limits":[{"kind":"session","percent":25},{"kind":7,"percent":90}]}"#,
+            #"{"limits":[{"kind":"session","percent":25},{"kind":"weekly_all","percent":"90"}]}"#,
+        ])
+    }
+
+    /// Claude did send something here, so the app must not say that it reports no limits.
+    @MainActor
+    func testPoll_nothingInTheAnswerCanBeRead_keepsTheLastReading() async throws {
+        try await assertEachKeepsTheLastReading([
+            #"{"five_hour":"x"}"#,
+            #"{"five_hour":{"utilization":"25"}}"#,
+            #"{"limits":"x"}"#,
+            #"{"limits":["x",[1],7,null]}"#,
+            #"{"limits":[{"kind":"session","percent":"25"}]}"#,
+        ])
+    }
+
+    @MainActor
+    private func assertEachKeepsTheLastReading(_ bodies: [String], line: UInt = #line) async throws {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answerUsage(200, usageResponse(session: 90, weekly: 40))
+        await service.pollUsage()
+        let last = try XCTUnwrap(service.latestUsage, line: line)
+
+        for (index, body) in bodies.enumerated() {
+            answerUsage(200, Data(body.utf8))
+            await service.pollUsage()
+            XCTAssertEqual(service.latestUsage, last, body, line: line)
+            XCTAssertEqual(service.consecutiveFailures, index + 1, body, line: line)
+        }
+    }
+
     // MARK: - Helpers
+
+    private static let twentyFiveDollars = #"{"amount":2500,"currency":"USD"}"#
+
+    /// Stub all three requests of a poll. The organizations list gets the default answer, because its path
+    /// is the start of the other two.
+    private func answer(usage: Data, organizations: String = "[]", organizationsStatus: Int = 200,
+                        credits: (body: String, status: Int) = ("{}", 200)) {
+        mockSession.urlOverrides = ["/usage": (usage, 200), "/prepaid/credits": (Data(credits.body.utf8), credits.status)]
+        mockSession.responseData = Data(organizations.utf8)
+        mockSession.responseStatusCode = organizationsStatus
+    }
+
+    /// The organizations list as claude.ai sends it, with another organization ahead of the test account's.
+    private func organizations(tier: String, capabilities: [String] = ["claude_max", "chat"]) -> String {
+        let list = capabilities.map { "\"\($0)\"" }.joined(separator: ",")
+        return #"[{"uuid":"org-x","name":"X","rate_limit_tier":"auto_prepaid_tier_3","capabilities":["api"]},"#
+            + #"{"uuid":"org-test-123","name":"Acme","billing_type":"stripe_subscription","rate_limit_tier":"\#(tier)","capabilities":[\#(list)]}]"#
+    }
+
+    /// Requests held back by `holdRequests`, so a test can look at the service meanwhile.
+    private var heldRequests: [CheckedContinuation<Void, Never>] = []
+
+    @MainActor
+    private func holdRequests(to paths: String...) {
+        mockSession.beforeAnswer = { [weak self] request in
+            guard paths.contains(where: { request.url?.path.hasSuffix($0) ?? false }) else { return }
+            await withCheckedContinuation { self?.heldRequests.append($0) }
+        }
+    }
+
+    @MainActor
+    private func releaseRequests() {
+        heldRequests.forEach { $0.resume() }
+        heldRequests = []
+    }
+
+    @MainActor
+    private func requestCount(_ path: String) -> Int {
+        mockSession.capturedRequests.filter { $0.url?.path.hasSuffix(path) ?? false }.count
+    }
 
     /// A usage response with both windows stated outright, so a test can hold a window fixed across
     /// two polls or roll one over between them.
@@ -1934,6 +2745,40 @@ final class UsageLimitsSpendDecodeTests: XCTestCase {
         let r = try decoder().decode(UsageResponse.self, from: Data("{}".utf8))
         XCTAssertNil(r.limits)
         XCTAssertNil(r.spend)
+    }
+
+    // MARK: - One unexpected part drops only that part
+
+    func testOneUnexpectedPart_keepsTheOthers() {
+        for part in [#""five_hour":"x""#, #""five_hour":[]"#, #""seven_day_opus":"x""#, #""seven_day_sonnet":7"#,
+                     #""extra_usage":7"#, #""limits":{}"#, #""limits":"x""#, #""spend":"x""#, #""spend":[]"#] {
+            let body = #"{"seven_day":{"utilization":40},\#(part)}"#
+            XCTAssertEqual(try RenderStateTests.makeUsage(json: body).weeklyRemaining, 60, part)
+        }
+    }
+
+    /// The same with no weekly value in the answer, as long as the broken part is not the weekly one.
+    func testOneUnexpectedPart_withNoWeeklyValue_keepsTheSession() {
+        for body in [#"{"five_hour":"x","limits":[{"kind":"session","percent":25}]}"#,
+                     #"{"five_hour":{"utilization":25},"limits":[null]}"#,
+                     #"{"five_hour":{"utilization":25},"limits":[{"kind":"session","percent":"25"}]}"#,
+                     #"{"limits":[{"kind":"session","percent":25},{"kind":"weekly_scoped","percent":"3"}]}"#] {
+            XCTAssertEqual(try RenderStateTests.makeUsage(json: body).sessionRemaining, 75, body)
+        }
+    }
+
+    func testOneMalformedLimit_isDroppedAndTheOthersAreKept() throws {
+        let usage = try RenderStateTests.makeUsage(json: """
+        {"limits":[null,{"kind":"session","percent":25},"x",{"kind":"weekly_all","percent":10}]}
+        """)
+        XCTAssertEqual(usage.sessionRemaining, 75)
+        XCTAssertEqual(usage.weeklyRemaining, 90)
+    }
+
+    func testFiveHourOfTheWrongType_besideAWeeklyValue_leavesTheWeeklyAlone() throws {
+        let usage = try RenderStateTests.makeUsage(json: #"{"five_hour":"x","seven_day":{"utilization":40}}"#)
+        XCTAssertFalse(usage.hasSessionLimit, "there is no session number to show")
+        XCTAssertEqual(usage.weeklyRemaining, 60)
     }
 
     // MARK: - Shared resets_at parser reaches UsageLimit (KTD2, #23 matrix)
@@ -2228,12 +3073,34 @@ final class RatioMeasurementTests: XCTestCase {
 
     func testSubSecondJitterInAResetTime_isStillTheSameWindow() {
         // The same instant arrives as bare ISO, fractional ISO, epoch seconds or epoch
-        // milliseconds (see ResetDate), so the comparison allows a second of slack. A real
+        // milliseconds (see ResetDate), so the comparison allows a minute of slack. A real
         // rollover moves resets_at by hours and cannot hide inside that.
         let measurement = fold(fold(nil, session: 100, weekly: 63),
                                session: 92, weekly: 62,
                                sessionResets: sessionWindow.addingTimeInterval(0.4))
         XCTAssertEqual(measurement.sessionPointsConsumed, 8, accuracy: 0.0001)
+    }
+
+    func testResetTimeWithinAMinute_isTheSameWindowAndKeepsTheTimeFirstSeen() {
+        let first = fold(nil, session: 100, weekly: 63)
+        for moved in [-60, -0.5, 0.5, 59, 60] {
+            let next = fold(first, session: 92, weekly: 62,
+                            sessionResets: sessionWindow.addingTimeInterval(moved),
+                            weeklyResets: weeklyWindow.addingTimeInterval(moved))
+            XCTAssertEqual(next.sessionPointsConsumed, 8, accuracy: 0.0001, "\(moved) s")
+            XCTAssertEqual(next.weeklyPointsConsumed, 1, accuracy: 0.0001, "\(moved) s")
+            XCTAssertEqual(next.lastSessionResetsAt, sessionWindow, "\(moved) s")
+            XCTAssertEqual(next.lastWeeklyResetsAt, weeklyWindow, "\(moved) s")
+        }
+    }
+
+    func testResetTimeOverAMinuteAway_isAnotherWindow() {
+        let first = fold(nil, session: 100, weekly: 63)
+        let moved = sessionWindow.addingTimeInterval(61)
+        let next = fold(first, session: 92, weekly: 62, sessionResets: moved, weeklyResets: weeklyWindow.addingTimeInterval(0.5))
+        XCTAssertEqual(next.sessionPointsConsumed, 0)
+        XCTAssertEqual(next.lastSessionResetsAt, moved)
+        XCTAssertEqual(next.lastWeeklyResetsAt, weeklyWindow, "the week is still the same one")
     }
 
     // MARK: - The confidence bar (KTD5)

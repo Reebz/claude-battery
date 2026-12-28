@@ -10,7 +10,8 @@ struct Account: Codable, Identifiable, Equatable {
     var email: String
     var sessionKey: String
     var organizationId: String
-    /// The org's display name, captured at add time (sanitized like `Organization.displayName`).
+    /// The org's display name (sanitized like `Organization.displayName`), captured at add time and
+    /// refreshed by every later sign-in that names the org.
     /// Used only to disambiguate two orgs of the SAME account in the UI. Optional and additive:
     /// accounts persisted before issue #32 decode this as nil and render by email as before.
     var organizationName: String?
@@ -49,6 +50,26 @@ struct Account: Codable, Identifiable, Equatable {
 
     var displayName: String {
         nickname ?? email
+    }
+
+    /// Who an entry belongs to: its address, trimmed and compared without case. Nil for the app's own
+    /// "Account N" label and for an empty one, which name nobody.
+    static func personKey(_ email: String?) -> String? {
+        guard let email, !AuthManager.isPlaceholderEmail(email) else { return nil }
+        return email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// The stored entry for one person in one organization. Two people can share an organization, so
+    /// the organization alone does not find an entry (issue #64). An entry nobody is named on also
+    /// answers, and so does the first entry when `person` names nobody: a sign-in settles whose those
+    /// are before it writes to them (`AuthManager.reasonToStop`). Of two that match, the active one wins.
+    static func stored(org: String, person: String?, in accounts: [Account], activeId: UUID? = nil) -> Account? {
+        var matches = accounts.filter { $0.organizationId == org }
+        if let person = personKey(person) {
+            let own = matches.filter { personKey($0.email) == person }
+            matches = own.isEmpty ? matches.filter { personKey($0.email) == nil } : own
+        }
+        return matches.first { $0.id == activeId } ?? matches.first
     }
 
     init(id: UUID = UUID(), email: String, sessionKey: String, organizationId: String, organizationName: String? = nil, rateLimitTier: String? = nil, capabilities: [String]? = nil, billingType: String? = nil, ratioMeasurement: RatioMeasurement? = nil, nickname: String? = nil, addedDate: Date = Date(), notificationThreshold: Double = 20.0, didNotifyBelowThreshold: Bool = false, allCookieHeader: String? = nil) {
@@ -120,9 +141,20 @@ final class StorageService {
 
     func readAccounts() -> [Account] {
         guard let data = defaults.data(forKey: prefix + Keys.accounts) else { return [] }
-        guard let accounts = try? JSONDecoder().decode([Account].self, from: data) else {
+        // Entry by entry, because one unreadable entry must not empty the list: the next save would
+        // write that empty list over every good entry. The unreadable entry itself is not kept. It is
+        // gone at the next save, usually the next poll.
+        struct Entry: Decodable {
+            let account: Account?
+            init(from decoder: Decoder) throws { account = try? Account(from: decoder) }
+        }
+        guard let entries = try? JSONDecoder().decode([Entry].self, from: data) else {
             logger.error("Failed to decode accounts")
             return []
+        }
+        let accounts = entries.compactMap(\.account)
+        if accounts.count < entries.count {
+            logger.error("Skipped \(entries.count - accounts.count) unreadable account(s)")
         }
         return accounts
     }

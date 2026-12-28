@@ -54,12 +54,21 @@ enum ManualSignInResult: Equatable {
     case alreadySignedInAllOrgs(refreshedCount: Int, activeAccountRefreshed: Bool)
     /// The paste did not contain a usable `sessionKey`.
     case invalidInput
-    /// 401/403 from claude.ai. `suggestFullHeader` is true when only a bare key was pasted,
+    /// claude.ai refused the session. `suggestFullHeader` is true when only a bare key was pasted,
     /// so the likely cause is a missing HttpOnly `__cf_bm` (Cloudflare block).
     case authFailed(suggestFullHeader: Bool)
+    /// claude.ai refused the request for the region, or Cloudflare stopped it. Neither says anything
+    /// about the pasted credentials.
+    case regionUnavailable
+    case connectionBlocked
     case noOrganizations
     case accountLimitReached
     case connectionError
+    /// Nothing was changed, because the app could not tell whether this stored entry belongs to the
+    /// person signing in. Carries the entry's name as the account list shows it. Not a
+    /// `connectionError`: Cloudflare can refuse an old entry's cookies every time, and then trying
+    /// again does not help but removing the entry does.
+    case entryNotChecked(name: String)
 }
 
 @MainActor
@@ -77,18 +86,32 @@ class AuthManager: NSObject, ObservableObject {
     private let session: any HTTPDataFetching
     // internal for @testable access in AuthManagerTests (webViewDidClose capture test)
     var loginWebView: WKWebView?
-    private var loginWindowController: NSWindowController?
-    private var loginTimeoutTask: Task<Void, Never>?
+    // internal for @testable access in AuthManagerTests and PopoverStateTests (presentLogin on an open window)
+    var loginWindowController: NSWindowController?
+    /// Closes the window when the timeout is reached.
+    // internal for @testable access in AuthManagerTests
+    private(set) var loginTimeoutTask: Task<Void, Never>?
+    /// When the timeout will close the window. Nil while none is running.
+    // internal for @testable access in AuthManagerTests
+    private(set) var loginTimeoutDeadline: Date?
     private var orgDiscoveryTask: Task<Void, Never>?
     /// Stored continuation for the in-progress org-picker sheet, so a teardown can resume it
     /// (resume-once via `resumeOrgPicker`) instead of leaking the suspended `fetchOrganizationId`
     /// task when the window is closed out from under the open sheet.
     // internal for @testable access in AuthManagerTests (funnel has no other test seam)
     var orgPickerContinuation: CheckedContinuation<Organization?, Never>?
+    /// Stands in for the org-picker sheet in tests, which have no window to hang it on. Takes the
+    /// organizations and the titles the sheet would list, and returns the pick. Async so a test can
+    /// keep the picker open while something else happens. Nil in the app.
+    // internal for @testable access in AuthManagerTests
+    var orgPickerStandIn: (@MainActor ([Organization], [String]) async -> Organization?)?
     private var cookieEnumerationTask: Task<Void, Never>?
     private var cookiePollTimer: Timer?
     private var urlObservation: NSKeyValueObservation?
     private var hasCapturedSession = false
+    /// Whether claude.ai refused the session behind the error card, or listed nothing with a plan for
+    /// it. "Try again" then starts without it (`retryLogin`).
+    private var capturedSessionRefused = false
     // internal for @testable access in AuthManagerTests
     var pendingSessionKey: String?
     /// Full Cookie header string built from every `.claude.ai` cookie in the login WebView.
@@ -104,18 +127,31 @@ class AuthManager: NSObject, ObservableObject {
     /// handed back through `completeManualSignIn`'s signature, because the completion is what
     /// writes credentials and view state must not be the authority on which entries get written
     /// (KTD5, issue #41). It is what lets the pick route repair the chosen org's stored siblings.
-    private var pendingManualSignIn: (sessionKey: String, cookieHeader: String?, email: String, orgs: [Organization])?
+    /// `check` is carried because the picker waits on a person, and an entry can change meanwhile.
+    private var pendingManualSignIn: (sessionKey: String, cookieHeader: String?, email: String, orgs: [Organization], check: OwnerCheck)?
+    /// How often each account was asked, since launch, whose session it holds (`correctOwner`).
+    private var ownerAsks: [UUID: Int] = [:]
+    private static let maxOwnerAsks = 3
     /// Child WebView hosting OAuth popups spawned by `window.open()`. Added as a subview of
     /// the primary `loginWebView` so the OAuth provider's callback can `postMessage` back to
     /// the claude.ai page via `window.opener`. Torn down on `webViewDidClose` or login-window
     /// shutdown. Required for "Continue with Google" - without it, `window.open()` returns nil
     /// and Google OAuth fails immediately.
     // internal for @testable access in AuthManagerTests (popup teardown test)
-    var popupWebView: WKWebView?
-    /// Sink for the navigation records this class writes (`nav-decision`, `nav-failed`).
+    var popupWebView: WKWebView? {
+        didSet { popupBackLinkAccessory?.isHidden = popupWebView == nil }
+    }
+    /// The "Back to sign-in" link in the sign-in window's title bar, shown while a popup covers the
+    /// sign-in page. A popup whose page never closes itself has no other way out.
+    // internal for @testable access in AuthManagerTests (presentLogin builds a real window)
+    var popupBackLinkAccessory: NSTitlebarAccessoryViewController?
+    /// Opens a page in the user's default browser. Tests replace it, so none opens a real one.
+    // internal for @testable access in AuthManagerTests
+    var openInBrowser: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Sink for every record this class writes.
     /// Production keeps the shared logger; tests inject an enabled logger on a temp directory
     /// so the records can be read back and their payload keys asserted.
-    // internal for @testable access in AuthManagerTests (blocked-navigation record tests)
+    // internal for @testable access in AuthManagerTests
     var diagnostics: DiagnosticsLogger = .shared
     /// The last blocked navigation written, so a page retrying the same blocked hop writes one
     /// `nav-decision` record instead of one per attempt (the `lastPolledCookieNames` idiom).
@@ -323,8 +359,12 @@ class AuthManager: NSObject, ObservableObject {
         guard loginState != .signingIn else { return }
 
         guard loginWindowController == nil else {
-            loginWindowController?.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            // The popover's "Try Again": the window is still open, with its error card up.
+            if loginState.isError { retryLogin() }
+            if let window = loginWindowController?.window {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
             return
         }
 
@@ -362,9 +402,7 @@ class AuthManager: NSObject, ObservableObject {
         window.level = .floating
         window.center()
         window.delegate = self
-        let linkAccessory = Self.makeManualSignInLinkAccessory(target: self)
-        window.addTitlebarAccessoryViewController(linkAccessory)
-        manualSignInLinkAccessory = linkAccessory
+        addTitlebarLinks(to: window)
 
         let controller = NSWindowController(window: window)
         self.loginWindowController = controller
@@ -419,7 +457,7 @@ class AuthManager: NSObject, ObservableObject {
     static func makeEmailCodeAlert() -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Sign in with an email code"
-        alert.informativeText = "To sign in, choose \"Continue with email\" and enter the code Claude sends you. If your company uses single sign-on (SSO), choose SSO on the sign-in page instead. Google and passkey sign-in aren't available in this sign-in window. If you get stuck, you can sign in manually under Settings."
+        alert.informativeText = "To sign in, choose \"Continue with email\". Claude emails you a link or a code. If the link shows a code in your browser, enter it in this window under \"Enter verification code\". If your company uses single sign-on (SSO), choose SSO on the sign-in page instead. Google and passkey sign-in aren't available in this sign-in window. If you get stuck, you can sign in manually under Settings."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Ok, I'll login with email code")
         return alert
@@ -427,9 +465,11 @@ class AuthManager: NSObject, ObservableObject {
 
     /// Arm (or re-arm) the 10-minute inactivity timeout that tears down the login window.
     /// Armed before the U3 modal so an un-dismissed modal cannot wedge the window, and re-armed
-    /// on every `didFinish` so an actively-signing-in user is never timed out mid-flow.
+    /// on every `didFinish` and every time the window gains or loses focus, so an actively-signing-in
+    /// user is never timed out mid-flow.
     private func armLoginTimeout() {
         loginTimeoutTask?.cancel()
+        loginTimeoutDeadline = Date().addingTimeInterval(10 * 60)
         loginTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 10 * 60 * 1_000_000_000)
             guard !Task.isCancelled, let self else { return }
@@ -473,15 +513,17 @@ class AuthManager: NSObject, ObservableObject {
             #if DEBUG
             logger.debug("Cookie store poll — \(cookies.count) cookies: \(names)")
             #endif
-            // REL-03: emit only when the cookie set changes (the poll fires every 0.2s).
-            if names != lastPolledCookieNames {
+            // REL-03: emit only when the cookie set changes (the poll fires every 0.2s). Remembered
+            // only while logging is on, or a list seen before the user turned it on would never be
+            // written.
+            if diagnostics.diagnosticLoggingEnabled, names != lastPolledCookieNames {
                 lastPolledCookieNames = names
                 // DI-04: emit name+domain as STRUCTURED pairs, not a `name=domain` string. The
                 // string form is key=value shaped, so the redactor rewrites the domain of
                 // credential-named cookies (sessionKey=.claude.ai -> sessionKey=REDACTED_LEN_n);
                 // structured pairs keep the domain as diagnostic signal. The cookie VALUE is never read.
                 let cookiePairs = cookies.map { ["name": $0.name, "domain": $0.domain] }
-                DiagnosticsLogger.shared.emitMilestone(kind: "cookie-store-poll", payload: [
+                diagnostics.emitMilestone(kind: "cookie-store-poll", payload: [
                     "count": cookies.count,
                     "names": cookiePairs
                 ])
@@ -516,6 +558,7 @@ class AuthManager: NSObject, ObservableObject {
         resumeOrgPicker(with: nil)
         loginTimeoutTask?.cancel()
         loginTimeoutTask = nil
+        loginTimeoutDeadline = nil
         cookieEnumerationTask?.cancel()
         cookieEnumerationTask = nil
         orgDiscoveryTask?.cancel()
@@ -532,6 +575,7 @@ class AuthManager: NSObject, ObservableObject {
         popupWebView?.stopLoading()
         popupWebView?.removeFromSuperview()
         popupWebView = nil
+        popupBackLinkAccessory = nil
         loginWebView?.stopLoading()
         loginWebView?.configuration.websiteDataStore.httpCookieStore.remove(self)
         #if DEBUG
@@ -548,15 +592,8 @@ class AuthManager: NSObject, ObservableObject {
     /// `.signingIn` shows "Finishing sign-in…", `.error` swaps to a recoverable error card,
     /// `.idle` clears it. No-ops when there is no login WebView to host the overlay.
     private func updateLoginOverlay(for state: LoginState) {
-        // U6 diagnostics: single chokepoint for every loginState transition. The state name
-        // (and the user-facing `.error` message) carry no secret/email/sessionKey value.
-        let stateName: String
-        switch state {
-        case .idle: stateName = "idle"
-        case .signingIn: stateName = "signingIn"
-        case .error(let message): stateName = "error: \(message)"
-        }
-        DiagnosticsLogger.shared.emitMilestone(kind: "login-state", payload: ["state": stateName])
+        // Diagnostics: single chokepoint for every loginState transition.
+        diagnostics.emitMilestone(kind: "login-state", payload: ["state": Self.loggedState(state)])
 
         switch state {
         case .signingIn:
@@ -565,6 +602,18 @@ class AuthManager: NSObject, ObservableObject {
             showLoginOverlayError(message)
         case .idle:
             removeLoginOverlay()
+        }
+    }
+
+    /// A login state as the diagnostics log records it, with no secret, address or name in it. Every
+    /// error message is fixed text except the one that names a stored entry, so that one is recorded
+    /// without the name.
+    nonisolated static func loggedState(_ state: LoginState) -> String {
+        switch state {
+        case .idle: return "idle"
+        case .signingIn: return "signingIn"
+        case .error(let message):
+            return message.hasPrefix(entryNotCheckedPrefix) ? "error: stored entry not checked" : "error: \(message)"
         }
     }
 
@@ -606,7 +655,7 @@ class AuthManager: NSObject, ObservableObject {
     static let loginOverlayIdentifier = NSUserInterfaceItemIdentifier("ClaudeBatteryLoginOverlay")
 
     static func makeSigningInOverlay() -> NSView {
-        let container = NSVisualEffectView()
+        let container = LoginOverlayView()
         container.identifier = loginOverlayIdentifier
         container.material = .hudWindow
         container.blendingMode = .withinWindow
@@ -643,7 +692,7 @@ class AuthManager: NSObject, ObservableObject {
     /// The SSO card (issue #49) has its own title and makes guided manual sign-in the default,
     /// because trying again reaches the same blocked company sign-in page.
     private func makeErrorOverlay(message: String, singleSignOn: Bool) -> NSView {
-        let container = NSVisualEffectView()
+        let container = LoginOverlayView()
         container.identifier = Self.loginOverlayIdentifier
         container.material = .hudWindow
         container.blendingMode = .withinWindow
@@ -706,11 +755,30 @@ class AuthManager: NSObject, ObservableObject {
         requestManualSignIn(.singleSignOn)
     }
 
+    /// Put both title-bar links in the sign-in window, hidden until they are needed.
+    // internal for @testable access in AuthManagerTests (presentLogin builds a real window)
+    func addTitlebarLinks(to window: NSWindow) {
+        let linkAccessory = Self.makeManualSignInLinkAccessory(target: self)
+        window.addTitlebarAccessoryViewController(linkAccessory)
+        manualSignInLinkAccessory = linkAccessory
+        let backAccessory = Self.makePopupBackLinkAccessory(target: self)
+        window.addTitlebarAccessoryViewController(backAccessory)
+        popupBackLinkAccessory = backAccessory
+    }
+
     /// "Sign in manually instead", a borderless link on the trailing side of the sign-in window's
     /// title bar. Starts hidden; `updateManualSignInLink` shows it.
     static func makeManualSignInLinkAccessory(target: AuthManager) -> NSTitlebarAccessoryViewController {
-        let button = NSButton(title: "Sign in manually instead", target: target,
-                              action: #selector(ssoManualSignInTapped))
+        makeTitlebarLink("Sign in manually instead", target: target, action: #selector(ssoManualSignInTapped))
+    }
+
+    /// "Back to sign-in", the same kind of link. Starts hidden; `popupWebView` shows it.
+    static func makePopupBackLinkAccessory(target: AuthManager) -> NSTitlebarAccessoryViewController {
+        makeTitlebarLink("Back to sign-in", target: target, action: #selector(popupBackTapped))
+    }
+
+    private static func makeTitlebarLink(_ title: String, target: AuthManager, action: Selector) -> NSTitlebarAccessoryViewController {
+        let button = NSButton(title: title, target: target, action: action)
         button.isBordered = false
         button.font = .preferredFont(forTextStyle: .callout)
         button.attributedTitle = NSAttributedString(string: button.title, attributes: [
@@ -726,11 +794,20 @@ class AuthManager: NSObject, ObservableObject {
             button.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
 
-        let accessory = NSTitlebarAccessoryViewController()
+        let accessory = TitlebarLinkController()
         accessory.layoutAttribute = .trailing
         accessory.view = container
+        accessory.shownWidth = container.frame.width
         accessory.isHidden = true
         return accessory
+    }
+
+    /// Close the popup. The sign-in page under it is as the user left it.
+    // internal for @testable access in AuthManagerTests
+    @objc func popupBackTapped() {
+        retirePopup()
+        // `didFinish` puts the popup's host in the title.
+        loginWindowController?.window?.title = "Sign in to Claude"
     }
 
     /// Show the title-bar link only while an SSO sign-in is on a WorkOS or Microsoft page and
@@ -759,6 +836,7 @@ class AuthManager: NSObject, ObservableObject {
     // window and sheet, so the reset it performs is tested through this seam)
     func resetLoginAttemptState() {
         hasCapturedSession = false
+        capturedSessionRefused = false
         pendingSessionKey = nil
         pendingCookieHeader = nil
         lastBlockedNavigation = nil
@@ -768,9 +846,30 @@ class AuthManager: NSObject, ObservableObject {
         updateManualSignInLink()
     }
 
-    /// Reset capture state and reload claude.ai/login in the existing login WebView.
+    /// "Try again". A session claude.ai refused is deleted from the window first, or the 0.2s poll
+    /// would submit it again and bring the same error back before the sign-in form appears. The error
+    /// card stays up until it is gone, because nothing is captured while the card shows. After any
+    /// other failure the session is kept, and the sign-in can finish without another email code.
     // internal for @testable access in AuthManagerTests
     func retryLogin() {
+        guard capturedSessionRefused, let webView = loginWebView else {
+            reloadLoginPage()
+            return
+        }
+        Task { [weak self] in
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            // By prefix: claude.ai also sets `sessionKeyV3`, and `...LC` twins its login page reads.
+            for cookie in await store.allCookies() where cookie.name.hasPrefix("sessionKey") {
+                await store.deleteCookie(cookie)
+            }
+            // The window closed meanwhile, or a second press has already reloaded.
+            guard let self, self.loginWebView === webView, self.capturedSessionRefused else { return }
+            self.reloadLoginPage()
+        }
+    }
+
+    /// Reset capture state and reload claude.ai/login in the existing login WebView.
+    private func reloadLoginPage() {
         resetLoginAttemptState()
         removeLoginOverlay()
         loginState = .idle
@@ -833,7 +932,7 @@ class AuthManager: NSObject, ObservableObject {
               cookie.path == "/" else {
             logger.debug("Cookie rejected — name=\(cookie.name) domain=\(cookie.domain)")
             // U6 diagnostics: rejected cookie NAME + domain only, never `.value`.
-            DiagnosticsLogger.shared.emitMilestone(kind: "cookie-rejected", payload: [
+            diagnostics.emitMilestone(kind: "cookie-rejected", payload: [
                 "name": cookie.name,
                 "domain": cookie.domain
             ])
@@ -845,7 +944,7 @@ class AuthManager: NSObject, ObservableObject {
         loginState = .signingIn
         // U6 diagnostics: the single capture-funnel success point. Records that capture fired
         // and the cookie domain (non-secret); never the `sessionKey` value.
-        DiagnosticsLogger.shared.emitMilestone(kind: "session-cookie-captured", payload: [
+        diagnostics.emitMilestone(kind: "session-cookie-captured", payload: [
             "domain": cookie.domain,
             "isSecure": cookie.isSecure
         ])
@@ -891,17 +990,23 @@ class AuthManager: NSObject, ObservableObject {
     enum OrgSelection {
         case single(Organization)
         case needsChoice([Organization])
-        /// Every org on the account is already stored — refresh, do not add (KTD-3).
+        /// Every org on the account that has a plan is already stored for this person: refresh, do not
+        /// add. Carries those orgs, one of which is the one to view.
         case allAlreadyAdded([Organization])
     }
 
     // `nonisolated`: a pure rule over value types, so it needs no main-actor isolation and can be
     // unit-tested (and called from any context) directly.
-    nonisolated static func selectOrg(orgs: [Organization], accounts: [Account]) -> OrgSelection {
+    // "Stored" means stored for `person`, the address signing in: an org that only somebody else has
+    // stored can still be added.
+    // API organizations are left out, because the app has nothing to show for them. Both callers have
+    // already stopped a sign-in that lists nothing else.
+    nonisolated static func selectOrg(orgs listed: [Organization], accounts: [Account], person: String? = nil) -> OrgSelection {
+        let orgs = listed.filter { !Organization.isAPIOnly($0.capabilities) }
         if orgs.count == 1 {
             return .single(orgs[0])
         }
-        let unadded = orgs.filter { org in !accounts.contains(where: { $0.organizationId == org.uuid }) }
+        let unadded = orgs.filter { Account.stored(org: $0.uuid, person: person, in: accounts) == nil }
         if unadded.isEmpty {
             return .allAlreadyAdded(orgs)
         }
@@ -913,18 +1018,22 @@ class AuthManager: NSObject, ObservableObject {
     /// is mandatory, not cosmetic — `AccountStore.updateSessionKey` re-primes the shared cookie jar
     /// only for the active account, so refreshing a non-active sibling while the active account's
     /// org is present would leave the live session unrefreshed (KTD-3).
-    func matchedAccount(in orgs: [Organization]) -> Account? {
-        if let active = accountStore.activeAccount,
-           orgs.contains(where: { $0.uuid == active.organizationId }) {
-            return active
-        }
-        return accountStore.accounts.first { acct in orgs.contains { $0.uuid == acct.organizationId } }
+    private func matchedAccount(in orgs: [Organization], person: String?) -> Account? {
+        let matched = storedEntries(in: orgs, person: person)
+        return matched.first { $0.id == accountStore.activeAccountId } ?? matched.first
     }
 
-    /// Every stored account whose org appears in `orgs`, in stored order. This is the set of entries
-    /// one successful sign-in repairs: the credentials enumerate every org on the account, so they
-    /// are good for every stored entry among them, not only the one being viewed (R1, issue #41).
-    /// Shared by all three repair routes so the rule lives in one testable place.
+    /// `matchedAccounts` over the live store.
+    private func storedEntries(in orgs: [Organization], person: String?) -> [Account] {
+        Self.matchedAccounts(orgs: orgs, accounts: accountStore.accounts, person: person,
+                             activeId: accountStore.activeAccountId)
+    }
+
+    /// Every stored entry of `person` whose org appears in `orgs`, in stored order, at most one per
+    /// org. Another person's entry for a shared org is not among them (issue #64). This is the set of
+    /// entries one successful sign-in repairs: the credentials enumerate every org on the account, so
+    /// they are good for every entry this person has among them, not only the one being viewed (issue
+    /// #41). Shared by all three repair routes so the rule lives in one testable place.
     ///
     /// Deliberately NOT derived from `matchedAccount`, and do NOT "simplify" the callers to use the
     /// first refreshed entry instead. The callers gate the jar restore and the success callback on
@@ -940,24 +1049,224 @@ class AuthManager: NSObject, ObservableObject {
     ///
     /// `nonisolated`: a pure rule over value types, same as `selectOrg`, so it is unit-testable
     /// without an `AuthManager` and callable from any context.
-    nonisolated static func matchedAccounts(orgs: [Organization], accounts: [Account]) -> [Account] {
-        let orgIds = Set(orgs.map(\.uuid))
-        return accounts.filter { orgIds.contains($0.organizationId) }
+    nonisolated static func matchedAccounts(orgs: [Organization], accounts: [Account], person: String? = nil,
+                                            activeId: UUID? = nil) -> [Account] {
+        let ids = Set(orgs.compactMap { Account.stored(org: $0.uuid, person: person, in: accounts, activeId: activeId)?.id })
+        return accounts.filter { ids.contains($0.id) }
     }
 
-    /// Copy the plan fields off the freshly fetched org onto a stored entry. Every repair route
-    /// calls this next to its `updateSessionKey`, because a sign-in is the only moment the app sees
-    /// the organizations response, and a user who upgraded or downgraded since the last one would
-    /// otherwise keep the old plan until they removed and re-added the account (R4).
+    // MARK: - Whose entries a sign-in may write to (issue #64)
+
+    /// What Claude's answer says about whose session a request carried.
+    private enum SessionOwner: Equatable {
+        case named(String)
+        /// Claude answered and named nobody: a 200 with no address, or a 404.
+        case unnamed
+        /// Claude refused the session: 401, or a 403 that is neither a region block nor a Cloudflare
+        /// check.
+        case refused
+        /// Nothing that says anything about the session: no connection, a timeout, a server error, a
+        /// region block or a Cloudflare check.
+        case noAnswer
+
+        var address: String? {
+            if case .named(let address) = self { return address }
+            return nil
+        }
+    }
+
+    /// Who is signing in, and what the entries that no name could settle said about themselves.
+    private struct OwnerCheck {
+        let signIn: SessionOwner
+        /// Each entry as it was when it was asked, in stored order. `.refused` here means its session
+        /// is dead, so writing over it loses nothing.
+        var asked: [(entry: Account, owner: SessionOwner)] = []
+    }
+
+    /// Find out who is signing in and, where comparing addresses cannot settle it, whose the stored
+    /// entries are. Writes nothing. When both sides have a real address nobody is asked.
+    private func checkOwners(of orgs: [Organization], sessionKey: String, cookieHeader: String?) async -> OwnerCheck {
+        let signIn = await fetchSessionOwner(sessionKey: sessionKey, cookieHeader: cookieHeader)
+        // With no usable answer about this person nothing stored may change, whatever the entries say.
+        guard signIn != .noAnswer, !Task.isCancelled else { return OwnerCheck(signIn: signIn) }
+        let entries = entriesToAsk(in: orgs, person: signIn.address)
+        // Together, so a slow connection costs one wait and not ten.
+        let owners = await withTaskGroup(of: (UUID, SessionOwner).self) { group in
+            for entry in entries {
+                group.addTask { (entry.id, await self.storedOwner(of: entry, signIn: signIn)) }
+            }
+            return await group.reduce(into: [UUID: SessionOwner]()) { $0[$1.0] = $1.1 }
+        }
+        return OwnerCheck(signIn: signIn, asked: entries.map { ($0, owners[$0.id] ?? .noAnswer) })
+    }
+
+    /// The stored entries this sign-in could write to with no name to go by. When the person signing
+    /// in has no name, that is every entry of the listed organizations. Otherwise it is the entries
+    /// nobody is named on, except where this person has an entry of their own to write to.
+    private func entriesToAsk(in orgs: [Organization], person: String?) -> [Account] {
+        let orgIds = Set(orgs.map(\.uuid))
+        return accountStore.accounts.filter { entry in
+            guard orgIds.contains(entry.organizationId) else { return false }
+            guard person != nil else { return true }
+            return Account.personKey(entry.email) == nil
+                && Account.personKey(accountStore.entry(org: entry.organizationId, person: person)?.email) == nil
+        }
+    }
+
+    /// Whose session a stored entry holds, by its own cookies. `.refused` only when the session is dead.
+    private func storedOwner(of entry: Account, signIn: SessionOwner) async -> SessionOwner {
+        let owner = await fetchSessionOwner(sessionKey: entry.sessionKey, cookieHeader: entry.allCookieHeader)
+        switch owner {
+        case .named: return owner
+        // The same endpoint may have refused the person signing in, whose session had just listed its
+        // organizations. Then it is refusing everyone and says nothing about this session.
+        case .refused where signIn != .refused: return owner
+        default: break
+        }
+        guard let request = ClaudeAPI.makeIsolatedRequest(path: "/api/organizations", sessionKey: entry.sessionKey,
+                                                          cookieHeader: entry.allCookieHeader),
+              let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, Self.isSessionRefused(http, body: data) else { return .noAnswer }
+        return .refused
+    }
+
+    private static func isSessionRefused(_ response: HTTPURLResponse, body: Data) -> Bool {
+        refusal(response, body: body) == .sessionExpired
+    }
+
+    /// Why claude.ai refused a sign-in's request, or nil when it did not refuse it. None of these
+    /// requests asks about one organization.
+    private static func refusal(_ response: HTTPURLResponse, body: Data) -> UsagePollError? {
+        UsagePollError.from(statusCode: response.statusCode, body: body,
+                            isCloudflareBlock: UsageService.isCloudflareBlock(response))
+    }
+
+    /// Why this sign-in must stop with nothing changed, or nil when it is settled for every listed
+    /// organization. All of them, whichever one the user picks: the sibling refresh writes this
+    /// session to the others too. Reads the live store, so it runs again after a picker.
+    private func reasonToStop(_ orgs: [Organization], _ check: OwnerCheck) -> ManualSignInResult? {
+        let person = check.signIn.address
+        let open = entriesToAsk(in: orgs, person: person)
+        if check.signIn == .noAnswer { return open.isEmpty ? nil : .connectionError }
+        // One session is one person's, so an unknown person cannot be all of these.
+        let severalPeople = person == nil && Set(open.compactMap { Account.personKey($0.email) }).count > 1
+
+        let unsettled = check.asked.first { entry, owner in
+            // Removed or given a new session since: the answer is about a session it no longer holds.
+            guard accountStore.accounts.contains(where: { $0.id == entry.id && $0.sessionKey == entry.sessionKey }) else { return true }
+            switch owner {
+            case .refused: return false
+            // A session that still works belongs to somebody, and with no name to compare it with
+            // that may be somebody else.
+            case .named: return person == nil
+            case .unnamed, .noAnswer: return true
+            }
+        }?.entry ?? open.first { entry in
+            // Stored after the others were asked, or one of two in an org that this person, having no
+            // name, cannot be matched to.
+            severalPeople || !check.asked.contains { $0.entry.id == entry.id }
+                || person == nil && open.contains { $0.id != entry.id && $0.organizationId == entry.organizationId }
+        }
+        return unsettled.map { entry in
+            // As the list shows it now, which a sign-in that got there first may have changed.
+            let shown = accountStore.accounts.first { $0.id == entry.id } ?? entry
+            return .entryNotChecked(name: accountStore.disambiguatedName(for: shown))
+        }
+    }
+
+    /// Put the address each stored session answered with on its entry. From here on those entries are
+    /// told apart by address like any other, so they leave the check.
+    private func nameAskedEntries(_ check: inout OwnerCheck) {
+        for (entry, owner) in check.asked { repairPlaceholderEmail(for: entry, with: owner.address) }
+        check.asked.removeAll { $0.owner.address != nil }
+    }
+
+    /// The message for a sign-in that `reasonToStop` ended with an entry it could not check. Used by
+    /// both routes.
+    nonisolated static func entryNotCheckedMessage(name: String) -> String {
+        entryNotCheckedPrefix + "\"\(name)\" is this account. Try again, or remove it in Settings first."
+    }
+    nonisolated private static let entryNotCheckedPrefix = "Couldn't check whether "
+
+    /// The entry limit, as the sign-in window says it. The paste box is already in Settings.
+    static let accountLimitMessage = "You can have up to \(AccountStore.maxAccounts) accounts. Remove one first in Settings, then try again."
+
+    /// The two refusals that say nothing about the credentials. Both routes use these texts.
+    static let regionUnavailableMessage = "Claude isn't available in your region. Check your VPN, then try again."
+    static let connectionBlockedMessage = "Claude is blocking this connection. This can happen on a VPN or shared network. Please try again."
+
+    /// What the paste box says when a sign-in failed, or nil for a result that is not a failure. Here
+    /// and not in `SettingsView`, which no test can reach.
+    static func failureMessage(_ result: ManualSignInResult) -> String? {
+        switch result {
+        case .success, .needsOrgChoice, .alreadySignedInAllOrgs:
+            return nil
+        case .invalidInput:
+            return "That doesn't look like a cookie header. Paste the full Cookie value, or your sessionKey."
+        case .authFailed(let suggestFullHeader):
+            return suggestFullHeader
+                ? "Couldn't verify. A bare sessionKey is usually blocked by Cloudflare, so paste the full Cookie header instead."
+                : "Couldn't verify those cookies. They may have expired. Sign in to claude.ai again and copy a fresh header."
+        case .regionUnavailable:
+            return regionUnavailableMessage
+        case .connectionBlocked:
+            return connectionBlockedMessage
+        case .noOrganizations:
+            return "No Claude organizations were found for this account. A Pro or Max plan may be required."
+        case .accountLimitReached:
+            return "You can have up to \(AccountStore.maxAccounts) accounts. Remove one first."
+        case .connectionError:
+            return "Connection error. Please try again."
+        case .entryNotChecked(let name):
+            return entryNotCheckedMessage(name: name)
+        }
+    }
+
+    /// Ask an entry's own session whose it is, and put that address on it when the label names someone
+    /// else. Before entries belonged to a person, a sign-in could write one person's session over
+    /// another's entry and leave the old label (issue #64). The label is all that can be put right:
+    /// the lost session was stored nowhere else, so that person has to sign in again.
     ///
-    /// Does nothing when the entry's org is not in `orgs`. That cannot happen on the routes calling
-    /// it - all of them walk `matchedAccounts`, whose entries are listed by definition - but it is
-    /// the right answer if that ever stops holding: no org in hand is no evidence of a plan, and
-    /// writing one anyway is the class of guess this whole change exists to remove.
+    /// The app delegate calls this each time an account becomes active and after each good poll. Each
+    /// account is asked until Claude answers once, and `maxOwnerAsks` times at most: a Mac that starts
+    /// before its network is up gets no answer at first. Any other answer changes nothing, and so does
+    /// an answer about a session the entry no longer holds. A second entry for the same person and org
+    /// can come out of it; `Account.stored` says which one is used.
+    func correctOwner(of id: UUID) async {
+        let asks = ownerAsks[id, default: 0]
+        guard asks < Self.maxOwnerAsks, let asked = accountStore.accounts.first(where: { $0.id == id }) else { return }
+        ownerAsks[id] = Self.maxOwnerAsks  // also while the request is out
+        let owner = await fetchSessionOwner(sessionKey: asked.sessionKey, cookieHeader: asked.allCookieHeader)
+        if owner == .noAnswer { ownerAsks[id] = asks + 1 }
+        guard let address = owner.address,
+              let entry = accountStore.accounts.first(where: { $0.id == id }), entry.sessionKey == asked.sessionKey,
+              Account.personKey(entry.email) != Account.personKey(address) else { return }
+        // A nickname on a named entry was given to the person it named, and the popover shows only the
+        // nickname. On an unnamed entry it was always about this session, so it stays.
+        if Account.personKey(entry.email) != nil { accountStore.updateNickname(id, "") }
+        accountStore.updateEmail(id, address)
+        logger.info("Corrected the address on account \(id.uuidString)")
+    }
+
+    /// Write this sign-in's fresh credentials to a stored entry, along with what the same answer says
+    /// about its plan and name and, where the entry still has a placeholder label, the real address.
+    /// Every repair route goes through here, so none can leave one of the three out.
+    /// Never touches which account is active.
+    private func repairStoredEntry(_ account: Account, sessionKey: String, cookieHeader: String?,
+                                   orgs: [Organization], email: String?) {
+        accountStore.updateSessionKey(account.id, sessionKey, cookieHeader: cookieHeader)
+        refreshStoredPlan(for: account, from: orgs)
+        repairPlaceholderEmail(for: account, with: email)
+    }
+
+    /// Copy the plan fields and the name off the fetched org onto a stored entry. A user who upgraded
+    /// or downgraded would otherwise keep the old plan until the poll's next plan check, which only
+    /// ever asks about the active account.
     private func refreshStoredPlan(for account: Account, from orgs: [Organization]) {
         guard let org = orgs.first(where: { $0.uuid == account.organizationId }) else { return }
         accountStore.updatePlan(account.id, rateLimitTier: org.rateLimitTier,
-                                capabilities: org.capabilities, billingType: org.billingType)
+                                capabilities: org.capabilities, billingType: org.billingType,
+                                organizationName: org.sanitizedName)
     }
 
     /// The one-line confirmation for a sign-in that repaired stored entries (R6, issue #41). Shared
@@ -1019,8 +1328,8 @@ class AuthManager: NSObject, ObservableObject {
     /// one meaning, which cannot drift apart again.
     ///
     /// The number shown is the siblings plus the org signed in to when that org was itself a repair -
-    /// the same arithmetic `completeManualSignIn` does with `pickedOrgWasStored`, so one event cannot
-    /// be counted two ways on the two paths.
+    /// the same arithmetic `addManualAccount` does, so one event cannot be counted two ways on the two
+    /// paths.
     ///
     /// `viewedAccountRepaired` is always true here: every success route on this path ends in
     /// `switchTo`, so the account being viewed afterwards holds credentials this sign-in just wrote,
@@ -1122,17 +1431,21 @@ class AuthManager: NSObject, ObservableObject {
             logger.info("Org discovery HTTP \(httpResponse.statusCode)")
             // U6 diagnostics: HTTP status code only — never the response body (which carries
             // email/org data and stays behind the `#if DEBUG` guards below).
-            DiagnosticsLogger.shared.emitMilestone(kind: "org-discovery-status", payload: [
+            diagnostics.emitMilestone(kind: "org-discovery-status", payload: [
                 "status": httpResponse.statusCode,
                 "path": "webview"
             ])
 
-            if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+            if let refusal = Self.refusal(httpResponse, body: data) {
                 #if DEBUG
                 let body = String(data: data, encoding: .utf8) ?? "(non-utf8)"
                 logger.warning("Auth failure during org discovery (HTTP \(httpResponse.statusCode)): \(body.prefix(500))")
                 #endif
-                handleOrgDiscoveryFailure("Sign-in failed. Please try again.")
+                switch refusal {
+                case .regionUnavailable: handleOrgDiscoveryFailure(Self.regionUnavailableMessage)
+                case .connectionBlocked: handleOrgDiscoveryFailure(Self.connectionBlockedMessage)
+                default: handleOrgDiscoveryFailure("Sign-in failed. Please try again.", sessionRefused: true)
+                }
                 return
             }
 
@@ -1145,9 +1458,11 @@ class AuthManager: NSObject, ObservableObject {
 
             guard !Task.isCancelled else { return }
 
-            if orgs.isEmpty {
-                logger.info("No organizations found — user may not have Pro/Max subscription")
-                handleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.")
+            // Also true for an empty list.
+            if orgs.allSatisfy({ Organization.isAPIOnly($0.capabilities) }) {
+                logger.info("No organizations with a plan found, user may not have Pro/Max subscription")
+                handleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.",
+                                          sessionRefused: true)
                 return
             }
 
@@ -1167,24 +1482,29 @@ class AuthManager: NSObject, ObservableObject {
                 return
             }
 
-            // The real address to label accounts with (R7). Resolved HERE, above the org-selection
-            // switch, rather than at the add site below: the all-already-stored branch returns
-            // without ever reaching that line, and that branch is exactly where an existing user's
-            // placeholder gets repaired. One extra request per sign-in, never on the poll (KTD7).
-            let resolvedEmail = await resolveEmail(sessionKey: sessionKey, orgs: orgs, rawData: data)
+            // Who is signing in, and whose the stored entries for these orgs are. Settled HERE for
+            // every listed org, above the org-selection switch, so the picker cannot appear and no
+            // session can be written before the answer is in. On sign-in only, never on the poll.
+            var check = await checkOwners(of: orgs, sessionKey: sessionKey, cookieHeader: capturedCookieHeader)
             // Another suspension point, so another cancellation check before anything is written:
             // the login timeout and the window-close teardown both cancel this task, and a write
             // past either of them is a write on behalf of a sign-in the user has already left.
             guard !Task.isCancelled else { return }
+            if let stop = reasonToStop(orgs, check) {
+                failOrgDiscovery(stop)
+                return
+            }
+            nameAskedEntries(&check)
+            let resolvedEmail = check.signIn.address
 
             // Determine which org to use via the pure, unit-tested `Self.selectOrg` (shared with
             // the manual-paste path). This site supplies the imperative shell: the NSAlert picker
             // and the login-window state machine.
             let chosenOrg: Organization
-            switch Self.selectOrg(orgs: orgs, accounts: accountStore.accounts) {
+            switch Self.selectOrg(orgs: orgs, accounts: accountStore.accounts, person: resolvedEmail) {
             case .single(let org):
                 chosenOrg = org
-            case .allAlreadyAdded:
+            case .allAlreadyAdded(let planOrgs):
                 // Every org on this account is already stored. This is a foreground sign-in the
                 // user just completed, so refresh EVERY stored entry these credentials list, not
                 // only the one being viewed (R1, issue #41), and switch to the matched one (KTD-3
@@ -1196,22 +1516,19 @@ class AuthManager: NSObject, ObservableObject {
                 // active account when its org is listed, which is the active-preference rule issue
                 // #32 recorded as mandatory. Do NOT replace it with the loop's first entry: that is
                 // stored order, so it would switch to whichever org happens to sit first (KTD1).
-                guard let matched = matchedAccount(in: orgs) else {
-                    handleOrgDiscoveryFailure("Account limit reached.")
+                // `planOrgs` and not `orgs`, or it would go back to an active API entry, which has no
+                // numbers to show.
+                guard let matched = matchedAccount(in: planOrgs, person: resolvedEmail) else {
+                    handleOrgDiscoveryFailure(Self.accountLimitMessage)
                     return
                 }
-                // Accepted limit (D7): an entry is keyed only by org and labelled with whoever added
-                // it first, and there is deliberately no owner check here - see the
-                // all-orgs-already-stored branch in discoverAndAddManualAccount for why the stored
-                // email cannot serve as one.
                 var refreshedIds: Set<UUID> = []
-                for account in Self.matchedAccounts(orgs: orgs, accounts: accountStore.accounts) {
-                    accountStore.updateSessionKey(account.id, sessionKey, cookieHeader: capturedCookieHeader)
-                    refreshStoredPlan(for: account, from: orgs)
+                for account in storedEntries(in: orgs, person: resolvedEmail) {
                     // This is the route an existing user takes: their orgs are all stored already,
                     // so the add path below never runs and a placeholder label would survive every
                     // future sign-in without this (R7).
-                    repairPlaceholderEmail(for: account, with: resolvedEmail)
+                    repairStoredEntry(account, sessionKey: sessionKey, cookieHeader: capturedCookieHeader,
+                                      orgs: orgs, email: resolvedEmail)
                     refreshedIds.insert(account.id)
                 }
                 // `switchTo` stays the last jar-touching step (KTD3): every write above put the same
@@ -1250,7 +1567,7 @@ class AuthManager: NSObject, ObservableObject {
                 // `.needsOrgChoice`. The KTD4 guard above means the jar has been primed by here.
                 restoreActiveJar()
                 onResumePolling?()
-                let picked = await showOrgPicker(orgs: choices)
+                let picked = await showOrgPicker(orgs: choices, person: resolvedEmail)
                 // Second window, matching `completeManualSignIn`: the writes below re-point the
                 // shared jar (`addOrReactivateWebViewAccount` ends in `switchTo`), so they are
                 // paused too. Above the cancellation and cancel-button guards so every route out of
@@ -1264,19 +1581,23 @@ class AuthManager: NSObject, ObservableObject {
                     handleOrgDiscoveryFailure("Sign-in cancelled.")
                     return
                 }
+                // The user can take minutes over the picker, and the entries can change meanwhile.
+                if let stop = reasonToStop(orgs, check) {
+                    failOrgDiscovery(stop)
+                    return
+                }
                 chosenOrg = picked
             }
 
             guard !Task.isCancelled else { return }
 
-            // Positional placeholder only when neither `/api/account` nor the org body produced an
-            // address (R7). It is the label the user sees, so it is also what the repair routes test
-            // against - see `isPlaceholderEmail`.
+            // Positional placeholder only when `/api/account` produced no address. It is the label the
+            // user sees, so it is also what the repair routes test against - see `isPlaceholderEmail`.
             let email = resolvedEmail ?? "Account \(accountStore.accounts.count + 1)"
 
             guard addOrReactivateWebViewAccount(org: chosenOrg, orgs: orgs, sessionKey: sessionKey,
                                                 cookieHeader: capturedCookieHeader, email: email) else {
-                handleOrgDiscoveryFailure("Account limit reached.")
+                handleOrgDiscoveryFailure(Self.accountLimitMessage)
                 return
             }
             // Same as the all-already-stored route: this ended in `switchTo`, so the jar already
@@ -1309,8 +1630,8 @@ class AuthManager: NSObject, ObservableObject {
         // The same credentials that repair (or add) the chosen org are good for every OTHER stored
         // org they enumerate, so repair those in the same sign-in instead of making the user sign in
         // again per org (R1, R2, issue #41). The chosen org is skipped because the route calling this
-        // has already written it. On the single-org route this is a no-op by construction: `orgs`
-        // holds one entry and it is the chosen one.
+        // has already written it. On the single-org route the only possible siblings are API entries,
+        // which `selectOrg` leaves out of the choice.
         //
         // Called ONLY from the two success routes below, never before the limit-reached exit (KTD3):
         // picking an un-stored org while at the entry limit must report the limit having rewritten
@@ -1329,23 +1650,16 @@ class AuthManager: NSObject, ObservableObject {
         // comment read "this route has no jar restore and needs none", which was true of the account
         // store and false of the jar, and the gap it blessed was a P1 (review finding).
         //
-        // Accepted limit (D7): an entry is keyed only by org and labelled with whoever added it
-        // first, and there is deliberately no owner check here - see the all-orgs-already-stored
-        // branch in discoverAndAddManualAccount for why the stored email cannot serve as one.
-        //
         // Returns how many SIBLINGS were repaired. That is the quantity the confirmation is gated on,
         // and the chosen org is counted separately by each branch below, because only one of the two
         // repaired it (R6).
         func refreshSiblings() -> Int {
-            let siblings = Self.matchedAccounts(orgs: orgs, accounts: accountStore.accounts)
-                .filter { $0.organizationId != org.uuid }
+            let siblings = storedEntries(in: orgs, person: email).filter { $0.organizationId != org.uuid }
             for sibling in siblings {
-                accountStore.updateSessionKey(sibling.id, sessionKey, cookieHeader: cookieHeader)
-                refreshStoredPlan(for: sibling, from: orgs)
                 // The siblings belong to the same claude.ai login as the org being signed in to -
-                // that is what `matchedAccounts` means - so this sign-in's address labels them too
+                // that is what `storedEntries` means - so this sign-in's address labels them too
                 // wherever they are still carrying a placeholder (R7).
-                repairPlaceholderEmail(for: sibling, with: email)
+                repairStoredEntry(sibling, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, email: email)
             }
             if !siblings.isEmpty {
                 logger.info("Re-auth: refreshed \(siblings.count) sibling account(s) of the chosen org")
@@ -1367,7 +1681,7 @@ class AuthManager: NSObject, ObservableObject {
         if accountStore.addAccount(account) {
             // The chosen org is newly stored, so it is not part of the repaired count - only the
             // siblings this sign-in rescued alongside it are (R6). Same basis as the manual picker
-            // with `pickedOrgWasStored` false, so adding an org that rescued one stored sibling
+            // when it adds an org, so adding an org that rescued one stored sibling
             // reports "Refreshed 1 organization." on both paths rather than only on the paste box.
             let siblings = refreshSiblings()
             accountStore.switchTo(account.id)
@@ -1377,17 +1691,11 @@ class AuthManager: NSObject, ObservableObject {
             return true
         }
 
-        if let existing = accountStore.accounts.first(where: { $0.organizationId == org.uuid }) {
+        if let existing = accountStore.entry(org: org.uuid, person: email) {
             // Re-authentication: update session key AND the full cookie header so the next
             // API call primes the jar with the fresh Cloudflare / CSRF cookies, not the stale
             // pair that was paired with the previous sessionKey.
-            accountStore.updateSessionKey(existing.id, sessionKey, cookieHeader: cookieHeader)
-            // Re-auth is also when a changed plan shows up, so refresh it here and not only on the
-            // add path above (R4).
-            accountStore.updatePlan(existing.id, rateLimitTier: org.rateLimitTier,
-                                    capabilities: org.capabilities, billingType: org.billingType)
-            // And it is when a placeholder label can finally be replaced with the real address (R7).
-            repairPlaceholderEmail(for: existing, with: email)
+            repairStoredEntry(existing, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: [org], email: email)
             // The chosen org WAS already stored, so it counts as repaired along with its siblings.
             let siblings = refreshSiblings()
             accountStore.switchTo(existing.id)
@@ -1400,14 +1708,41 @@ class AuthManager: NSObject, ObservableObject {
         return false
     }
 
-    private func handleOrgDiscoveryFailure(_ message: String) {
+    private func handleOrgDiscoveryFailure(_ message: String, sessionRefused: Bool = false) {
         pendingSessionKey = nil
         pendingCookieHeader = nil
         hasCapturedSession = false
+        capturedSessionRefused = sessionRefused
         loginState = .error(message)
     }
 
-    private func showOrgPicker(orgs: [Organization]) async -> Organization? {
+    /// End a window sign-in for the reason `reasonToStop` gave.
+    private func failOrgDiscovery(_ reason: ManualSignInResult) {
+        if case .entryNotChecked(let name) = reason {
+            handleOrgDiscoveryFailure(Self.entryNotCheckedMessage(name: name))
+        } else {
+            handleOrgDiscoveryFailure("Connection error. Please try again.")
+        }
+    }
+
+    private func showOrgPicker(orgs: [Organization], person: String?) async -> Organization? {
+        var titles: [String] = []
+        for (index, org) in orgs.enumerated() {
+            var title = org.displayName == "Organization" ? "Organization \(index + 1)" : org.displayName
+            // Disambiguate if another org has the same display name
+            let duplicateCount = orgs.prefix(index).filter { $0.displayName == org.displayName && org.displayName != "Organization" }.count
+            if duplicateCount > 0 {
+                title = "\(title) (\(duplicateCount + 1))"
+            }
+            // Mark orgs already stored for this person, so the user can tell an "add" choice from a
+            // "reactivate". One stored for somebody else is unmarked, because picking it adds.
+            if accountStore.entry(org: org.uuid, person: person) != nil {
+                title = "\(title) (already added)"
+            }
+            titles.append(title)
+        }
+        if let orgPickerStandIn { return await orgPickerStandIn(orgs, titles) }
+
         guard let window = loginWindowController?.window else { return nil }
 
         return await withCheckedContinuation { continuation in
@@ -1424,19 +1759,7 @@ class AuthManager: NSObject, ObservableObject {
             alert.addButton(withTitle: "Cancel")
 
             let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 28), pullsDown: false)
-            for (index, org) in orgs.enumerated() {
-                var title = org.displayName == "Organization" ? "Organization \(index + 1)" : org.displayName
-                // Disambiguate if another org has the same display name
-                let duplicateCount = orgs.prefix(index).filter { $0.displayName == org.displayName && org.displayName != "Organization" }.count
-                if duplicateCount > 0 {
-                    title = "\(title) (\(duplicateCount + 1))"
-                }
-                // Mark orgs already stored so the user can tell an "add" choice from a "reactivate".
-                if accountStore.accounts.contains(where: { $0.organizationId == org.uuid }) {
-                    title = "\(title) (already added)"
-                }
-                popup.addItem(withTitle: title)
-            }
+            for title in titles { popup.addItem(withTitle: title) }
             alert.accessoryView = popup
 
             alert.beginSheetModal(for: window) { [weak self] response in
@@ -1465,73 +1788,48 @@ class AuthManager: NSObject, ObservableObject {
         continuation.resume(returning: org)
     }
 
-    /// The address to label a stored account with: `/api/account` first, the organizations body
-    /// second (R7, KTD7).
-    ///
-    /// Nil when neither produces one, which is what makes the caller fall back to the positional
-    /// "Account N" placeholder. That fallback used to be the ONLY outcome: `email_address` is absent
-    /// from the organizations response entirely, so every branch of `extractEmail` was dead and every
-    /// account on every install was named "Account 1", "Account 2".
-    ///
-    /// `extractEmail` is kept underneath rather than deleted with the bug it failed to catch. It
-    /// costs one pass over data already in hand, it is the only thing standing between a future
-    /// `/api/account` change and the placeholder coming back, and its branches are pinned by tests.
-    private func resolveEmail(sessionKey: String, orgs: [Organization], rawData: Data) async -> String? {
-        if let email = await fetchAccountEmail(sessionKey: sessionKey) {
-            return email
-        }
-        return extractEmail(from: orgs, rawData: rawData)
-    }
-
-    /// The signed-in person's address from `GET /api/account`, or nil when the lookup does not
-    /// produce one (R7, KTD7).
-    ///
-    /// Every failure route returns nil rather than throwing, and the callers fall back. This request
-    /// decides a label and nothing else, so a sign-in must never fail because a cosmetic lookup did.
+    /// Whose session these cookies are, from `GET /api/account`. The address is the label of a new
+    /// entry and it decides whose entries a sign-in may write to (issue #64), so a lookup that did not
+    /// name anyone also says why: `reasonToStop` treats a refusal and a bad connection differently.
     ///
     /// `/api/account` and not `/api/bootstrap`: both carry `email_address` and bootstrap is about
-    /// 15x the bytes for it. It runs on the two sign-in routes only, never on the two-minute poll.
+    /// 15x the bytes for it. It runs on the two sign-in routes, and at most `maxOwnerAsks` times per
+    /// launch for each account the user opens.
     ///
-    /// No `cookieHeader` is passed to `makeRequest`, deliberately. Both callers have just primed the
-    /// shared jar for this sign-in - the browser path through `makeRequest`, the paste path through
-    /// `activateCookies` - and handing a header in again would re-prime it, throwing away whatever
-    /// Cloudflare cookie the organizations response rotated in. Nil means "use the jar as it stands",
-    /// which is what `UsageService.pollUsage` does too.
-    // internal for @testable access in AuthManagerTests
-    func fetchAccountEmail(sessionKey: String) async -> String? {
-        guard let request = ClaudeAPI.makeRequest(path: "/api/account", sessionKey: sessionKey) else {
-            return nil
+    /// The request carries its own cookies instead of using the shared jar. The jar can change hands
+    /// while a sign-in is still waiting (the user clicks another account, or a second sign-in starts),
+    /// and the answer would then be someone else's address, saved for good. It is also what lets a
+    /// stored entry be asked without disturbing the active one.
+    private func fetchSessionOwner(sessionKey: String, cookieHeader: String?) async -> SessionOwner {
+        guard let request = ClaudeAPI.makeIsolatedRequest(path: "/api/account", sessionKey: sessionKey, cookieHeader: cookieHeader),
+              let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else {
+            logger.info("Account owner lookup got no answer")
+            return .noAnswer
         }
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                // Status only. The body of this endpoint is the account record itself, so it never
-                // goes to os_log, which can be read off-device.
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                logger.info("Account email lookup returned HTTP \(status) - falling back to the org body")
-                return nil
-            }
-            let profile = try JSONDecoder().decode(AccountProfile.self, from: data)
-            guard let email = profile.emailAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !email.isEmpty else {
-                logger.info("Account email lookup carried no address - falling back to the org body")
-                return nil
-            }
-            return email
-        } catch {
-            logger.info("Account email lookup failed - falling back to the org body")
-            return nil
+        guard http.statusCode == 200 else {
+            // Status only. The body of this endpoint is the account record itself, so it never
+            // goes to os_log, which can be read off-device.
+            logger.info("Account owner lookup returned HTTP \(http.statusCode)")
+            if Self.isSessionRefused(http, body: data) { return .refused }
+            return http.statusCode == 404 ? .unnamed : .noAnswer
         }
+        guard let email = (try? JSONDecoder().decode(AccountProfile.self, from: data))?.emailAddress?
+            .trimmingCharacters(in: .whitespacesAndNewlines), Account.personKey(email) != nil else {
+            logger.info("Account owner lookup carried no address")
+            return .unnamed
+        }
+        return .named(email)
     }
 
     /// Whether a stored label is one of the app's own "Account N" placeholders rather than a real
     /// address. Those are written by both sign-in routes when no address could be found, and by the
     /// single-account migration in `StorageService`.
     ///
-    /// This is the whole safety rule behind `repairPlaceholderEmail`: an entry is keyed by org and
-    /// labelled with whoever added it first (D7), and two claude.ai logins can share one org, so
-    /// overwriting a REAL label with a fresh sign-in's address would rename someone else's entry.
-    /// An empty label counts as a placeholder because it renders as nothing at all.
+    /// This is the whole safety rule behind `repairPlaceholderEmail`: a real label says whose entry it
+    /// is, and two claude.ai logins can share one org, so overwriting a REAL label with a fresh
+    /// sign-in's address would hand someone else's entry over. An empty label counts as a placeholder
+    /// because it renders as nothing at all.
     ///
     /// `nonisolated`: a pure rule over a string, unit-testable without an `AuthManager`, the same
     /// shape as `selectOrg` and `repairConfirmation`.
@@ -1565,28 +1863,6 @@ class AuthManager: NSObject, ObservableObject {
         logger.info("Repaired placeholder label on account \(account.id.uuidString)")
     }
 
-    private func extractEmail(from orgs: [Organization], rawData: Data) -> String? {
-        // Prefer the enriched model's emailAddress field
-        for org in orgs {
-            if let email = org.emailAddress, !email.isEmpty {
-                return email
-            }
-        }
-        // Fallback: search raw JSON for additional email keys not in the model
-        guard let json = try? JSONSerialization.jsonObject(with: rawData) as? [[String: Any]],
-              let first = json.first else { return nil }
-        for key in ["email", "billing_email", "primary_email"] {
-            if let email = first[key] as? String, !email.isEmpty {
-                return email
-            }
-        }
-        if let billing = first["billing"] as? [String: Any],
-           let email = billing["email"] as? String, !email.isEmpty {
-            return email
-        }
-        return nil
-    }
-
     // MARK: - Manual sign-in (U5 — the universal paste floor)
 
     /// Validate a pasted credential (a full `name=value; …` cookie header or a bare `sessionKey`)
@@ -1599,6 +1875,12 @@ class AuthManager: NSObject, ObservableObject {
             return .invalidInput
         }
         return await discoverAndAddManualAccount(sessionKey: parsed.sessionKey, cookieHeader: parsed.cookieHeader)
+    }
+
+    /// Whether the person whose paste is waiting on the org picker already has `org` stored, so the
+    /// picker can mark it as a refresh and not an add.
+    func pendingSignInHasStored(_ org: Organization) -> Bool {
+        accountStore.entry(org: org.uuid, person: pendingManualSignIn?.email) != nil
     }
 
     /// Finish a manual sign-in after the user picks an org (the multi-org, no-existing-match case).
@@ -1616,67 +1898,75 @@ class AuthManager: NSObject, ObservableObject {
         onSuspendPolling?()
         defer { onResumePolling?() }
         guard let ctx = pendingManualSignIn else { return .invalidInput }
+        // A second paste replaces the first one's session, and the first one's picker can still be up.
+        // Its choice says nothing about this session, so offer the organizations this one has.
+        guard ctx.orgs.contains(where: { $0.uuid == org.uuid }) else {
+            return .needsOrgChoice(ctx.orgs.filter { !Organization.isAPIOnly($0.capabilities) })
+        }
         pendingManualSignIn = nil
-        // Read before the write, because afterwards every route below has an entry for this org and
-        // the two cases are indistinguishable. A picked org that was already stored is a repair and
-        // counts towards the confirmation; a newly added one is not (R6).
-        let pickedOrgWasStored = accountStore.accounts.contains { $0.organizationId == org.uuid }
-        let result = addOrReactivateManualAccount(org: org, sessionKey: ctx.sessionKey, cookieHeader: ctx.cookieHeader, email: ctx.email)
+        // The user can take minutes over the picker, and the entries can change meanwhile.
+        if let stop = reasonToStop(ctx.orgs, ctx.check) { return stop }
+        return addManualAccount(org: org, orgs: ctx.orgs, sessionKey: ctx.sessionKey,
+                                cookieHeader: ctx.cookieHeader, email: ctx.email)
+    }
+
+    /// Add or refresh the chosen org for a pasted sign-in, then refresh every other stored org the same
+    /// credentials cover. Shared by the picker and by the route with only one org to choose.
+    private func addManualAccount(org: Organization, orgs: [Organization], sessionKey: String,
+                                  cookieHeader: String?, email: String) -> ManualSignInResult {
+        // Read before the write, which switches: of two entries for one org the active one is
+        // refreshed, and that means the one the user was viewing.
+        let siblings = storedEntries(in: orgs, person: email).filter { $0.organizationId != org.uuid }
+        let result = addOrReactivateManualAccount(org: org, sessionKey: sessionKey, cookieHeader: cookieHeader, email: email)
         // The sibling refresh runs ONLY behind this success check (KTD3). Picking an un-stored org
         // while at the entry limit returns .accountLimitReached, and repairing siblings first would
         // report a limit error having already rewritten several entries' credentials.
-        guard case .success(let name, _) = result else { return result }
-        // The same credentials that just repaired (or added) the picked org are good for every other
+        guard case .success(let name, let refreshedCount) = result else { return result }
+        // The same credentials that just repaired (or added) the chosen org are good for every other
         // stored org they enumerate, so repair those too instead of making the user pick, paste, and
-        // repeat per org (R2, issue #41). The picked entry is skipped: addOrReactivateManualAccount
+        // repeat per org (R2, issue #41). The chosen entry is skipped: addOrReactivateManualAccount
         // already wrote it, and it is now the active one.
         //
         // Jar order (KTD3): addOrReactivateManualAccount ends in switchTo, which primed the jar with
-        // the picked account's fresh cookies. Every entry written below is non-active, and
+        // the chosen account's fresh cookies. Every entry written below is non-active, and
         // AccountStore.updateSessionKey re-primes the jar only for the active entry, so this loop is
         // jar-neutral and switchTo stays the last jar-touching step. Unlike the all-already-stored
         // branch this route DOES switch, which is pre-existing behaviour R3 preserves.
-        //
-        // Accepted limit (D7): an entry is keyed only by org and labelled with whoever added it
-        // first, and there is deliberately no owner check here - see the all-already-stored branch
-        // in discoverAndAddManualAccount for why the stored email cannot serve as one.
-        let siblings = Self.matchedAccounts(orgs: ctx.orgs, accounts: accountStore.accounts)
-            .filter { $0.organizationId != org.uuid }
         for sibling in siblings {
-            accountStore.updateSessionKey(sibling.id, ctx.sessionKey, cookieHeader: ctx.cookieHeader)
-            refreshStoredPlan(for: sibling, from: ctx.orgs)
-            // `ctx.email` is the label the discovery step resolved, so the pick route repairs the
-            // picked org's stored siblings with the same address the add site used (R7).
-            repairPlaceholderEmail(for: sibling, with: ctx.email)
+            repairStoredEntry(sibling, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, email: email)
         }
         if !siblings.isEmpty {
-            logger.info("Manual sign-in pick: refreshed \(siblings.count) sibling account(s) of the picked org")
+            logger.info("Manual sign-in: refreshed \(siblings.count) sibling account(s) of the chosen org")
         }
-        // Re-report the success with the repaired total. Without this the picker route would confirm
+        // Re-report the success with the repaired total. Without this the paste box would confirm
         // "Signed in as X" having also rescued X's siblings, which is the silent half of the same
-        // bug R6 exists to close (R6, issue #41).
-        return .success(name, refreshedCount: siblings.count + (pickedOrgWasStored ? 1 : 0))
+        // bug R6 exists to close (R6, issue #41). An org that was already stored is itself a repair
+        // and is in `refreshedCount`; a newly added one is not.
+        return .success(name, refreshedCount: refreshedCount + siblings.count)
     }
 
     /// Parse a pasted credential into a `sessionKey` and (when present) the full cookie header.
     /// Returns nil when no usable `sessionKey` can be extracted. Pure + static for unit testing.
+    ///
+    /// A copied header can come with its name ("Cookie: ...") or over several lines. The name comes off
+    /// each line, or it would become part of the first cookie's name, and the lines are joined. A plain
+    /// header comes back unchanged.
     static func parsePastedCredentials(_ raw: String) -> (sessionKey: String, cookieHeader: String?)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = ClaudeAPI.cookieHeaderOnOneLine(raw)
         guard !trimmed.isEmpty else { return nil }
 
         // Full cookie header: contains a `sessionKey=…` pair somewhere in the string.
         if trimmed.contains("sessionKey=") {
-            for pair in trimmed.components(separatedBy: ";") {
-                let kv = pair.trimmingCharacters(in: .whitespaces)
-                guard kv.hasPrefix("sessionKey=") else { continue }
-                let value = String(kv.dropFirst("sessionKey=".count))
-                guard !value.isEmpty else { return nil }
-                // Keep the full header when other cookies are present (carries HttpOnly `__cf_bm`);
-                // otherwise treat it as a bare key.
-                let hasOtherCookies = trimmed.contains(";")
-                return (value, hasOtherCookies ? trimmed : nil)
-            }
-            return nil
+            let pairs = trimmed.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+            let keys = pairs.filter { $0.hasPrefix("sessionKey=") }
+            guard let key = keys.last, key != "sessionKey=" else { return nil }
+            // A browser can list one session for claude.ai and another for .claude.ai. The cookie jar
+            // keeps the last, so that one is stored and checked too, and the others come out.
+            let header = Set(keys).count == 1 ? trimmed
+                : pairs.filter { !$0.hasPrefix("sessionKey=") || $0 == key }.joined(separator: "; ")
+            // Keep the full header when other cookies are present (carries HttpOnly `__cf_bm`);
+            // otherwise treat it as a bare key.
+            return (String(key.dropFirst("sessionKey=".count)), header.contains(";") ? header : nil)
         }
 
         // Bare `sessionKey`: a single token with no cookie syntax or whitespace.
@@ -1704,7 +1994,7 @@ class AuthManager: NSObject, ObservableObject {
         // healthy account expired and stops polling, and Branch B below fires no success callback,
         // so nothing would start it again.
         //
-        // `defer` rather than a call on each route: this function has ten exits including a throw,
+        // `defer` rather than a call on each route: this function has many exits including a throw,
         // and a missed one leaves polling dead until the app restarts - worse than the race being
         // fixed. The pause covers the network window ONLY: the `.needsChoice` route returns here to
         // show the SwiftUI picker, which waits on a person, so the resume fires and
@@ -1727,73 +2017,74 @@ class AuthManager: NSObject, ObservableObject {
             }
 
             // U6 diagnostics: manual-path org-discovery HTTP status code only.
-            DiagnosticsLogger.shared.emitMilestone(kind: "org-discovery-status", payload: [
+            diagnostics.emitMilestone(kind: "org-discovery-status", payload: [
                 "status": http.statusCode,
                 "path": "manual"
             ])
 
-            if http.statusCode == 401 || http.statusCode == 403 {
-                // 403 with only a bare key is most often a Cloudflare block (missing HttpOnly
-                // `__cf_bm`) — steer the user to paste the full header. Pattern #5: the server is
-                // authoritative; we do not guess validity client-side.
+            if let refusal = Self.refusal(http, body: data) {
                 restoreActiveJar()
-                return .authFailed(suggestFullHeader: cookieHeader == nil)
+                switch refusal {
+                case .regionUnavailable: return .regionUnavailable
+                case .connectionBlocked where cookieHeader != nil: return .connectionBlocked
+                // 403 with only a bare key is most often a Cloudflare block (missing HttpOnly
+                // `__cf_bm`), so steer the user to paste the full header. Pattern #5: the server is
+                // authoritative; we do not guess validity client-side.
+                default: return .authFailed(suggestFullHeader: cookieHeader == nil)
+                }
             }
 
             let orgs = try JSONDecoder().decode([Organization].self, from: data)
-            guard !orgs.isEmpty else {
+            // Also true for an empty list.
+            guard !orgs.allSatisfy({ Organization.isAPIOnly($0.capabilities) }) else {
                 restoreActiveJar()
                 return .noOrganizations
             }
 
-            // Same lookup and same fallback as the browser path (R7, KTD7): `/api/account` answers
-            // 200 under a bare `sessionKey` cookie, so a paste with no full header still gets a real
-            // address rather than "Account N".
-            let email = await resolveEmail(sessionKey: sessionKey, orgs: orgs, rawData: data) ?? "Account \(accountStore.accounts.count + 1)"
+            // Same check and same fallback as the browser path: `/api/account` answers 200 under a
+            // bare `sessionKey` cookie, so a paste with no full header still gets a real address
+            // rather than "Account N".
+            var check = await checkOwners(of: orgs, sessionKey: sessionKey, cookieHeader: cookieHeader)
+            if let stop = reasonToStop(orgs, check) {
+                restoreActiveJar()
+                return stop
+            }
+            nameAskedEntries(&check)
+            let email = check.signIn.address ?? "Account \(accountStore.accounts.count + 1)"
 
             // Org choice via the same pure `Self.selectOrg` rule as the WebView path; this site
             // returns a ManualSignInResult for the SwiftUI picker instead of driving an NSAlert.
             let selectedOrg: Organization
-            switch Self.selectOrg(orgs: orgs, accounts: accountStore.accounts) {
+            switch Self.selectOrg(orgs: orgs, accounts: accountStore.accounts, person: email) {
             case .single(let org):
                 selectedOrg = org
             case .needsChoice(let choices):
                 // Restore the active account's jar while the picker is shown; completeManualSignIn
                 // re-primes the jar to the chosen account via switchTo.
                 restoreActiveJar()
-                pendingManualSignIn = (sessionKey, cookieHeader, email, orgs)
+                pendingManualSignIn = (sessionKey, cookieHeader, email, orgs, check)
                 return .needsOrgChoice(choices)
             case .allAlreadyAdded:
                 // Every org on this account is already stored. Refresh EVERY stored entry these
                 // credentials list, not only the one being viewed (R1, issue #41): before this, a
                 // user with two orgs on one email had to switch org in Settings and paste the same
                 // credentials a second time. Early-return here so this bypasses the trailing
-                // `if case .success = result {} else { restoreActiveJar() }` guard below - Branch A
+                // `guard case .success` below, which restores the jar on its way out - Branch A
                 // must NOT restore, or it would undo the refresh it just primed into the jar.
-                let toRefresh = Self.matchedAccounts(orgs: orgs, accounts: accountStore.accounts)
+                let toRefresh = storedEntries(in: orgs, person: email)
                 guard !toRefresh.isEmpty else {
-                    // Unreachable by construction: `.allAlreadyAdded` is returned only when every
-                    // org in `orgs` is already stored, and `orgs` is non-empty by the check above,
-                    // so at least one stored entry always matches. Kept as a defensive exit instead
+                    // Unreachable by construction: `.allAlreadyAdded` is returned only when every org
+                    // with a plan is already stored, and there is one by the check above, so at least
+                    // one stored entry always matches. Kept as a defensive exit instead
                     // of a force-unwrap; it is not a real terminal anyone is expected to hit.
                     restoreActiveJar()
                     return .accountLimitReached
                 }
-                // Accepted limit (D7): an entry is keyed only by org and labelled with whoever added
-                // it first. If two claude.ai logins share one org and both are stored on this Mac,
-                // this write puts the second login's credentials onto an entry carrying the first's
-                // label, and that entry then reports the second person's usage. There is
-                // deliberately no owner check: the stored email is frequently the fallback text
-                // "Account 3", and it is read from the FIRST org in the response rather than
-                // per-org, so gating on it would refuse ordinary repairs and reintroduce the issue
-                // #32 bug. This already happened on the single refreshed entry; the loop widens it.
                 var refreshedIds: Set<UUID> = []
                 for account in toRefresh {
-                    accountStore.updateSessionKey(account.id, sessionKey, cookieHeader: cookieHeader)
-                    refreshStoredPlan(for: account, from: orgs)
                     // The paste twin of the browser all-stored repair: this is the route an existing
                     // user reaches, so it is where their placeholder labels get corrected (R7).
-                    repairPlaceholderEmail(for: account, with: email)
+                    repairStoredEntry(account, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: orgs, email: email)
                     refreshedIds.insert(account.id)
                 }
                 // Gate on the refreshed SET, never on a single matched entry (KTD1). `matchedAccount`
@@ -1826,10 +2117,15 @@ class AuthManager: NSObject, ObservableObject {
                                                activeAccountRefreshed: activeAccountRefreshed)
             }
 
-            let result = addOrReactivateManualAccount(org: selectedOrg, sessionKey: sessionKey, cookieHeader: cookieHeader, email: email)
+            // The siblings here can only be this person's stored API entries, which `selectOrg` left out.
+            let result = addManualAccount(org: selectedOrg, orgs: orgs, sessionKey: sessionKey,
+                                          cookieHeader: cookieHeader, email: email)
             // Only a successful add/reactivate (which re-primes the jar to the new account via
             // switchTo) should leave the jar mutated; a limit-reached result must restore.
-            if case .success = result {} else { restoreActiveJar() }
+            guard case .success = result else {
+                restoreActiveJar()
+                return result
+            }
             return result
         } catch {
             logger.error("Manual sign-in org discovery failed: \(error.localizedDescription)")
@@ -1851,19 +2147,13 @@ class AuthManager: NSObject, ObservableObject {
             // A brand-new entry repairs nothing, so the count is zero and the confirmation stays the
             // plain "Signed in as X" it always was (R6).
             return .success(accountStore.disambiguatedName(for: account), refreshedCount: 0)
-        } else if let existing = accountStore.accounts.first(where: { $0.organizationId == org.uuid }) {
-            accountStore.updateSessionKey(existing.id, sessionKey, cookieHeader: cookieHeader)
-            // Same reason as the browser twin: a re-auth is when a changed plan becomes visible (R4).
-            accountStore.updatePlan(existing.id, rateLimitTier: org.rateLimitTier,
-                                    capabilities: org.capabilities, billingType: org.billingType)
-            // Same as the browser twin: a re-auth is when a placeholder label can be replaced (R7).
-            repairPlaceholderEmail(for: existing, with: email)
+        } else if let existing = accountStore.entry(org: org.uuid, person: email) {
+            repairStoredEntry(existing, sessionKey: sessionKey, cookieHeader: cookieHeader, orgs: [org], email: email)
             accountStore.switchTo(existing.id)
             logger.info("Manual sign-in reactivated an existing account")
             onAuthSuccess?()
             // An existing entry rewritten with fresh credentials IS a repair, so it counts as one.
-            // `completeManualSignIn` replaces this count with its own total once it has added the
-            // siblings the pick also rescued.
+            // The caller adds the siblings the same sign-in also rescued.
             //
             // Re-read the entry for the confirmation instead of naming `existing`: `Account` is a
             // struct, so that copy still carries the label the repair above has just replaced, and
@@ -1877,34 +2167,15 @@ class AuthManager: NSObject, ObservableObject {
 
     // MARK: - Sign Out
 
+    /// Leaves the login state alone: it belongs to whatever sign-in is open, and a user at the entry
+    /// limit removes one account while signing in to another.
     func signOut(accountId: UUID) {
         accountStore.removeAccount(accountId)
-        hasCapturedSession = false
-        loginState = .idle
         WKWebsiteDataStore.default().removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
         ) { }
         logger.info("Signed out account \(accountId.uuidString)")
-    }
-
-    func signOutAll() {
-        let ids = accountStore.accounts.map(\.id)
-        for id in ids { accountStore.removeAccount(id) }
-        hasCapturedSession = false
-        loginState = .idle
-        WKWebsiteDataStore.default().removeData(
-            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-            modifiedSince: .distantPast
-        ) { }
-        logger.info("Signed out all accounts")
-    }
-
-    func handleAuthFailure() {
-        // Mark the active account as failed — user switches manually
-        hasCapturedSession = false
-        loginState = .idle
-        logger.info("Auth failure for active account")
     }
 
     // MARK: - Allowed Domains
@@ -1983,6 +2254,8 @@ class AuthManager: NSObject, ObservableObject {
         host == "appleid.apple.com" ||
         host.hasSuffix(".appleid.apple.com") ||
         host.hasSuffix(".icloud.com") ||
+        // Cloudflare draws its "verify you are human" box in a frame on exactly this host.
+        host == "challenges.cloudflare.com" ||
         host.hasSuffix(".challenges.cloudflare.com") ||
         host == "cf-chl-widget.cloudflare.com" ||
         // Issue #52: the claude.ai login page loads its captcha challenge into a subframe from
@@ -2013,14 +2286,14 @@ class AuthManager: NSObject, ObservableObject {
 
     /// claude.ai itself or one of its subdomains: the apex with `==` and subdomains with a
     /// leading-dot `hasSuffix` (pattern #2), so `evil-claude.ai` does not match. Shared by the
-    /// session-cookie pin and the SSO-active reset so the two cannot drift apart.
-    static func isClaudeHost(_ host: String) -> Bool {
+    /// session-cookie pin, the SSO-active reset and the redirect rule so they cannot drift apart.
+    nonisolated static func isClaudeHost(_ host: String) -> Bool {
         host == "claude.ai" || host.hasSuffix(".claude.ai")
     }
 
     /// Whether `host` is one of `ssoNavigationHosts`. Consulted for main-frame and subframe
-    /// navigation in the login window only, never for popups: a popup covers the whole login view
-    /// with no close control, so `allowsOAuthPopup` keeps `isAllowedDomain` alone.
+    /// navigation in the login window only, never for popups: a popup covers the whole login view,
+    /// so `allowsOAuthPopup` keeps `isAllowedDomain` alone.
     // internal for @testable access in AuthManagerTests
     static func isSSONavigationHost(_ host: String) -> Bool {
         ssoNavigationHosts.contains(host)
@@ -2059,6 +2332,10 @@ class AuthManager: NSObject, ObservableObject {
     /// and it belongs in the opt-in diagnostics record, not in the `login-state` line every error
     /// emits.
     static let ssoBlockedMessage = "This sign-in window can't open that page. If your company uses single sign-on (SSO), choose Sign in manually to copy your session from your browser into Settings."
+
+    /// The sign-in page never arrived, or only part of it: no connection, no DNS, a VPN that drops.
+    /// WebKit draws no error page of its own.
+    static let pageLoadFailedMessage = "The sign-in page couldn't be reached. Check your internet connection or VPN, then try again."
 
     /// The SSO card's copy (issue #49), for a block after the sign-in reached WorkOS or Microsoft.
     /// Static literals for the same reason as `ssoBlockedMessage`.
@@ -2140,6 +2417,33 @@ class AuthManager: NSObject, ObservableObject {
     }
 }
 
+/// A link at the side of the title bar. AppKit honours `isHidden` only on an item above or below the
+/// title bar, so hiding this one hides its view, and gives its room to the other link and the title.
+private final class TitlebarLinkController: NSTitlebarAccessoryViewController {
+    var shownWidth: CGFloat = 0
+    override var isHidden: Bool {
+        didSet {
+            view.isHidden = isHidden
+            view.setFrameSize(NSSize(width: isHidden ? 0 : shownWidth, height: view.frame.height))
+        }
+    }
+}
+
+/// The card over the sign-in page. It lies inside the web view, and AppKit passes on a mouse event a
+/// view does not take, so without these a click on the card would press what the page has under it.
+private final class LoginOverlayView: NSVisualEffectView {
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
 // MARK: - WKNavigationDelegate
 
 extension AuthManager: WKNavigationDelegate {
@@ -2206,24 +2510,39 @@ extension AuthManager: WKNavigationDelegate {
         }
     }
 
-    /// A main-frame load that started and then failed. Emits `nav-failed` with exactly the
-    /// error `code` and `domain`, never the error object, its description or its `userInfo`,
-    /// which carries the failing URL with any `code=` or `state=` query. It never touches
-    /// `loginState`: after a block this fires as `WebKitErrorDomain` 102 (frame load interrupted
-    /// by policy change) or `NSURLErrorDomain` -999, and the block record already said what
-    /// happened. A repeat of the previous failure (same `domain` and `code`) is collapsed the way
-    /// `recordBlockedNavigation` collapses a retried hop, so a page looping on one blocked
-    /// redirect writes one `nav-failed` record, not one per attempt. WebKit only calls this for
-    /// main-frame loads.
+    /// A main-frame load that started and then failed, before its first bytes arrived or (through
+    /// `didFail` below) partway through the page. Emits `nav-failed` with exactly the error `code`
+    /// and `domain`, never the error object, its description or its `userInfo`, which carries the
+    /// failing URL with any `code=` or `state=` query. A repeat of the previous failure (same
+    /// `domain` and `code`) is collapsed the way `recordBlockedNavigation` collapses a retried hop,
+    /// so a page looping on one blocked redirect writes one `nav-failed` record, not one per attempt.
+    /// WebKit only calls this for main-frame loads.
+    ///
+    /// A page that could not be reached shows the error card, or the window would stay blank. A block
+    /// arrives here as `WebKitErrorDomain` 102 (frame load interrupted by policy change) and a
+    /// replaced or cancelled load as `NSURLErrorDomain` -999. Those leave `loginState` alone, and so
+    /// does a failure once the session is captured, when the page is no longer needed.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsError = error as NSError
-        logger.info("Provisional navigation failed: \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
-        guard lastNavFailure?.domain != nsError.domain || lastNavFailure?.code != nsError.code else { return }
-        lastNavFailure = (nsError.domain, nsError.code)
-        diagnostics.emitMilestone(kind: "nav-failed", payload: [
-            "code": nsError.code,
-            "domain": nsError.domain
-        ])
+        logger.info("Navigation failed: \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
+        if lastNavFailure?.domain != nsError.domain || lastNavFailure?.code != nsError.code {
+            lastNavFailure = (nsError.domain, nsError.code)
+            diagnostics.emitMilestone(kind: "nav-failed", payload: [
+                "code": nsError.code,
+                "domain": nsError.domain
+            ])
+        }
+
+        guard nsError.domain != "WebKitErrorDomain", nsError.code != NSURLErrorCancelled,
+              loginWebView != nil, loginState == .idle, !hasCapturedSession else { return }
+        // A popup covers the page, so "Try again" would reload under a blank pane.
+        retirePopup()
+        loginState = .error(Self.pageLoadFailedMessage)
+    }
+
+    /// WebKit reports a failure here once the first bytes are in, for example a connection that drops.
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
     }
 
     /// Additive #17 backstop (KTD-2): if a claude.ai navigation response carries a
@@ -2257,8 +2576,8 @@ extension AuthManager: WKNavigationDelegate {
         // Check cookies on every page load (immediate check + polling handles the rest)
         reReadCookieStore(webView)
 
-        // Reset timeout on every navigation — proves user is still actively signing in.
-        // Prevents the window from closing while the user checks email for their code.
+        // Reset timeout on every navigation: proves user is still actively signing in. The email and
+        // code steps are one page, so leaving for the email is caught by the window's focus instead.
         armLoginTimeout()
     }
 }
@@ -2277,9 +2596,10 @@ extension AuthManager: WKUIDelegate {
         // Pattern #7: allowsOAuthPopup checks the about: scheme BEFORE the host, so Google's
         // about:blank OAuth bootstrap (no host) is permitted while disallowed hosts are blocked.
         guard allowsOAuthPopup(for: url) else {
-            // Scheme + host only, never absoluteString — a custom-scheme OAuth redirect can carry
-            // a live `code=` in its path/query (Release info-leak). Mirrors nav-decision logging.
-            logger.info("Blocked popup to disallowed URL (scheme \(url.scheme ?? "?", privacy: .public) host \(url.host ?? "?", privacy: .public))")
+            // Scheme only, never absoluteString: a custom-scheme OAuth redirect can carry a live
+            // `code=` in its path/query (Release info-leak). Not the host either, which can name the
+            // user's employer. `recordBlockedNavigation` below logs it as private.
+            logger.info("Blocked popup to disallowed URL (scheme \(url.scheme ?? "?", privacy: .public))")
             // A script `window.open` reaches here first and runs no `decidePolicyFor` when this
             // returns nil, so this is the only place a blocked popup can be recorded (verified
             // with a delegate-order harness, 2026-09-04). A hostless URL records as `(invalid)`.
@@ -2291,6 +2611,17 @@ extension AuthManager: WKUIDelegate {
             ))
             return nil
         }
+
+        // A clicked link (Terms, Privacy, Google's Help) is a page to read. Mounted here it would
+        // cover the sign-in form. Providers open their sign-in popups from script.
+        if navigationAction.navigationType == .linkActivated, url.scheme == "https" {
+            openInBrowser(url)
+            return nil
+        }
+
+        // A window the popup asks for gets none: replacing the popup would end the provider's sign-in
+        // and put the new page on a view that is no longer on screen.
+        guard webView !== popupWebView else { return nil }
 
         // Fully retire any previous popup before creating a new one, so a late webViewDidClose
         // from a replaced popup cannot fall through to this manager (review finding).
@@ -2397,6 +2728,15 @@ extension AuthManager: WKHTTPCookieStoreObserver {
 // MARK: - NSWindowDelegate
 
 extension AuthManager: NSWindowDelegate {
+    /// The user leaves for their email, or comes back with the code: ten more minutes from here.
+    func windowDidResignKey(_ notification: Notification) { restartLoginTimeout() }
+    func windowDidBecomeKey(_ notification: Notification) { restartLoginTimeout() }
+
+    /// Never starts one. A closing window can lose focus after its teardown.
+    private func restartLoginTimeout() {
+        if loginTimeoutDeadline != nil { armLoginTimeout() }
+    }
+
     func windowWillClose(_ notification: Notification) {
         // Reset auth state so user can try again
         if loginState == .signingIn {
@@ -2420,9 +2760,9 @@ extension AuthManager: NSWindowDelegate {
 /// The one field the app reads from `GET /api/account`: the signed-in person's address (R7).
 ///
 /// It is here because `email_address` is absent from the organizations response entirely - confirmed
-/// against two live accounts - so `extractEmail`'s every branch returned nil and every account was
-/// stored as "Account 1", "Account 2". This endpoint carries the address at the top level and answers
-/// 200 under a bare `sessionKey` cookie, so the paste route reaches it as well as the browser one.
+/// against two live accounts - so every account was once stored as "Account 1", "Account 2". This
+/// endpoint carries the address at the top level and answers 200 under a bare `sessionKey` cookie, so
+/// the paste route reaches it as well as the browser one.
 ///
 /// Hand-mapped key for the same reason `Organization` hand-maps its own: this response is read by a
 /// plain `JSONDecoder()` with no `keyDecodingStrategy`. Every other field on the endpoint is ignored,
@@ -2439,12 +2779,11 @@ struct Organization: Codable, Equatable {
     let uuid: String
     let name: String?
     let billingType: String?
-    let emailAddress: String?
     /// The org's plan, e.g. "default_claude_max_20x" or "auto_prepaid_tier_3" (both observed live).
     /// This is the only field on the response that names a plan: `billingType` is how the org pays
     /// ("stripe_subscription", "prepaid") and two different plans can share one, so it can never
-    /// identify a plan on its own. `PlanRatio.forTier` turns this string into the 5h-over-weekly
-    /// ratio the Session dial converts a weekly remainder with (R4).
+    /// identify a plan on its own. `PlanRatio.forPlan` turns this string, with the capabilities below,
+    /// into the 5h-over-weekly ratio the Session dial converts a weekly remainder with.
     let rateLimitTier: String?
     /// What the org is entitled to, e.g. ["claude_max", "chat"] or ["api"] (both observed live).
     /// Stored next to the tier because Free has no positive marker of its own: claude.ai's own
@@ -2455,14 +2794,20 @@ struct Organization: Codable, Equatable {
 
     /// Written out rather than left to the synthesized memberwise init only so the two plan fields
     /// can carry defaults. Every existing construction site predates them and has no plan to supply.
-    init(uuid: String, name: String?, billingType: String?, emailAddress: String?,
+    init(uuid: String, name: String?, billingType: String?,
          rateLimitTier: String? = nil, capabilities: [String]? = nil) {
         self.uuid = uuid
         self.name = name
         self.billingType = billingType
-        self.emailAddress = emailAddress
         self.rateLimitTier = rateLimitTier
         self.capabilities = capabilities
+    }
+
+    /// True for an API (Console) organization: it has "api" and not "chat", and claude.ai has no usage
+    /// for it. Missing capabilities say nothing either way.
+    static func isAPIOnly(_ capabilities: [String]?) -> Bool {
+        guard let capabilities else { return false }
+        return capabilities.contains("api") && !capabilities.contains("chat")
     }
 
     /// The org's real name, sanitized (newline/RTL-mark strip, 100-char cap), or nil when the org
@@ -2473,7 +2818,7 @@ struct Organization: Codable, Equatable {
         guard let name, !name.isEmpty else { return nil }
         let sanitized = name.filter { !$0.isNewline && $0 != "\u{200F}" && $0 != "\u{200E}" }
         let capped = String(sanitized.prefix(100))
-        return capped.isEmpty ? nil : capped
+        return capped.allSatisfy(\.isWhitespace) ? nil : capped
     }
 
     var displayName: String {
@@ -2495,9 +2840,9 @@ struct Organization: Codable, Equatable {
     /// strings to objects would fail the whole array and stop every sign-in behind "Connection
     /// error. Please try again." - a message pointing at the network for a problem that is not the
     /// network, with no way for the user to get out of it until a new build ships. `capabilities`
-    /// is the container-shaped field and the likeliest to grow, but `name`, `billing_type`,
-    /// `email_address` and `rate_limit_tier` all had the identical property, so they are all
-    /// lenient here rather than four of them waiting to do the same thing.
+    /// is the container-shaped field and the likeliest to grow, but `name`, `billing_type`
+    /// and `rate_limit_tier` all had the identical property, so they are all lenient here rather
+    /// than three of them waiting to do the same thing.
     ///
     /// `uuid` stays required: an org with no uuid cannot be stored or polled, so throwing is the
     /// honest answer (`testDecodeMissingUuidThrows` pins it). The cost of the rest being lenient is
@@ -2509,7 +2854,6 @@ struct Organization: Codable, Equatable {
         uuid = try container.decode(String.self, forKey: .uuid)
         name = try? container.decode(String.self, forKey: .name)
         billingType = try? container.decode(String.self, forKey: .billingType)
-        emailAddress = try? container.decode(String.self, forKey: .emailAddress)
         rateLimitTier = try? container.decode(String.self, forKey: .rateLimitTier)
         capabilities = try? container.decode([String].self, forKey: .capabilities)
     }
@@ -2518,8 +2862,7 @@ struct Organization: Codable, Equatable {
         case uuid
         case name
         case billingType = "billing_type"
-        case emailAddress = "email_address"
-        // Mapped by hand, exactly like the two above, and it has to be: the organizations response
+        // Mapped by hand, exactly like the one above, and it has to be: the organizations response
         // is read by a plain `JSONDecoder()` with no `keyDecodingStrategy`, unlike `UsageService`
         // which sets `.convertFromSnakeCase`. Drop this line and `rate_limit_tier` decodes as nil
         // forever without a single error - the dial just quietly stops converting.

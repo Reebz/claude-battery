@@ -96,6 +96,17 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertEqual(accounts, [])
     }
 
+    // MARK: - Edge Case: readAccounts on a value that is not a list
+
+    func testReadAccountsOnAValueThatIsNotAListReturnsEmptyArray() {
+        let storage = makeStorage()
+
+        for value in [#"{"email":"a@x.com"}"#, "not JSON", ""] {
+            defaults.set(Data(value.utf8), forKey: "cb_accounts")
+            XCTAssertEqual(storage.readAccounts(), [], value)
+        }
+    }
+
     // MARK: - Edge Case: Legacy migration with only sessionKey (no orgId)
 
     func testLegacyMigrationWithOnlySessionKeyMarksMigratedReturnsEmpty() {

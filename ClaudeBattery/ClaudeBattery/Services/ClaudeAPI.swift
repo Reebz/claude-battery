@@ -26,11 +26,40 @@ enum ClaudeAPI {
         config.httpShouldSetCookies = true
         config.httpCookieAcceptPolicy = .always
         config.urlCredentialStorage = nil
+        // Every answer depends on whose cookies asked, and a cache only looks at the address.
+        config.urlCache = nil
         config.waitsForConnectivity = true
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
     }()
+
+    /// Follows a redirect only to claude.ai over https. URLSession sends a `Cookie` header that was set
+    /// by hand (`makeIsolatedRequest`) on to whatever host a redirect names. A refused redirect hands
+    /// the 3xx answer to the caller, which reads it as no answer.
+    final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            let host = request.url?.host ?? ""
+            let isClaude = request.url?.scheme == "https" && AuthManager.isClaudeHost(host)
+            completionHandler(isClaude ? request : nil)
+        }
+    }
+
+    /// A cookie header copied over several lines, or with its name ("Cookie: ...") still on, as one
+    /// header value. The name comes off each line, or it would become part of the first cookie's name.
+    /// Text on one plain line comes back as it was, without the spaces around it.
+    static func cookieHeaderOnOneLine(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { line -> String in
+                let line = line.trimmingCharacters(in: .whitespaces)
+                guard let name = line.range(of: "cookie:", options: [.caseInsensitive, .anchored]) else { return line }
+                return line[name.upperBound...].trimmingCharacters(in: .whitespaces)
+            }
+            .filter { !$0.isEmpty }
+            .reduce("") { $0.isEmpty ? $1 : $0 + ($0.hasSuffix(";") ? " " : "; ") + $1 }
+    }
 
     /// Replace any claude.ai cookies in the per-session jar with the provided cookie set.
     /// Call at Account-becomes-active moments (app init, account switch, re-auth) so the jar
@@ -84,6 +113,20 @@ enum ClaudeAPI {
                 cookieStorage.setCookie(cookie)
             }
         }
+    }
+
+    /// Build a request that carries its own cookies and leaves the shared jar alone in both
+    /// directions: the jar is not read for the `Cookie` header, and the answer's `Set-Cookie` is not
+    /// written to it. For questions about a session that may not be the active account's, such as
+    /// whose session a sign-in just captured. The jar can change hands while such a request waits.
+    static func makeIsolatedRequest(path: String, sessionKey: String, cookieHeader: String?) -> URLRequest? {
+        guard var request = makeRequest(path: path, sessionKey: sessionKey) else { return nil }
+        request.httpShouldHandleCookies = false
+        // v1.77 stored a pasted header with its line breaks. URLSession drops such a header, the request
+        // goes out with no session at all, and claude.ai's refusal would make a live session look dead.
+        let header = cookieHeaderOnOneLine(cookieHeader ?? "")
+        request.setValue(header.isEmpty ? "sessionKey=\(sessionKey)" : header, forHTTPHeaderField: "Cookie")
+        return request
     }
 
     /// Build a request for a claude.ai endpoint. URLSession constructs the `Cookie` header
