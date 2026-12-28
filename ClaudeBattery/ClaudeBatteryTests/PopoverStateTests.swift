@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import WebKit
 import XCTest
 @testable import ClaudeBattery
 
@@ -17,6 +18,8 @@ final class PopoverStateTests: XCTestCase {
     private var view: NSView!
     private var accountSwitches: AnyCancellable?
     private var signIns = 0
+    /// What a sign-in button also does, for a test that has a sign-in window of its own.
+    private var signIn: (() -> Void)?
     private var settingsOpened = 0
     /// Set while a request is held back, so a test can look at the popover meanwhile.
     private var heldRequest: CheckedContinuation<Void, Never>?
@@ -70,7 +73,10 @@ final class PopoverStateTests: XCTestCase {
         view = NSHostingView(rootView: UsagePopoverView(
             accountStore: store, authManager: auth, usageService: usage,
             updateChecker: UpdateChecker(session: http), clock: clock ?? PopoverClock(),
-            onSignIn: { [weak self] in self?.signIns += 1 },
+            onSignIn: { [weak self] in
+                self?.signIns += 1
+                self?.signIn?()
+            },
             onOpenSettings: { [weak self] in self?.settingsOpened += 1 }))
         window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 300, height: 900),
                           styleMask: [.borderless], backing: .buffered, defer: false)
@@ -238,6 +244,22 @@ final class PopoverStateTests: XCTestCase {
         auth.loginState = .idle
         await assertShows("Fetching usage...")
         assertOffersEveryAccountAndSettings("after the sign-in")
+    }
+
+    func testSignInError_tryAgainLoadsTheSignInPageOnce() async {
+        openPopover()
+        let login = LoadRecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        auth.loginWebView = login
+        auth.loginWindowController = NSWindowController(window: nil)
+        signIn = auth.presentLogin
+        auth.loginState = .error("Connection error. Please try again.")
+        await assertShows("Try Again")
+
+        press("Try Again")
+
+        XCTAssertEqual(signIns, 1)
+        XCTAssertEqual(login.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login"])
+        await assertShows("Fetching usage...", "after the retry:")
     }
 
     func testSignedOut_offersSignInAndSettings() async {

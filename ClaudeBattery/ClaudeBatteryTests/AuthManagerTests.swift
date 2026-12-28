@@ -3054,6 +3054,264 @@ final class AuthManagerTests: XCTestCase {
         }
     }
 
+    // MARK: - Try again in the sign-in window
+
+    /// An open sign-in window with its own cookies: the ones claude.ai leaves behind for session `key`.
+    @MainActor
+    private func openLoginWindow(_ auth: AuthManager, holding key: String) async -> (page: LoadRecordingWebView, cookies: WKHTTPCookieStore) {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let page = LoadRecordingWebView(frame: .zero, configuration: config)
+        let cookies = config.websiteDataStore.httpCookieStore
+        await cookies.setCookie(makeCookie(value: key))
+        await cookies.setCookie(makeCookie(name: "sessionKeyV3", value: "\(key)-v3", domain: ".claude.ai"))
+        await cookies.setCookie(makeCookie(name: "__cf_bm", value: "cf"))
+        auth.loginWebView = page
+        return (page, cookies)
+    }
+
+    @MainActor
+    func testTryAgain_afterARefusedSession_reloadsOnceWithoutItAndKeepsTheOtherCookies() async {
+        for (name, status, body) in [
+            ("401", 401, ""),
+            ("403", 403, #"{"error":{"details":{"error_code":"account_session_invalid"}}}"#),
+            ("no organizations", 200, "[]"),
+            ("only an API organization", 200, #"[{"uuid":"org-api","capabilities":["api"]}]"#)
+        ] {
+            mockSession = MockHTTPSession()
+            mockSession.responseStatusCode = status
+            mockSession.responseData = Data(body.utf8)
+            let auth = appStoring()
+            let window = await openLoginWindow(auth, holding: "sk-refused")
+            let refused = await window.cookies.allCookies()
+            auth.captureSessionCookie(from: refused)
+            let failed = await waitUntil { auth.loginState.isError }
+            XCTAssertTrue(failed, name)
+
+            auth.overlayRetryTapped()
+            auth.overlayRetryTapped()
+            // The cookie timer can fire before the refused cookies are gone.
+            auth.captureSessionCookie(from: refused)
+            await waitUntil { !window.page.loads.isEmpty }
+            let left = await window.cookies.allCookies()
+            auth.captureSessionCookie(from: left)
+            // Time for the second press to do whatever it is going to do.
+            try? await Task.sleep(nanoseconds: 100_000_000)
+
+            XCTAssertEqual(left.map(\.name), ["__cf_bm"], name)
+            XCTAssertEqual(window.page.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login"], name)
+            XCTAssertEqual(auth.loginState, .idle, "\(name): the user is left on the sign-in form")
+            XCTAssertEqual(mockSession.capturedRequests.count, 1, "\(name): the refused session was sent again")
+        }
+    }
+
+    /// A new window loads the page itself, once its first sheet is closed.
+    @MainActor
+    func testTryAgain_afterARefusedSession_doesNothingToAWindowOpenedMeanwhile() async {
+        mockSession.responseStatusCode = 401
+        let auth = appStoring()
+        let first = await openLoginWindow(auth, holding: "sk-refused")
+        auth.captureSessionCookie(from: await first.cookies.allCookies())
+        await waitUntil { auth.loginState.isError }
+
+        auth.overlayRetryTapped()
+        auth.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        let second = await openLoginWindow(auth, holding: "sk-next")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let removed = await first.cookies.allCookies().map(\.name)
+        XCTAssertEqual(removed, ["__cf_bm"], "setup: the removal has finished")
+        XCTAssertEqual(first.page.loads.count + second.page.loads.count, 0)
+        let kept = await second.cookies.allCookies().map(\.name).sorted()
+        XCTAssertEqual(kept, ["__cf_bm", "sessionKey", "sessionKeyV3"])
+    }
+
+    /// The region block and the Cloudflare check have their own test above.
+    @MainActor
+    func testTryAgain_afterAFailureThatIsNotAboutTheSession_finishesWithTheCapturedOne() async {
+        func store(_ email: String, _ org: String, in auth: AuthManager) {
+            _ = auth.accountStore.addAccount(Account(email: email, sessionKey: "sk-old", organizationId: org))
+        }
+        typealias Step = @MainActor (AuthManager) -> Void
+        let connectionError = "Connection error. Please try again."
+        let failures: [(name: String, message: String, cause: Step, cure: Step)] = [
+            ("offline", connectionError,
+             { _ in self.mockSession.responseError = URLError(.notConnectedToInternet) },
+             { _ in self.mockSession.responseError = nil }),
+            ("server error", connectionError,
+             { _ in self.mockSession.responseStatusCode = 500; self.mockSession.responseData = Data("oops".utf8) },
+             { _ in self.mockSession.responseStatusCode = 200; self.mockSession.responseData = self.orgList("org-new") }),
+            ("nobody could say who is signing in", connectionError,
+             { store("me@x.com", "org-new", in: $0); self.answer("sk-new", account: .failure(.timedOut)) },
+             { _ in self.answer("sk-new", account: .email("me@x.com")) }),
+            ("an entry could not be checked", AuthManager.entryNotCheckedMessage(name: "Account 1"),
+             { store("Account 1", "org-new", in: $0)
+               self.answer("sk-old", account: .failure(.timedOut), organizations: .failure(.timedOut)) },
+             { $0.accountStore.removeAccount($0.accountStore.accounts[0].id) }),
+            ("entry limit", AuthManager.accountLimitMessage,
+             { auth in (0..<AccountStore.maxAccounts).forEach { store("other@x.com", "org-\($0)", in: auth) } },
+             { $0.accountStore.removeAccount($0.accountStore.accounts[0].id) }),
+            ("cancelled picker", "Sign-in cancelled.",
+             { self.mockSession.responseData = self.orgList("org-other", "org-new"); $0.orgPickerStandIn = { _, _ in nil } },
+             { $0.orgPickerStandIn = { orgs, _ in orgs.last } })
+        ]
+        for (name, message, cause, cure) in failures {
+            mockSession = MockHTTPSession()
+            mockSession.responseData = orgList("org-new")
+            answer("sk-new", account: .email("me@x.com"))
+            let auth = appStoring()
+            let window = await openLoginWindow(auth, holding: "sk-new")
+            cause(auth)
+            auth.captureSessionCookie(from: await window.cookies.allCookies())
+            await waitUntil { auth.loginState.isError }
+            XCTAssertEqual(auth.loginState, .error(message), name)
+
+            cure(auth)
+            auth.overlayRetryTapped()
+            XCTAssertEqual(window.page.loads.count, 1, name)
+            auth.captureSessionCookie(from: await window.cookies.allCookies())
+
+            let finished = await waitUntil { self.rows(auth).contains("me@x.com org-new sk-new") }
+            XCTAssertTrue(finished, "\(name): \(auth.loginState) \(rows(auth))")
+        }
+    }
+
+    /// The window read no cookies to send, so Claude never judged this session.
+    @MainActor
+    func testTryAgain_afterTheCookiesCouldNotBeRead_finishesWithTheSession() async {
+        mockSession.responseData = orgList("org-new")
+        answer("sk-new", account: .email("me@x.com"))
+        let auth = appStoring()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        auth.loginWebView = LoadRecordingWebView(frame: .zero, configuration: config)
+        auth.captureSessionCookie(from: [makeCookie(value: "sk-new")])
+        await waitUntil { auth.loginState.isError }
+        XCTAssertEqual(auth.loginState, .error("Sign-in could not be completed. Please try again."))
+
+        let cookies = config.websiteDataStore.httpCookieStore
+        await cookies.setCookie(makeCookie(value: "sk-new"))
+        auth.overlayRetryTapped()
+        auth.captureSessionCookie(from: await cookies.allCookies())
+
+        let finished = await waitUntil { self.rows(auth) == ["me@x.com org-new sk-new"] }
+        XCTAssertTrue(finished, "\(auth.loginState) \(rows(auth))")
+    }
+
+    // MARK: - A sign-in page that cannot load
+
+    private static let pageNotReached = LoginState.error("The sign-in page couldn't be reached. Check your internet connection or VPN, then try again.")
+
+    @MainActor
+    private func failLoad(_ auth: AuthManager, _ webView: WKWebView, _ code: Int, domain: String = NSURLErrorDomain) {
+        auth.webView(webView, didFailProvisionalNavigation: nil, withError: NSError(domain: domain, code: code))
+    }
+
+    @MainActor
+    func testPageThatCannotLoad_showsTheCard_andEachTryAgainLoadsItOnce() {
+        for code in [NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost, NSURLErrorTimedOut,
+                     NSURLErrorCannotConnectToHost, NSURLErrorSecureConnectionFailed] {
+            let auth = makeAuthManager()
+            let login = makeLoginWebView()
+            auth.loginWebView = login
+            auth.loginWindowController = NSWindowController(window: nil)
+
+            failLoad(auth, login, code)
+            XCTAssertEqual(auth.loginState, Self.pageNotReached, "\(code)")
+            XCTAssertTrue(hasMountedOverlay(login), "\(code)")
+
+            auth.overlayRetryTapped()
+            XCTAssertEqual(login.loads.count, 1, "\(code)")
+            XCTAssertFalse(hasMountedOverlay(login), "\(code)")
+
+            failLoad(auth, login, code)
+            XCTAssertEqual(auth.loginState, Self.pageNotReached, "\(code): still offline")
+
+            // Where the popover's Try Again and Settings' Add Account end up.
+            auth.presentLogin()
+            XCTAssertEqual(login.loads.map { $0.url?.absoluteString }, ["https://claude.ai/login", "https://claude.ai/login"], "\(code)")
+            XCTAssertEqual(auth.loginState, .idle, "\(code)")
+
+            auth.presentLogin()
+            XCTAssertEqual(login.loads.count, 2, "\(code): a window without an error keeps its page")
+        }
+    }
+
+    /// The open window can be behind others when the popover's Try Again is pressed.
+    @MainActor
+    func testPresentLogin_withAnErrorShowing_bringsTheOpenWindowForward() {
+        let auth = makeAuthManager()
+        let window = NSWindow(contentRect: NSRect(x: -6000, y: -6000, width: 40, height: 40),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil) }
+        auth.loginWindowController = NSWindowController(window: window)
+        auth.loginState = Self.pageNotReached
+
+        auth.presentLogin()
+
+        XCTAssertTrue(window.isVisible)
+    }
+
+    @MainActor
+    func testPageThatCannotLoad_blockedReplacedOrTooLateToMatter_leavesTheStateAlone() {
+        let auth = makeAuthManager()
+        failLoad(auth, makeLoginWebView(), NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .idle, "the window is closed")
+
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        failLoad(auth, login, 102, domain: "WebKitErrorDomain")
+        XCTAssertEqual(auth.loginState, .idle, "blocked")
+        failLoad(auth, login, NSURLErrorCancelled)
+        XCTAssertEqual(auth.loginState, .idle, "replaced or cancelled")
+
+        auth.loginState = .error("Sign-in cancelled.")
+        failLoad(auth, login, NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .error("Sign-in cancelled."), "another card is already up")
+
+        auth.loginState = .idle
+        auth.captureSessionCookie(from: [makeCookie()])
+        failLoad(auth, login, NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .signingIn, "finishing sign-in")
+        auth.loginState = .idle
+        failLoad(auth, login, NSURLErrorNotConnectedToInternet)
+        XCTAssertEqual(auth.loginState, .idle, "a captured session alone keeps the card away")
+    }
+
+    /// Once the first bytes are in, WebKit reports a lost connection through its other failure callback.
+    @MainActor
+    func testPageThatFailsPartway_showsTheCard_unlessItWasReplaced() {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let webKit: WKNavigationDelegate = auth
+
+        webKit.webView?(login, didFail: nil, withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        XCTAssertEqual(auth.loginState, .idle, "replaced or cancelled")
+
+        webKit.webView?(login, didFail: nil, withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        XCTAssertEqual(auth.loginState, Self.pageNotReached)
+        XCTAssertTrue(hasMountedOverlay(login))
+    }
+
+    /// The popup covers the sign-in page, so Try again would reload under a blank pane.
+    @MainActor
+    func testPopupThatCannotLoad_isTakenDownAndShowsTheCard() throws {
+        let auth = makeAuthManager()
+        let login = makeLoginWebView()
+        auth.loginWebView = login
+        let popup = try XCTUnwrap(auth.webView(login, createWebViewWith: WKWebViewConfiguration(),
+                                               for: makeNilTargetAction("about:blank", navigationType: .other),
+                                               windowFeatures: WKWindowFeatures()))
+
+        failLoad(auth, popup, NSURLErrorNotConnectedToInternet)
+
+        XCTAssertEqual(auth.loginState, Self.pageNotReached)
+        XCTAssertNil(popup.superview)
+        XCTAssertNil(auth.popupWebView)
+    }
+
     @MainActor
     func testManualSignIn_bareKeyRefused_isToldTheRegionButStillAskedForTheFullHeaderByACloudflareCheck() async {
         let auth = makeAuthManager()
@@ -5012,7 +5270,7 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(Set(payload.keys), ["code", "domain"], "exactly code and domain: \(payload)")
         XCTAssertEqual(payload["code"] as? Int, 102)
         XCTAssertEqual(payload["domain"] as? String, "WebKitErrorDomain", "the domain string is recorded verbatim")
-        XCTAssertEqual(auth.loginState, .idle, "nav-failed never touches the login state")
+        XCTAssertEqual(auth.loginState, .idle, "a blocked or cancelled load leaves the login state alone")
         XCTAssertEqual(auth.loginOverlayKind, .none)
         let raw = (try? String(contentsOf: diagnostics.currentSessionFileURL!, encoding: .utf8)) ?? ""
         XCTAssertFalse(raw.contains("LEAKEDCODE") || raw.contains("idp.example"), "the failing URL never reaches the file: \(raw)")
@@ -5044,7 +5302,7 @@ final class AuthManagerTests: XCTestCase {
         auth.retryLogin()
         auth.webView(login, didFailProvisionalNavigation: nil, withError: cancelled)
         XCTAssertEqual(records(kind: "nav-failed", from: diagnostics).count, 3)
-        XCTAssertEqual(auth.loginState, .idle, "nav-failed never touches the login state")
+        XCTAssertEqual(auth.loginState, .idle, "a blocked or cancelled load leaves the login state alone")
     }
 
     // MARK: - SSO card (issue #49)
@@ -5422,7 +5680,7 @@ final class FakeNavigationAction: WKNavigationAction {
 }
 
 /// Records what the sign-in window was asked to load and loads nothing, so no test reaches claude.ai.
-private final class LoadRecordingWebView: WKWebView {
+final class LoadRecordingWebView: WKWebView {
     private(set) var loads: [URLRequest] = []
 
     override func load(_ request: URLRequest) -> WKNavigation? {

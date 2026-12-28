@@ -86,7 +86,8 @@ class AuthManager: NSObject, ObservableObject {
     private let session: any HTTPDataFetching
     // internal for @testable access in AuthManagerTests (webViewDidClose capture test)
     var loginWebView: WKWebView?
-    private var loginWindowController: NSWindowController?
+    // internal for @testable access in AuthManagerTests and PopoverStateTests (presentLogin on an open window)
+    var loginWindowController: NSWindowController?
     private var loginTimeoutTask: Task<Void, Never>?
     private var orgDiscoveryTask: Task<Void, Never>?
     /// Stored continuation for the in-progress org-picker sheet, so a teardown can resume it
@@ -103,6 +104,9 @@ class AuthManager: NSObject, ObservableObject {
     private var cookiePollTimer: Timer?
     private var urlObservation: NSKeyValueObservation?
     private var hasCapturedSession = false
+    /// Whether claude.ai refused the session behind the error card, or listed nothing with a plan for
+    /// it. "Try again" then starts without it (`retryLogin`).
+    private var capturedSessionRefused = false
     // internal for @testable access in AuthManagerTests
     var pendingSessionKey: String?
     /// Full Cookie header string built from every `.claude.ai` cookie in the login WebView.
@@ -341,8 +345,12 @@ class AuthManager: NSObject, ObservableObject {
         guard loginState != .signingIn else { return }
 
         guard loginWindowController == nil else {
-            loginWindowController?.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            // The popover's "Try Again": the window is still open, with its error card up.
+            if loginState.isError { retryLogin() }
+            if let window = loginWindowController?.window {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
             return
         }
 
@@ -782,6 +790,7 @@ class AuthManager: NSObject, ObservableObject {
     // window and sheet, so the reset it performs is tested through this seam)
     func resetLoginAttemptState() {
         hasCapturedSession = false
+        capturedSessionRefused = false
         pendingSessionKey = nil
         pendingCookieHeader = nil
         lastBlockedNavigation = nil
@@ -791,9 +800,30 @@ class AuthManager: NSObject, ObservableObject {
         updateManualSignInLink()
     }
 
-    /// Reset capture state and reload claude.ai/login in the existing login WebView.
+    /// "Try again". A session claude.ai refused is deleted from the window first, or the 0.2s poll
+    /// would submit it again and bring the same error back before the sign-in form appears. The error
+    /// card stays up until it is gone, because nothing is captured while the card shows. After any
+    /// other failure the session is kept, and the sign-in can finish without another email code.
     // internal for @testable access in AuthManagerTests
     func retryLogin() {
+        guard capturedSessionRefused, let webView = loginWebView else {
+            reloadLoginPage()
+            return
+        }
+        Task { [weak self] in
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            // By prefix: claude.ai also sets `sessionKeyV3`, and `...LC` twins its login page reads.
+            for cookie in await store.allCookies() where cookie.name.hasPrefix("sessionKey") {
+                await store.deleteCookie(cookie)
+            }
+            // The window closed meanwhile, or a second press has already reloaded.
+            guard let self, self.loginWebView === webView, self.capturedSessionRefused else { return }
+            self.reloadLoginPage()
+        }
+    }
+
+    /// Reset capture state and reload claude.ai/login in the existing login WebView.
+    private func reloadLoginPage() {
         resetLoginAttemptState()
         removeLoginOverlay()
         loginState = .idle
@@ -1359,7 +1389,7 @@ class AuthManager: NSObject, ObservableObject {
                 switch refusal {
                 case .regionUnavailable: handleOrgDiscoveryFailure(Self.regionUnavailableMessage)
                 case .connectionBlocked: handleOrgDiscoveryFailure(Self.connectionBlockedMessage)
-                default: handleOrgDiscoveryFailure("Sign-in failed. Please try again.")
+                default: handleOrgDiscoveryFailure("Sign-in failed. Please try again.", sessionRefused: true)
                 }
                 return
             }
@@ -1376,7 +1406,8 @@ class AuthManager: NSObject, ObservableObject {
             // Also true for an empty list.
             if orgs.allSatisfy({ Organization.isAPIOnly($0.capabilities) }) {
                 logger.info("No organizations with a plan found, user may not have Pro/Max subscription")
-                handleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.")
+                handleOrgDiscoveryFailure("No Claude organizations were found for this account. A Pro or Max plan may be required.",
+                                          sessionRefused: true)
                 return
             }
 
@@ -1630,10 +1661,11 @@ class AuthManager: NSObject, ObservableObject {
         return false
     }
 
-    private func handleOrgDiscoveryFailure(_ message: String) {
+    private func handleOrgDiscoveryFailure(_ message: String, sessionRefused: Bool = false) {
         pendingSessionKey = nil
         pendingCookieHeader = nil
         hasCapturedSession = false
+        capturedSessionRefused = sessionRefused
         loginState = .error(message)
     }
 
@@ -2256,6 +2288,10 @@ class AuthManager: NSObject, ObservableObject {
     /// emits.
     static let ssoBlockedMessage = "This sign-in window can't open that page. If your company uses single sign-on (SSO), choose Sign in manually to copy your session from your browser into Settings."
 
+    /// The sign-in page never arrived, or only part of it: no connection, no DNS, a VPN that drops.
+    /// WebKit draws no error page of its own.
+    static let pageLoadFailedMessage = "The sign-in page couldn't be reached. Check your internet connection or VPN, then try again."
+
     /// The SSO card's copy (issue #49), for a block after the sign-in reached WorkOS or Microsoft.
     /// Static literals for the same reason as `ssoBlockedMessage`.
     static let ssoCardTitle = "Your company's sign-in can't open here"
@@ -2402,24 +2438,39 @@ extension AuthManager: WKNavigationDelegate {
         }
     }
 
-    /// A main-frame load that started and then failed. Emits `nav-failed` with exactly the
-    /// error `code` and `domain`, never the error object, its description or its `userInfo`,
-    /// which carries the failing URL with any `code=` or `state=` query. It never touches
-    /// `loginState`: after a block this fires as `WebKitErrorDomain` 102 (frame load interrupted
-    /// by policy change) or `NSURLErrorDomain` -999, and the block record already said what
-    /// happened. A repeat of the previous failure (same `domain` and `code`) is collapsed the way
-    /// `recordBlockedNavigation` collapses a retried hop, so a page looping on one blocked
-    /// redirect writes one `nav-failed` record, not one per attempt. WebKit only calls this for
-    /// main-frame loads.
+    /// A main-frame load that started and then failed, before its first bytes arrived or (through
+    /// `didFail` below) partway through the page. Emits `nav-failed` with exactly the error `code`
+    /// and `domain`, never the error object, its description or its `userInfo`, which carries the
+    /// failing URL with any `code=` or `state=` query. A repeat of the previous failure (same
+    /// `domain` and `code`) is collapsed the way `recordBlockedNavigation` collapses a retried hop,
+    /// so a page looping on one blocked redirect writes one `nav-failed` record, not one per attempt.
+    /// WebKit only calls this for main-frame loads.
+    ///
+    /// A page that could not be reached shows the error card, or the window would stay blank. A block
+    /// arrives here as `WebKitErrorDomain` 102 (frame load interrupted by policy change) and a
+    /// replaced or cancelled load as `NSURLErrorDomain` -999. Those leave `loginState` alone, and so
+    /// does a failure once the session is captured, when the page is no longer needed.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsError = error as NSError
-        logger.info("Provisional navigation failed: \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
-        guard lastNavFailure?.domain != nsError.domain || lastNavFailure?.code != nsError.code else { return }
-        lastNavFailure = (nsError.domain, nsError.code)
-        diagnostics.emitMilestone(kind: "nav-failed", payload: [
-            "code": nsError.code,
-            "domain": nsError.domain
-        ])
+        logger.info("Navigation failed: \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
+        if lastNavFailure?.domain != nsError.domain || lastNavFailure?.code != nsError.code {
+            lastNavFailure = (nsError.domain, nsError.code)
+            diagnostics.emitMilestone(kind: "nav-failed", payload: [
+                "code": nsError.code,
+                "domain": nsError.domain
+            ])
+        }
+
+        guard nsError.domain != "WebKitErrorDomain", nsError.code != NSURLErrorCancelled,
+              loginWebView != nil, loginState == .idle, !hasCapturedSession else { return }
+        // A popup covers the page, so "Try again" would reload under a blank pane.
+        retirePopup()
+        loginState = .error(Self.pageLoadFailedMessage)
+    }
+
+    /// WebKit reports a failure here once the first bytes are in, for example a connection that drops.
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
     }
 
     /// Additive #17 backstop (KTD-2): if a claude.ai navigation response carries a

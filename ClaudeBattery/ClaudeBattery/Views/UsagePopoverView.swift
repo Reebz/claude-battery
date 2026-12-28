@@ -857,10 +857,7 @@ struct UsagePopoverView: View {
             // byte-identical to no font in the render harness). A font on the `Text` inside does
             // scale the title, and the button chrome grows with it. 13 regular is what the unstyled
             // label already measured as, so position 4 looks exactly as it did before.
-            Button {
-                authManager.loginState = .idle
-                onSignIn()
-            } label: {
+            Button { onSignIn() } label: {
                 Text("Try Again")
                     .font(PopoverTextSize.font(13, offset: textOffset))
             }
