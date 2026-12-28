@@ -187,6 +187,34 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(store.accounts.count, 1)
     }
 
+    // MARK: - One entry per person per organization (issue #64)
+
+    @MainActor
+    func testAddAccount_sameOrgForAnotherPerson_isAccepted() {
+        let store = AccountStore(storage: makeStorage())
+        XCTAssertTrue(store.addAccount(makeAccount(email: "me@org.com", organizationId: "org-1")))
+        XCTAssertTrue(store.addAccount(makeAccount(email: "me.alt@org.com", organizationId: "org-1")))
+        XCTAssertFalse(store.addAccount(makeAccount(email: " ME@org.com", organizationId: "org-1")),
+                       "the same address in another case is the same person")
+        XCTAssertEqual(store.accounts.map(store.disambiguatedName(for:)), ["me@org.com", "me.alt@org.com"])
+    }
+
+    func testStored_findsThePersonsEntryThenAnUnnamedOne() {
+        let unnamed = makeAccount(email: "Account 1", organizationId: "org-1")
+        let mine = makeAccount(email: "me@org.com", organizationId: "org-1")
+        let mineAgain = makeAccount(email: "me@org.com", organizationId: "org-1")
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [unnamed, mine]), mine)
+        XCTAssertEqual(Account.stored(org: "org-1", person: "x@org.com", in: [mine, unnamed]), unnamed)
+        XCTAssertNil(Account.stored(org: "org-1", person: "x@org.com", in: [mine]), "somebody else's")
+        XCTAssertNil(Account.stored(org: "org-2", person: "me@org.com", in: [mine, unnamed]))
+        XCTAssertEqual(Account.stored(org: "org-1", person: "Account 2", in: [mine]), mine, "nobody to compare with")
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [mine, mineAgain]), mine)
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [mine, mineAgain], activeId: mineAgain.id),
+                       mineAgain, "of two that match, the active one")
+        XCTAssertEqual(Account.stored(org: "org-1", person: "me@org.com", in: [unnamed, mine], activeId: unnamed.id),
+                       mine, "being active does not beat being theirs")
+    }
+
     // MARK: - Edge Case: removeAccount last account clears activeAccountId
 
     @MainActor

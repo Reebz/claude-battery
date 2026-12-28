@@ -981,6 +981,19 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertNil(UsagePollError.from(statusCode: 429, body: Data()))
     }
 
+    func testIsCloudflareBlock_onlyA403WithTheChallengeHeaderOrAnHTMLPage() {
+        func isBlock(_ status: Int, _ headers: [String: String]) -> Bool {
+            UsageService.isCloudflareBlock(HTTPURLResponse(url: URL(string: "https://claude.ai")!, statusCode: status,
+                                                           httpVersion: "HTTP/1.1", headerFields: headers)!)
+        }
+        XCTAssertTrue(isBlock(403, ["CF-Mitigated": "Challenge"]))
+        XCTAssertTrue(isBlock(403, ["Content-Type": "text/html; charset=UTF-8"]))
+        XCTAssertFalse(isBlock(403, ["Content-Type": "application/json"]))
+        XCTAssertFalse(isBlock(403, ["Content-Type": "application/json", "cf-mitigated": "other"]))
+        XCTAssertFalse(isBlock(401, ["Content-Type": "text/html"]), "a refused session, whatever its body looks like")
+        XCTAssertFalse(isBlock(200, ["cf-mitigated": "challenge"]))
+    }
+
     func testIsRegionUnavailable_onlyMatchesTheRegionCode() {
         XCTAssertTrue(UsagePollError.isRegionUnavailable(regionUnavailableBody))
         XCTAssertFalse(UsagePollError.isRegionUnavailable(Data(#"{"type":"error","error":{"type":"permission_error","message":"Invalid authorization","details":{"error_code":"account_session_invalid"}}}"#.utf8)))

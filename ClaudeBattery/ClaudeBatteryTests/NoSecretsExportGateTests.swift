@@ -185,9 +185,10 @@ final class NoSecretsExportGateTests: XCTestCase {
     }
 
     /// Plant the REAL `login-state` producer shape (the U5 adversarial-pass gate blind spot).
-    /// `AuthManager.updateLoginOverlay` interpolates the LoginState `.error` message into
-    /// `payload["state"] = "error: \(message)"` and emits `kind: "login-state"`. Today every `.error`
-    /// message is a static literal so nothing leaks — but the gate never planted this kind, so a future
+    /// `AuthManager.loggedState` puts the LoginState `.error` message into
+    /// `payload["state"] = "error: \(message)"` and `updateLoginOverlay` emits it as `kind: "login-state"`.
+    /// It leaves out the one message that names a stored entry, and every other message is a static
+    /// literal, so nothing leaks today. But the gate never planted this kind, so a future
     /// error path interpolating a secret (an org name, an API body, `error.localizedDescription`) would
     /// ship unredacted with a green suite. This pins the contract: a secret-shaped value in a
     /// login-state error is scrubbed by the unconditional producer→redactor→archive pipeline, which

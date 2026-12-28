@@ -410,6 +410,14 @@ class UsageService: NSObject, ObservableObject {
 
     var onAuthFailure: (() -> Void)?
 
+    /// True for a 403 that Cloudflare answered in claude.ai's place: its documented challenge header,
+    /// or an HTML page. Every real claude.ai 403 is JSON. The same rule as `ClaudeApi.cs`.
+    nonisolated static func isCloudflareBlock(_ response: HTTPURLResponse) -> Bool {
+        guard response.statusCode == 403 else { return false }
+        if response.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() == "challenge" { return true }
+        return response.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/html") ?? false
+    }
+
     // MARK: - Notifications
 
     private func checkAndNotify(account: Account, remaining: Double) {

@@ -108,8 +108,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Start polling if we have an active account, or auto-present
         // sign-in if this is a fresh install with no accounts
-        if accountStore.activeAccount != nil {
+        if let active = accountStore.activeAccount {
             usageService.startPolling()
+            // Started from here and from the subscriber below, not from `AuthManager`, whose tests build
+            // one with the real network session.
+            Task { await authManager.correctOwner(of: active.id) }
         } else if accountStore.accounts.isEmpty {
             authManager.presentLogin()
         }
@@ -120,8 +123,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] activeId in
                 guard let self else { return }
-                if activeId != nil {
+                if let activeId {
                     self.usageService.switchAccount()
+                    Task { await self.authManager.correctOwner(of: activeId) }
                 } else {
                     self.usageService.stopPolling()
                 }

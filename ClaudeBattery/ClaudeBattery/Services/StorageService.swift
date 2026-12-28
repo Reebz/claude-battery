@@ -51,6 +51,26 @@ struct Account: Codable, Identifiable, Equatable {
         nickname ?? email
     }
 
+    /// Who an entry belongs to: its address, trimmed and compared without case. Nil for the app's own
+    /// "Account N" label and for an empty one, which name nobody.
+    static func personKey(_ email: String?) -> String? {
+        guard let email, !AuthManager.isPlaceholderEmail(email) else { return nil }
+        return email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// The stored entry for one person in one organization. Two people can share an organization, so
+    /// the organization alone does not find an entry (issue #64). An entry nobody is named on also
+    /// answers, and so does the first entry when `person` names nobody: a sign-in settles whose those
+    /// are before it writes to them (`AuthManager.reasonToStop`). Of two that match, the active one wins.
+    static func stored(org: String, person: String?, in accounts: [Account], activeId: UUID? = nil) -> Account? {
+        var matches = accounts.filter { $0.organizationId == org }
+        if let person = personKey(person) {
+            let own = matches.filter { personKey($0.email) == person }
+            matches = own.isEmpty ? matches.filter { personKey($0.email) == nil } : own
+        }
+        return matches.first { $0.id == activeId } ?? matches.first
+    }
+
     init(id: UUID = UUID(), email: String, sessionKey: String, organizationId: String, organizationName: String? = nil, rateLimitTier: String? = nil, capabilities: [String]? = nil, billingType: String? = nil, ratioMeasurement: RatioMeasurement? = nil, nickname: String? = nil, addedDate: Date = Date(), notificationThreshold: Double = 20.0, didNotifyBelowThreshold: Bool = false, allCookieHeader: String? = nil) {
         self.id = id
         self.email = email

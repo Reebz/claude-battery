@@ -9,10 +9,11 @@ class AccountStore: ObservableObject {
     @Published var accounts: [Account] = []
     @Published var activeAccountId: UUID?
 
-    /// One entry per organization, shared across every email. Raised from 5 to 10 so a two-email,
-    /// three-org user has room (D5, issue #41). Costs no API traffic: polling only ever runs against
-    /// the active entry. The limit message and the store tests both read this constant, so it is the
-    /// only place the number lives in code.
+    /// One entry per person per organization, shared across every email, so a second person in an
+    /// organization takes a slot of their own. Raised from 5 to 10 so a two-email, three-org user has
+    /// room (issue #41). Costs no polling traffic: polling only ever runs against the active entry.
+    /// The limit messages and the store tests all read this constant, so it is the only place the
+    /// number lives in code.
     static let maxAccounts = 10
 
     var activeAccount: Account? {
@@ -26,6 +27,11 @@ class AccountStore: ObservableObject {
 
     var canAddAccount: Bool {
         accounts.count < Self.maxAccounts
+    }
+
+    /// The stored entry for `person` in `org` (`Account.stored`), over the live list.
+    func entry(org: String, person: String?) -> Account? {
+        Account.stored(org: org, person: person, in: accounts, activeId: activeAccountId)
     }
 
     private let storage: StorageService
@@ -57,8 +63,8 @@ class AccountStore: ObservableObject {
             return false
         }
 
-        // Check for duplicate organizationId
-        if accounts.contains(where: { $0.organizationId == account.organizationId }) {
+        // The same organization is a duplicate only for the same person
+        if entry(org: account.organizationId, person: account.email) != nil {
             logger.warning("Cannot add account — duplicate organizationId: \(account.organizationId)")
             return false
         }
@@ -216,8 +222,9 @@ class AccountStore: ObservableObject {
     }
 
     /// Rewrite a stored entry's email label. The plain setter, matching `updatePlan` and
-    /// `updateNickname`; the rule about WHICH labels may be rewritten lives in
-    /// `AuthManager.repairPlaceholderEmail`, because it needs the sign-in that found the address.
+    /// `updateNickname`; the rules about WHICH labels may be rewritten live in
+    /// `AuthManager.repairPlaceholderEmail` and `AuthManager.correctOwner`, because they need the
+    /// answer that found the address.
     ///
     /// Leaves `nickname` alone. `Account.displayName` is `nickname ?? email`, so an account the user
     /// has renamed keeps showing that name and only the label underneath it changes.
