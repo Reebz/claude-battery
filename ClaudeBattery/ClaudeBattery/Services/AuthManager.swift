@@ -1146,7 +1146,7 @@ class AuthManager: NSObject, ObservableObject {
         logger.info("Corrected the address on account \(id.uuidString)")
     }
 
-    /// Copy the plan fields off the freshly fetched org onto a stored entry. Every repair route
+    /// Copy the plan fields and the name off the fetched org onto a stored entry. Every repair route
     /// calls this next to its `updateSessionKey`, because a sign-in is the only moment the app sees
     /// the organizations response, and a user who upgraded or downgraded since the last one would
     /// otherwise keep the old plan until they removed and re-added the account (R4).
@@ -1158,7 +1158,8 @@ class AuthManager: NSObject, ObservableObject {
     private func refreshStoredPlan(for account: Account, from orgs: [Organization]) {
         guard let org = orgs.first(where: { $0.uuid == account.organizationId }) else { return }
         accountStore.updatePlan(account.id, rateLimitTier: org.rateLimitTier,
-                                capabilities: org.capabilities, billingType: org.billingType)
+                                capabilities: org.capabilities, billingType: org.billingType,
+                                organizationName: org.sanitizedName)
     }
 
     /// The one-line confirmation for a sign-in that repaired stored entries (R6, issue #41). Shared
@@ -1585,8 +1586,7 @@ class AuthManager: NSObject, ObservableObject {
             accountStore.updateSessionKey(existing.id, sessionKey, cookieHeader: cookieHeader)
             // Re-auth is also when a changed plan shows up, so refresh it here and not only on the
             // add path above (R4).
-            accountStore.updatePlan(existing.id, rateLimitTier: org.rateLimitTier,
-                                    capabilities: org.capabilities, billingType: org.billingType)
+            refreshStoredPlan(for: existing, from: [org])
             // And it is when a placeholder label can finally be replaced with the real address (R7).
             repairPlaceholderEmail(for: existing, with: email)
             // The chosen org WAS already stored, so it counts as repaired along with its siblings.
@@ -2025,8 +2025,7 @@ class AuthManager: NSObject, ObservableObject {
         } else if let existing = accountStore.entry(org: org.uuid, person: email) {
             accountStore.updateSessionKey(existing.id, sessionKey, cookieHeader: cookieHeader)
             // Same reason as the browser twin: a re-auth is when a changed plan becomes visible (R4).
-            accountStore.updatePlan(existing.id, rateLimitTier: org.rateLimitTier,
-                                    capabilities: org.capabilities, billingType: org.billingType)
+            refreshStoredPlan(for: existing, from: [org])
             // Same as the browser twin: a re-auth is when a placeholder label can be replaced (R7).
             repairPlaceholderEmail(for: existing, with: email)
             accountStore.switchTo(existing.id)
@@ -2644,7 +2643,7 @@ struct Organization: Codable, Equatable {
         guard let name, !name.isEmpty else { return nil }
         let sanitized = name.filter { !$0.isNewline && $0 != "\u{200F}" && $0 != "\u{200E}" }
         let capped = String(sanitized.prefix(100))
-        return capped.isEmpty ? nil : capped
+        return capped.allSatisfy(\.isWhitespace) ? nil : capped
     }
 
     var displayName: String {

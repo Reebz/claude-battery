@@ -433,7 +433,14 @@ class UsageService: NSObject, ObservableObject {
         }
     }
 
+    /// Named the way the account lists name it, so two organizations on one email can be told apart.
+    // internal for @testable access in UsageServiceTests
+    func lowUsageTitle(for account: Account) -> String {
+        "Claude Usage Low \u{2014} \(accountStore.disambiguatedName(for: account))"
+    }
+
     private func scheduleNotification(account: Account, remaining: Double) {
+        let title = lowUsageTitle(for: account)
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             guard settings.authorizationStatus == .authorized else {
@@ -442,7 +449,7 @@ class UsageService: NSObject, ObservableObject {
             }
 
             let content = UNMutableNotificationContent()
-            content.title = "Claude Usage Low — \(account.displayName)"
+            content.title = title
             content.body = String(format: "Weekly quota is at %.0f%% remaining.", remaining)
             content.sound = .default
 

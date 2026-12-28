@@ -10,7 +10,8 @@ struct Account: Codable, Identifiable, Equatable {
     var email: String
     var sessionKey: String
     var organizationId: String
-    /// The org's display name, captured at add time (sanitized like `Organization.displayName`).
+    /// The org's display name (sanitized like `Organization.displayName`), captured at add time and
+    /// refreshed by every later sign-in that names the org.
     /// Used only to disambiguate two orgs of the SAME account in the UI. Optional and additive:
     /// accounts persisted before issue #32 decode this as nil and render by email as before.
     var organizationName: String?
@@ -140,9 +141,20 @@ final class StorageService {
 
     func readAccounts() -> [Account] {
         guard let data = defaults.data(forKey: prefix + Keys.accounts) else { return [] }
-        guard let accounts = try? JSONDecoder().decode([Account].self, from: data) else {
+        // Entry by entry, because one unreadable entry must not empty the list: the next save would
+        // write that empty list over every good entry. The unreadable entry itself is not kept. It is
+        // gone at the next save, usually the next poll.
+        struct Entry: Decodable {
+            let account: Account?
+            init(from decoder: Decoder) throws { account = try? Account(from: decoder) }
+        }
+        guard let entries = try? JSONDecoder().decode([Entry].self, from: data) else {
             logger.error("Failed to decode accounts")
             return []
+        }
+        let accounts = entries.compactMap(\.account)
+        if accounts.count < entries.count {
+            logger.error("Skipped \(entries.count - accounts.count) unreadable account(s)")
         }
         return accounts
     }

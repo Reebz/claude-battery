@@ -660,6 +660,26 @@ final class UsageServicePollTests: XCTestCase {
         super.tearDown()
     }
 
+    // MARK: - The low-usage alert says which account it is about
+
+    @MainActor
+    func testLowUsageTitle_namesTheOrganizationOnlyWhenTwoEntriesShareAnEmail() {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        let work = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-a", organizationName: "Acme")
+        let home = Account(email: "me@x.com", sessionKey: "sk", organizationId: "org-b", organizationName: "Home")
+
+        XCTAssertTrue(accountStore.addAccount(work))
+        XCTAssertEqual(service.lowUsageTitle(for: work), "Claude Usage Low \u{2014} me@x.com")
+
+        XCTAssertTrue(accountStore.addAccount(home))
+        XCTAssertEqual(service.lowUsageTitle(for: work), "Claude Usage Low \u{2014} me@x.com (Acme)")
+        XCTAssertEqual(service.lowUsageTitle(for: home), "Claude Usage Low \u{2014} me@x.com (Home)")
+
+        accountStore.updateNickname(work.id, "Work")
+        let renamed = accountStore.accounts.first { $0.id == work.id }
+        XCTAssertEqual(renamed.map(service.lowUsageTitle), "Claude Usage Low \u{2014} Work")
+    }
+
     // MARK: - Happy path: 200 with full JSON
 
     @MainActor

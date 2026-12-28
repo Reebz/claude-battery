@@ -30,6 +30,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController!
     private var cancellables = Set<AnyCancellable>()
 
+    /// The copy of this app, if any, that was already running when this one started. Two copies
+    /// opened together, as at login, see each other, so only the later one may find the other or both
+    /// would quit. The process id decides when the launch times are equal or one is missing, as it is
+    /// for a copy run from a shell.
+    static func otherCopy(among running: [NSRunningApplication],
+                          than me: NSRunningApplication = .current) -> NSRunningApplication? {
+        running.first { other in
+            guard other != me, !other.isTerminated else { return false }
+            if let theirs = other.launchDate, let mine = me.launchDate, theirs != mine { return theirs < mine }
+            return other.processIdentifier < me.processIdentifier
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         // The unit tests run inside this app, under its real bundle id. Without this check the test
@@ -37,6 +50,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // shows its windows.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
         #endif
+
+        // macOS starts a second process when the app is opened from another folder. Each copy keeps the
+        // whole account list in memory and saves all of it, so two at once undo each other's changes.
+        // Checked before anything reads or writes storage.
+        if let other = Self.otherCopy(among: NSRunningApplication.runningApplications(
+            withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")) {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Claude Battery is already running"
+            alert.informativeText = "The running copy was opened from \(other.bundleURL?.path ?? "an unknown location"). To use the copy you just opened, right-click the Claude Battery icon in the menu bar, choose Quit, then open this copy again."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
 
         storage = StorageService()
         accountStore = AccountStore(storage: storage)

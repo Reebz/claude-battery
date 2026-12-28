@@ -266,6 +266,120 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(store2.activeAccountId, account.id)
     }
 
+    // MARK: - Damaged storage and a second running copy
+
+    @MainActor
+    func testOneUnreadableEntry_keepsTheOthersThroughTheNextSignIn() throws {
+        let storage = makeStorage()
+        storage.saveAccounts(["a", "b", "c"].map { makeAccount(email: "\($0)@x.com", organizationId: "org-\($0)") })
+        let saved = try XCTUnwrap(defaults.data(forKey: "cb_accounts"))
+        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [[String: Any]])
+        var missingAField = entries[1]
+        missingAField["notificationThreshold"] = nil
+
+        let damages: [(String, Any)] = [("a missing field", missingAField), ("text", "gone"), ("null", NSNull())]
+        for (damage, entry) in damages {
+            defaults.set(try JSONSerialization.data(withJSONObject: [entries[0], entry, entries[2]]), forKey: "cb_accounts")
+
+            let store = AccountStore(storage: storage)
+            XCTAssertEqual(store.accounts.map(\.email), ["a@x.com", "c@x.com"], damage)
+
+            XCTAssertTrue(store.addAccount(makeAccount(email: "d@x.com", organizationId: "org-d")))
+            XCTAssertEqual(storage.readAccounts().map(\.email), ["a@x.com", "c@x.com", "d@x.com"], damage)
+        }
+    }
+
+    @MainActor
+    func testActiveAccountGoneFromTheList_firstAccountBecomesActive() {
+        let storage = makeStorage()
+        let work = makeAccount(email: "work@x.com", sessionKey: "sk-work", organizationId: "org-1")
+        let home = makeAccount(email: "home@x.com", sessionKey: "sk-home", organizationId: "org-2")
+        let first = AccountStore(storage: storage)
+        XCTAssertTrue(first.addAccount(work))
+        let second = AccountStore(storage: storage)  // another running copy, with the same storage
+        XCTAssertTrue(second.addAccount(home))
+        second.switchTo(home.id)
+        first.updateNickname(work.id, "Work")  // saves a list without the second copy's account
+        XCTAssertEqual(storage.getActiveAccountId(), home.id, "precondition: the active id names a missing entry")
+
+        let relaunched = AccountStore(storage: storage)
+
+        XCTAssertEqual(relaunched.accounts.map(\.id), [work.id])
+        XCTAssertEqual(relaunched.activeAccount?.id, work.id, "an account that is still stored must be usable")
+        XCTAssertEqual(storage.getActiveAccountId(), work.id)
+        XCTAssertEqual(jarCookie("sessionKey"), "sk-work", "the first poll after launch must use its session")
+    }
+
+    @MainActor
+    func testNoReadableEntry_leavesNoActiveAccount() throws {
+        // The menu bar icon reads the active id and the popover reads the account, so an id that names
+        // nothing shows "loading" beside a request to sign in.
+        let storage = makeStorage()
+        storage.setActiveAccountId(UUID())
+        defaults.set(Data(#"[{"id":1},null,"x"]"#.utf8), forKey: "cb_accounts")
+
+        let store = AccountStore(storage: storage)
+
+        XCTAssertEqual(store.accounts, [])
+        XCTAssertNil(store.activeAccountId)
+        XCTAssertNil(storage.getActiveAccountId())
+
+        let account = makeAccount()
+        XCTAssertTrue(store.addAccount(account))
+        XCTAssertEqual(store.activeAccountId, account.id, "one sign-in puts it right")
+    }
+
+    /// Stands in for a running copy of the app, because a test cannot start one.
+    private final class StandInCopy: NSRunningApplication, @unchecked Sendable {
+        private let pid: pid_t
+        private let launched: Date?
+        private let ended: Bool
+
+        init(pid: pid_t, launched: Date?, ended: Bool = false) {
+            self.pid = pid
+            self.launched = launched
+            self.ended = ended
+        }
+
+        override var processIdentifier: pid_t { pid }
+        override var launchDate: Date? { launched }
+        override var isTerminated: Bool { ended }
+        override func isEqual(_ object: Any?) -> Bool { (object as AnyObject?) === self }
+    }
+
+    @MainActor
+    func testRunningCopyCheck_ignoresTheAppItselfAndFindsAnotherCopy() throws {
+        let id = try XCTUnwrap(Bundle.main.bundleIdentifier)
+        let itself = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .filter { $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }
+        let other = StandInCopy(pid: 1, launched: .distantPast)
+        let justQuit = StandInCopy(pid: 1, launched: .distantPast, ended: true)
+
+        XCTAssertEqual(itself.count, 1, "the sandbox lets the app look up its own bundle id")
+        XCTAssertNil(AppDelegate.otherCopy(among: itself))
+        XCTAssertEqual(AppDelegate.otherCopy(among: itself + [other]), other)
+        XCTAssertNil(AppDelegate.otherCopy(among: itself + [justQuit]), "a copy that has ended refuses nobody")
+    }
+
+    @MainActor
+    func testRunningCopyCheck_ofTwoCopiesOnlyTheLaterOneGivesWay() {
+        // Two copies opened together, as at login, each see the other. If both gave way, none would run.
+        let nine = Date(timeIntervalSinceReferenceDate: 9)
+        let ten = Date(timeIntervalSinceReferenceDate: 10)
+        let cases: [(String, StandInCopy, StandInCopy)] = [
+            ("the launch time decides", .init(pid: 900, launched: nine), .init(pid: 100, launched: ten)),
+            ("then the process id", .init(pid: 100, launched: nine), .init(pid: 900, launched: nine)),
+            ("a first copy run from a shell has no launch time", .init(pid: 100, launched: nil), .init(pid: 900, launched: ten)),
+            ("nor has a second one", .init(pid: 100, launched: nine), .init(pid: 900, launched: nil))
+        ]
+        for (rule, first, second) in cases {
+            for running in [[first, second], [second, first]] {
+                XCTAssertNil(AppDelegate.otherCopy(among: running, than: first), rule)
+                XCTAssertEqual(AppDelegate.otherCopy(among: running, than: second), first, rule)
+            }
+        }
+    }
+
     // MARK: - Display: disambiguatedName (issue #32 — two orgs of the same account)
 
     @MainActor

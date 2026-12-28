@@ -41,10 +41,11 @@ class AccountStore: ObservableObject {
         self.accounts = storage.readAccounts()
         self.activeAccountId = storage.getActiveAccountId()
 
-        // If we have accounts but no active one, select the first
-        if activeAccountId == nil, let first = accounts.first {
-            activeAccountId = first.id
-            storage.setActiveAccountId(first.id)
+        // If there is no active account, or it is not in the list, select the first. An empty list
+        // clears the id, because the menu bar icon takes any id as signed in.
+        if activeAccount == nil {
+            activeAccountId = accounts.first?.id
+            storage.setActiveAccountId(activeAccountId)
         }
 
         // Prime the ClaudeAPI cookie jar from the active account's captured cookies.
@@ -174,8 +175,13 @@ class AccountStore: ObservableObject {
     /// `billingType` is defaulted because nothing reads it for the dial - it exists so the
     /// diagnostics export can carry it (R6) - and a caller with no organizations response in hand
     /// has no honest value to pass. Every sign-in route has the org and passes it.
-    func updatePlan(_ id: UUID, rateLimitTier: String?, capabilities: [String]?, billingType: String? = nil) {
+    ///
+    /// `organizationName` is the exception to the nil rule: it only labels the entry, so an answer
+    /// without a name keeps the last one.
+    func updatePlan(_ id: UUID, rateLimitTier: String?, capabilities: [String]?, billingType: String? = nil,
+                    organizationName: String? = nil) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        if let organizationName { accounts[index].organizationName = organizationName }
         // A CONFIRMED plan change also throws the running measurement away. Those points were spent
         // against capacities the account no longer has, the lifetime totals have no decay to work
         // that out on their own, and the measurement OUTRANKS the tier being written here

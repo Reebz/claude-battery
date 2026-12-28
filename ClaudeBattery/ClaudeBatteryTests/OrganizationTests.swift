@@ -91,6 +91,11 @@ final class OrganizationTests: XCTestCase {
     func testSanitizedName_nilWhenNoName() {
         let org = Organization(uuid: "o", name: nil, billingType: "pro", emailAddress: nil)
         XCTAssertNil(org.sanitizedName, "no real name -> nil (billingType is a displayName fallback, not a name)")
+        for blank in ["", "   ", " \n\u{200F} "] {
+            let org = Organization(uuid: "o", name: blank, billingType: "pro", emailAddress: nil)
+            XCTAssertNil(org.sanitizedName, "a name with nothing to read in it is no name")
+            XCTAssertEqual(org.displayName, "Pro")
+        }
     }
 
     func testSanitizedName_stripsNewlinesAndRTLMarks() {

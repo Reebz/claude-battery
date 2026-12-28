@@ -3131,19 +3131,69 @@ final class AuthManagerTests: XCTestCase {
     }
 
     @MainActor
+    func testRepair_savesANewOrganizationNameAndKeepsTheLastOneWhenNoneArrives() async {
+        // The plan is the same in every answer, so the name alone has to be worth saving.
+        let auth = makeAuthManager()
+        XCTAssertTrue(auth.accountStore.addAccount(Account(
+            email: "me@x.com", sessionKey: "sk-old", organizationId: "org-a",
+            rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max"],
+            allCookieHeader: "sessionKey=sk-old; __cf_bm=cf-a")))
+        func answer(name: String) {
+            mockSession.responseData = Data(#"""
+            [{"uuid":"org-a",\#(name)"rate_limit_tier":"default_claude_max_5x","capabilities":["claude_max"]}]
+            """#.utf8)
+        }
+        func paste() async { _ = await auth.manualSignIn("sessionKey=sk-fresh; __cf_bm=cf-fresh") }
+        func signInWithTheWindow() async {
+            auth.pendingSessionKey = "sk-fresh"
+            auth.pendingCookieHeader = "sessionKey=sk-fresh; __cf_bm=cf-fresh"
+            await auth.fetchOrganizationId()
+        }
+        func nameAfterARelaunch() -> String? {
+            AccountStore(storage: StorageService(defaults: defaults, prefix: "cb_")).accounts.first?.organizationName
+        }
+
+        answer(name: #""name":"Acme","#)
+        await paste()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme", "an entry stored without a name gets one")
+
+        answer(name: #""name":"Acme Two","#)
+        await signInWithTheWindow()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Two", "the sign-in window picks up a new name")
+
+        answer(name: "")
+        await signInWithTheWindow()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Two", "no name in the answer keeps the last one")
+
+        answer(name: #""name":"   ","#)
+        await signInWithTheWindow()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Two", "a name made only of spaces is no name")
+
+        answer(name: #""name":"Acme Three","#)
+        await paste()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Three", "and so does the paste box")
+
+        answer(name: "")
+        await paste()
+        XCTAssertEqual(nameAfterARelaunch(), "Acme Three")
+        XCTAssertEqual(auth.accountStore.accounts.count, 1)
+        XCTAssertEqual(auth.accountStore.accounts.first?.sessionKey, "sk-fresh", "the entry was repaired each time")
+    }
+
+    @MainActor
     func testFetchOrganizationId_allStored_refreshesEveryEntrysPlanTier() async {
         // The multi-org repair route writes several entries in one sign-in, and each one takes ITS
         // OWN org's tier - not the first org's, which is the mistake a shared loop invites.
         let auth = makeAuthManager()
         for uuid in ["org-a", "org-b"] {
             let acct = Account(email: "me@x.com", sessionKey: "sk-\(uuid)-old", organizationId: uuid,
-                               rateLimitTier: "default_claude_pro",
+                               organizationName: "Old \(uuid)", rateLimitTier: "default_claude_pro",
                                allCookieHeader: "sessionKey=sk-\(uuid)-old; __cf_bm=cf-\(uuid)")
             XCTAssertTrue(auth.accountStore.addAccount(acct))
         }
         mockSession.responseData = #"""
-        [{"uuid":"org-a","rate_limit_tier":"default_claude_max_5x"},
-         {"uuid":"org-b","rate_limit_tier":"default_claude_max_20x"}]
+        [{"uuid":"org-a","name":"New org-a","rate_limit_tier":"default_claude_max_5x"},
+         {"uuid":"org-b","name":"New org-b","rate_limit_tier":"default_claude_max_20x"}]
         """#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
         auth.pendingSessionKey = "sk-fresh"
@@ -3156,6 +3206,8 @@ final class AuthManagerTests: XCTestCase {
         XCTAssertEqual(auth.accountStore.accounts.first { $0.organizationId == "org-b" }?.rateLimitTier,
                        "default_claude_max_20x",
                        "each entry takes its own org's tier, not whichever org came first")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     @MainActor
@@ -3164,17 +3216,17 @@ final class AuthManagerTests: XCTestCase {
         // a refreshed account converting on a stale tier.
         let auth = makeAuthManager()
         let a = Account(email: "me@x.com", sessionKey: "sk-a-old", organizationId: "org-a",
-                        rateLimitTier: "default_claude_pro",
+                        organizationName: "Old org-a", rateLimitTier: "default_claude_pro",
                         allCookieHeader: "sessionKey=sk-a-old; __cf_bm=cf-a")
         _ = auth.accountStore.addAccount(a)
         let b = Account(email: "me@x.com", sessionKey: "sk-b-old", organizationId: "org-b",
-                        rateLimitTier: "default_claude_pro",
+                        organizationName: "Old org-b", rateLimitTier: "default_claude_pro",
                         allCookieHeader: "sessionKey=sk-b-old; __cf_bm=cf-b")
         _ = auth.accountStore.addAccount(b)
         let orgs = [
-            Organization(uuid: "org-a", name: nil, billingType: nil, emailAddress: nil,
+            Organization(uuid: "org-a", name: "New org-a", billingType: nil, emailAddress: nil,
                          rateLimitTier: "default_claude_max_5x", capabilities: ["claude_max"]),
-            Organization(uuid: "org-b", name: nil, billingType: nil, emailAddress: nil,
+            Organization(uuid: "org-b", name: "New org-b", billingType: nil, emailAddress: nil,
                          rateLimitTier: "default_claude_max_20x", capabilities: ["claude_max"])
         ]
 
@@ -3187,6 +3239,8 @@ final class AuthManagerTests: XCTestCase {
                        "default_claude_max_5x", "the picked entry's plan is refreshed")
         XCTAssertEqual(auth.accountStore.accounts.first { $0.id == b.id }?.rateLimitTier,
                        "default_claude_max_20x", "and so is the sibling's, from the sibling's own org")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     @MainActor
@@ -3195,14 +3249,14 @@ final class AuthManagerTests: XCTestCase {
         let auth = makeAuthManager()
         for uuid in ["org-a", "org-b"] {
             let acct = Account(email: "me@x.com", sessionKey: "sk-\(uuid)-old", organizationId: uuid,
-                               rateLimitTier: "default_claude_pro",
+                               organizationName: "Old \(uuid)", rateLimitTier: "default_claude_pro",
                                allCookieHeader: "sessionKey=sk-\(uuid)-old; __cf_bm=cf-\(uuid)")
             XCTAssertTrue(auth.accountStore.addAccount(acct))
         }
         // Three orgs with one un-stored, so the route needs a pick rather than reporting all-stored.
         mockSession.responseData = #"""
-        [{"uuid":"org-a","rate_limit_tier":"default_claude_max_5x"},
-         {"uuid":"org-b","rate_limit_tier":"default_claude_max_20x"},
+        [{"uuid":"org-a","name":"New org-a","rate_limit_tier":"default_claude_max_5x"},
+         {"uuid":"org-b","name":"New org-b","rate_limit_tier":"default_claude_max_20x"},
          {"uuid":"org-c","rate_limit_tier":"default_claude_pro"}]
         """#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
@@ -3216,6 +3270,8 @@ final class AuthManagerTests: XCTestCase {
                        "default_claude_max_5x", "the picked entry's plan is refreshed")
         XCTAssertEqual(auth.accountStore.accounts.first { $0.organizationId == "org-b" }?.rateLimitTier,
                        "default_claude_max_20x", "and the sibling repaired by the same pick takes its own")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     @MainActor
@@ -3224,13 +3280,13 @@ final class AuthManagerTests: XCTestCase {
         let auth = makeAuthManager()
         for uuid in ["org-a", "org-b"] {
             let acct = Account(email: "me@x.com", sessionKey: "sk-\(uuid)-old", organizationId: uuid,
-                               rateLimitTier: "default_claude_pro",
+                               organizationName: "Old \(uuid)", rateLimitTier: "default_claude_pro",
                                allCookieHeader: "sessionKey=sk-\(uuid)-old; __cf_bm=cf-\(uuid)")
             XCTAssertTrue(auth.accountStore.addAccount(acct))
         }
         mockSession.responseData = #"""
-        [{"uuid":"org-a","rate_limit_tier":"default_claude_max_5x"},
-         {"uuid":"org-b","rate_limit_tier":"default_claude_max_20x"}]
+        [{"uuid":"org-a","name":"New org-a","rate_limit_tier":"default_claude_max_5x"},
+         {"uuid":"org-b","name":"New org-b","rate_limit_tier":"default_claude_max_20x"}]
         """#.data(using: .utf8)!
         mockSession.responseStatusCode = 200
 
@@ -3240,6 +3296,8 @@ final class AuthManagerTests: XCTestCase {
                        "default_claude_max_5x")
         XCTAssertEqual(auth.accountStore.accounts.first { $0.organizationId == "org-b" }?.rateLimitTier,
                        "default_claude_max_20x")
+        XCTAssertEqual(auth.accountStore.accounts.map(\.organizationName), ["New org-a", "New org-b"],
+                       "and each entry takes its own org's name")
     }
 
     // MARK: - Real account names (S6, R7)
