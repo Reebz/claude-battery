@@ -404,7 +404,7 @@ class MenuBarController: NSObject {
         }
 
         let color: NSColor = isMenuBarDark ? .white : .black
-        let base = makeImage(for: render, style: style, color: color)
+        let base = Self.makeImage(for: render, style: style, color: color)
         // The countdown cell only rides the battery render; status/auth glyphs stay bare.
         if case .battery = render, !countdown.text.isEmpty {
             button.image = Self.imageWithCountdownCell(countdown: countdown, batteryImage: base, color: color)
@@ -415,7 +415,8 @@ class MenuBarController: NSObject {
         updateIconRendered += 1
     }
 
-    private func makeImage(for render: RenderState, style: IconStyle, color: NSColor) -> NSImage {
+    // internal for @testable access in IconStyleTests
+    nonisolated static func makeImage(for render: RenderState, style: IconStyle, color: NSColor) -> NSImage {
         let renderer = style.renderer
         switch render {
         case .unauthenticated:
@@ -424,6 +425,8 @@ class MenuBarController: NSObject {
             return renderer.makeStatusIcon(text: "!", color: color, alpha: 0.5)
         case .battery(let usage):
             return renderer.makeBatteryIcon(usage: usage, color: color)
+        case .statusNoReading:
+            return renderer.makeStatusIcon(text: "--", color: color, alpha: 0.5)
         case .statusError:
             return renderer.makeStatusIcon(text: "!", color: color, alpha: 0.5)
         case .statusStale:
@@ -450,7 +453,7 @@ class MenuBarController: NSObject {
     /// so the two surfaces differ here on purpose; do not "restore parity" without re-deciding this.
     nonisolated static func countdownCell(usage: UsageData?, enabled: Bool, now: Date = Date(),
                                           paceGradedAt: Date? = nil) -> CountdownCell {
-        guard enabled, let usage else { return .none }
+        guard enabled, let usage, usage.hasAnyReading else { return .none }
         guard usage.hasSessionLimit else {
             return weeklyRunOutCell(usage: usage, now: now, paceGradedAt: paceGradedAt ?? now)
         }
@@ -662,6 +665,7 @@ enum RenderState: Equatable {
     case unauthenticated
     case authFailed        // "!" at alpha 0.5: a refusal only the user can clear
     case battery(UsageData)
+    case statusNoReading   // "--" at alpha 0.5: Claude answered and reported no limits
     case statusError       // "!" at alpha 0.5
     case statusStale       // "..." at alpha 0.5
     case statusLoading     // "..." at alpha 1.0
@@ -712,7 +716,7 @@ extension MenuBarController {
     ) -> RenderState {
         if !isAuthenticated { return .unauthenticated }
         if authFailed { return .authFailed }
-        if let usage { return .battery(usage) }
+        if let usage { return usage.hasAnyReading ? .battery(usage) : .statusNoReading }
         if consecutiveFailures >= 10 { return .statusError }
         if consecutiveFailures >= 3 && isStale { return .statusStale }
         return .statusLoading

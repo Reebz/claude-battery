@@ -318,6 +318,27 @@ final class IconStyleTests: XCTestCase {
         XCTAssertEqual(single.size.height, dual.size.height, "the countdown cell centres against this height")
     }
 
+    // MARK: - The status icons can be told apart
+
+    func testEveryStyle_drawsEachStatusDifferently() {
+        // A refusal and ten failed polls share the "!".
+        let states: [(name: String, state: RenderState)] = [
+            ("signed out", .unauthenticated), ("loading", .statusLoading), ("stale", .statusStale),
+            ("refused", .authFailed), ("no limits", .statusNoReading),
+        ]
+        for style in IconStyle.allCases {
+            let icons = states.map { MenuBarController.makeImage(for: $0.state, style: style, color: .white).tiffRepresentation }
+            for i in icons.indices {
+                XCTAssertNotNil(icons[i], "\(style.rawValue) produced no image data")
+                for j in icons.indices where j > i {
+                    XCTAssertNotEqual(icons[i], icons[j], "\(style.rawValue): \(states[i].name) looks like \(states[j].name)")
+                }
+            }
+            XCTAssertEqual(icons.last, style.renderer.makeStatusIcon(text: "--", color: .white, alpha: 0.5).tiffRepresentation,
+                           "\(style.rawValue): no limits is a faded \"--\"")
+        }
+    }
+
     // MARK: - Each renderer call returns a fresh instance (struct value type)
 
     func testRendererReturnsSameTypeEachCall() {

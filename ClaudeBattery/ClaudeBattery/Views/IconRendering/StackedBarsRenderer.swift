@@ -6,6 +6,7 @@ struct StackedBarsRenderer: IconRenderer {
     private let barHeight: CGFloat = 4
     private let gap: CGFloat = 3
     private let iconHeight: CGFloat = 18
+    private let statusFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
 
     /// `sessionFraction` nil draws the weekly bar alone, centred: an account with no 5-hour limit
     /// has no session bar to show.
@@ -56,9 +57,25 @@ struct StackedBarsRenderer: IconRenderer {
     }
 
     func makeStatusIcon(text: String, color: NSColor, alpha: CGFloat) -> NSImage {
-        makeBarsIcon(sessionFraction: 0, weeklyFraction: 0,
-                     sessionLow: false, weeklyLow: false,
-                     alpha: alpha, color: color)
+        let bars = makeBarsIcon(sessionFraction: 0, weeklyFraction: 0,
+                                sessionLow: false, weeklyLow: false,
+                                alpha: alpha, color: color)
+        let attrs: [NSAttributedString.Key: Any] = [.font: statusFont,
+                                                    .foregroundColor: color.withAlphaComponent(alpha)]
+        let textSize = (text as NSString).size(withAttributes: attrs)
+        let textGap: CGFloat = 2
+        let totalWidth = barWidth + textGap + textSize.width
+
+        let image = NSImage(size: NSSize(width: totalWidth, height: iconHeight), flipped: false) { _ in
+            bars.draw(in: NSRect(x: 0, y: 0, width: barWidth, height: iconHeight))
+            (text as NSString).draw(
+                at: NSPoint(x: barWidth + textGap, y: (iconHeight - textSize.height) / 2),
+                withAttributes: attrs
+            )
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 
     func makeBatteryIcon(usage: UsageData, color: NSColor) -> NSImage {

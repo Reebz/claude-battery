@@ -217,7 +217,10 @@ struct UsagePopoverView: View {
 
             // An account with no 5-hour limit has no Session card, so the Weekly card takes the
             // whole row, with its lines beside the dial. Its own run-out line carries the forecast.
-            if usage.hasSessionLimit {
+            if !usage.hasAnyReading {
+                // A limit on one model is still a limit, and its card is below.
+                if usage.modelUsages.isEmpty { noLimitsCard }
+            } else if usage.hasSessionLimit {
                 LazyVGrid(columns: columns, spacing: 8) {
                     sessionCard(usage: usage)
                     weeklyCard(usage: usage)
@@ -284,6 +287,17 @@ struct UsagePopoverView: View {
     }
 
     // MARK: - Cards
+
+    /// In place of the dials when Claude answered and reported no limits.
+    private var noLimitsCard: some View {
+        UsageCard(title: "Usage") {
+            Text("Claude is not reporting usage limits for this account.")
+                .font(PopoverTextSize.font(11, offset: textOffset))
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
     // Gauge cards (Session/Weekly) give the concentric dial and the three lines under it room
     // (#31, #44). Taller than the arc alone needs: the enlarged dial (frame height 80) plus the pace
@@ -414,7 +428,7 @@ struct UsagePopoverView: View {
     /// bar carries `ModelUsage.id` so two scoped limits sharing a display_name (and any model
     /// literally named "All Models") stay distinct ForEach keys rather than colliding.
     static func modelBars(for usage: UsageData) -> [(id: String, name: String, value: Double)] {
-        [(id: "__all_models__", name: "All Models", value: usage.weeklyRemaining)]
+        (usage.weeklyPercentWasRead ? [(id: "__all_models__", name: "All Models", value: usage.weeklyRemaining)] : [])
             + usage.modelUsages.map { (id: $0.id, name: $0.displayName, value: $0.remainingPercent) }
     }
 

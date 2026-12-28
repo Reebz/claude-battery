@@ -440,8 +440,10 @@ class UsageService: NSObject, ObservableObject {
             if consecutiveFailures != 0 { consecutiveFailures = 0 }
             if pollError != nil { pollError = nil }
 
-            if let weeklyRemaining = latestUsage?.weeklyRemaining {
-                checkAndNotify(account: account, remaining: weeklyRemaining)
+            // A weekly value that was not in the answer stands at 100, which would look like a recovery
+            // and re-arm an alert that was already sent.
+            if reading.weeklyPercentWasRead {
+                checkAndNotify(account: account, remaining: reading.weeklyRemaining)
             }
         } catch {
             if !Task.isCancelled {
@@ -541,6 +543,57 @@ struct UsageResponse: Codable {
     // either response (KTD1). Absent on legacy bodies; the resolver prefers these.
     let limits: [UsageLimit]?
     let spend: SpendInfo?
+}
+
+/// Each part is read on its own, so one that arrives in an unexpected shape costs only itself. In an
+/// extension so the memberwise init stays.
+extension UsageResponse {
+    enum CodingKeys: String, CodingKey {
+        case fiveHour, sevenDay, sevenDayOpus, sevenDaySonnet, extraUsage, limits, spend
+    }
+
+    /// One `limits[]` entry, nil when it cannot be read.
+    private struct Entry: Decodable {
+        let limit: UsageLimit?
+        init(from decoder: Decoder) throws { limit = try? UsageLimit(from: decoder) }
+    }
+
+    // These read one percentage strictly: a missing or null one passes, any other type throws.
+    private struct StrictTier: Decodable { let utilization: Double? }
+    private struct StrictLimit: Decodable { let kind: String?; let percent: Double? }
+    /// The same for the weekly entry, and for one whose kind cannot be read.
+    private struct StrictWeeklyLimit: Decodable {
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: UsageLimit.CodingKeys.self)
+            guard try container.decodeIfPresent(String.self, forKey: .kind) == "weekly_all" else { return }
+            _ = try StrictLimit(from: decoder)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fiveHour = try? container.decode(UsageTier.self, forKey: .fiveHour)
+        // Not this one. A week that is not read is drawn as a full 100%, so an unreadable one fails the
+        // whole answer and the last reading stays.
+        sevenDay = try container.decodeIfPresent(UsageTier.self, forKey: .sevenDay)
+        sevenDayOpus = try? container.decode(UsageTier.self, forKey: .sevenDayOpus)
+        sevenDaySonnet = try? container.decode(UsageTier.self, forKey: .sevenDaySonnet)
+        extraUsage = try? container.decode(ExtraUsageTier.self, forKey: .extraUsage)
+        limits = (try? container.decode([Entry?].self, forKey: .limits))?.compactMap { $0?.limit }
+        spend = try? container.decode(SpendInfo.self, forKey: .spend)
+
+        // Nor may a percentage that is there but unreadable pass for one Claude left out: the week would be
+        // drawn as that 100%, and with nothing read the app would say that no limits are reported.
+        let reading = UsageData(from: self)
+        if !reading.weeklyPercentWasRead {
+            _ = try container.decodeIfPresent(StrictTier.self, forKey: .sevenDay)
+            _ = try container.decodeIfPresent([StrictWeeklyLimit?].self, forKey: .limits)
+        }
+        if !reading.hasAnyReading {
+            _ = try container.decodeIfPresent(StrictTier.self, forKey: .fiveHour)
+            _ = try container.decodeIfPresent([StrictLimit?].self, forKey: .limits)
+        }
+    }
 }
 
 struct ExtraUsageTier: Codable {
@@ -1051,6 +1104,10 @@ struct UsageData: Equatable {
     /// has to be recorded rather than assumed. `pollUsage` is what acts on it.
     let sessionPercentWasRead: Bool
     let weeklyPercentWasRead: Bool
+    /// False when Claude answered and reported neither limit, as it does for Free accounts, for
+    /// Enterprise accounts billed by usage and for members with no seat. Both percentages above are
+    /// then only the default 100, so nothing may draw them.
+    var hasAnyReading: Bool { sessionPercentWasRead || weeklyPercentWasRead }
     /// Whether this account has a 5-hour limit at all. Some plans (Ultra, for verified accounts)
     /// have only weekly limits, and every Session surface - the session battery, the Session
     /// card and the session countdown - is hidden for them.

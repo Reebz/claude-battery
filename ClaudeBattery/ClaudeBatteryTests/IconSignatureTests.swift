@@ -156,6 +156,40 @@ final class RenderStateTests: XCTestCase {
         XCTAssertEqual(state, .statusError)
     }
 
+    // MARK: - An answer with no limits in it is not a full battery
+
+    func testNoReading_isNeverDrawnAsABattery() throws {
+        let soon = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_000))
+        for body in ["{}", #"{"five_hour":null,"seven_day":null,"limits":null}"#, #"{"five_hour":null,"seven_day":null,"limits":[]}"#,
+                     #"{"five_hour":{"utilization":null},"seven_day":{"utilization":null}}"#,
+                     #"{"five_hour":{"utilization":null,"resets_at":"\#(soon)"}}"#] {
+            let usage = try Self.makeUsage(json: body)
+            func state(signedIn: Bool = true, authFailed: Bool = false, failures: Int = 0) -> RenderState {
+                MenuBarController.renderState(isAuthenticated: signedIn, authFailed: authFailed, usage: usage,
+                                              consecutiveFailures: failures, isStale: failures > 0)
+            }
+            XCTAssertEqual(state(), .statusNoReading, body)
+            XCTAssertEqual(state(failures: 12), .statusNoReading, "\(body): failed polls must not redraw it")
+            XCTAssertEqual(state(authFailed: true), .authFailed, body)
+            XCTAssertEqual(state(signedIn: false), .unauthenticated, body)
+            XCTAssertEqual(MenuBarController.countdownCell(usage: usage, enabled: true), .none, body)
+        }
+    }
+
+    /// One value is enough for a battery. That includes an idle 5-hour window, which has nothing used
+    /// and no reset time.
+    func testOneReading_isStillABattery() throws {
+        for (name, body) in [("idle session", #"{"limits":[{"kind":"session","percent":0,"resets_at":null}]}"#),
+                             ("idle session, older shape", #"{"five_hour":{"utilization":0,"resets_at":null}}"#),
+                             ("weekly alone", #"{"limits":[{"kind":"weekly_all","percent":0}]}"#),
+                             ("weekly alone, older shape", #"{"seven_day":{"utilization":0}}"#)] {
+            let usage = try Self.makeUsage(json: body)
+            XCTAssertEqual(MenuBarController.renderState(isAuthenticated: true, authFailed: false, usage: usage,
+                                                         consecutiveFailures: 0, isStale: false), .battery(usage), name)
+            XCTAssertEqual(usage.sessionDisplayRemaining, 100, name)
+        }
+    }
+
     // MARK: - Battery case carries UsageData identity
 
     func testBatteryState_distinctUsageValues_areUnequal() {
@@ -224,6 +258,14 @@ final class RenderStateTests: XCTestCase {
             limits: nil,
             spend: nil
         ))
+    }
+
+    /// UsageData from a whole `/usage` body.
+    static func makeUsage(json: String) throws -> UsageData {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+        return UsageData(from: try decoder.decode(UsageResponse.self, from: Data(json.utf8)))
     }
 
     private static func makeTier(utilization: Double) -> UsageTier {

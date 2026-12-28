@@ -2035,6 +2035,76 @@ final class UsageServicePollTests: XCTestCase {
         XCTAssertEqual(measurement.weeklyPointsConsumed, 0, "and neither half of that interval counts")
     }
 
+    // MARK: - Answers with parts missing
+
+    /// The body is one a public claude.ai client recorded for a Free account. The weekly value it leaves
+    /// out reads as 100, which is not the recovery that re-arms the alert.
+    @MainActor
+    func testPoll_noLimitsReported_isNotAFullBattery_andLeavesASentAlertMarked() async throws {
+        let key = "notificationsEnabled"
+        let before = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer { UserDefaults.standard.set(before, forKey: key) }
+        accountStore.updateDidNotify(testAccount.id, true)
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+
+        for body in [#"{"five_hour":null,"seven_day":null,"limits":[]}"#, #"{"five_hour":null,"seven_day":null,"limits":null}"#,
+                     #"{"five_hour":{"utilization":10},"seven_day":null}"#] {
+            answerUsage(200, Data(body.utf8))
+            await service.pollUsage()
+            XCTAssertEqual(service.consecutiveFailures, 0, "not an error: \(body)")
+            XCTAssertEqual(service.latestUsage?.weeklyPercentWasRead, false, body)
+            XCTAssertEqual(accountStore.activeAccount?.didNotifyBelowThreshold, true, "re-armed by \(body)")
+        }
+
+        answerUsage(200, usageResponse(session: 90, weekly: 100))
+        await service.pollUsage()
+        XCTAssertEqual(accountStore.activeAccount?.didNotifyBelowThreshold, false, "a full week that was read does re-arm it")
+    }
+
+    /// Dropping it would draw the week as a full 100%.
+    @MainActor
+    func testPoll_weeklyValueOfTheWrongType_keepsTheLastReading() async throws {
+        try await assertEachKeepsTheLastReading([
+            #"{"five_hour":{"utilization":25},"seven_day":"x"}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":[]}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":7}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":{"utilization":"40"}}"#,
+            #"{"five_hour":{"utilization":25},"seven_day":null,"limits":"x"}"#,
+            #"{"five_hour":{"utilization":25},"limits":{"weekly_all":90}}"#,
+            #"{"five_hour":{"utilization":25},"limits":[{"kind":"session","percent":25},"x"]}"#,
+            #"{"limits":[{"kind":"session","percent":25},{"kind":7,"percent":90}]}"#,
+            #"{"limits":[{"kind":"session","percent":25},{"kind":"weekly_all","percent":"90"}]}"#,
+        ])
+    }
+
+    /// Claude did send something here, so the app must not say that it reports no limits.
+    @MainActor
+    func testPoll_nothingInTheAnswerCanBeRead_keepsTheLastReading() async throws {
+        try await assertEachKeepsTheLastReading([
+            #"{"five_hour":"x"}"#,
+            #"{"five_hour":{"utilization":"25"}}"#,
+            #"{"limits":"x"}"#,
+            #"{"limits":["x",[1],7,null]}"#,
+            #"{"limits":[{"kind":"session","percent":"25"}]}"#,
+        ])
+    }
+
+    @MainActor
+    private func assertEachKeepsTheLastReading(_ bodies: [String], line: UInt = #line) async throws {
+        let service = UsageService(storage: storage, accountStore: accountStore, session: mockSession)
+        answerUsage(200, usageResponse(session: 90, weekly: 40))
+        await service.pollUsage()
+        let last = try XCTUnwrap(service.latestUsage, line: line)
+
+        for (index, body) in bodies.enumerated() {
+            answerUsage(200, Data(body.utf8))
+            await service.pollUsage()
+            XCTAssertEqual(service.latestUsage, last, body, line: line)
+            XCTAssertEqual(service.consecutiveFailures, index + 1, body, line: line)
+        }
+    }
+
     // MARK: - Helpers
 
     /// A usage response with both windows stated outright, so a test can hold a window fixed across
@@ -2251,6 +2321,40 @@ final class UsageLimitsSpendDecodeTests: XCTestCase {
         let r = try decoder().decode(UsageResponse.self, from: Data("{}".utf8))
         XCTAssertNil(r.limits)
         XCTAssertNil(r.spend)
+    }
+
+    // MARK: - One unexpected part drops only that part
+
+    func testOneUnexpectedPart_keepsTheOthers() {
+        for part in [#""five_hour":"x""#, #""five_hour":[]"#, #""seven_day_opus":"x""#, #""seven_day_sonnet":7"#,
+                     #""extra_usage":7"#, #""limits":{}"#, #""limits":"x""#, #""spend":"x""#, #""spend":[]"#] {
+            let body = #"{"seven_day":{"utilization":40},\#(part)}"#
+            XCTAssertEqual(try RenderStateTests.makeUsage(json: body).weeklyRemaining, 60, part)
+        }
+    }
+
+    /// The same with no weekly value in the answer, as long as the broken part is not the weekly one.
+    func testOneUnexpectedPart_withNoWeeklyValue_keepsTheSession() {
+        for body in [#"{"five_hour":"x","limits":[{"kind":"session","percent":25}]}"#,
+                     #"{"five_hour":{"utilization":25},"limits":[null]}"#,
+                     #"{"five_hour":{"utilization":25},"limits":[{"kind":"session","percent":"25"}]}"#,
+                     #"{"limits":[{"kind":"session","percent":25},{"kind":"weekly_scoped","percent":"3"}]}"#] {
+            XCTAssertEqual(try RenderStateTests.makeUsage(json: body).sessionRemaining, 75, body)
+        }
+    }
+
+    func testOneMalformedLimit_isDroppedAndTheOthersAreKept() throws {
+        let usage = try RenderStateTests.makeUsage(json: """
+        {"limits":[null,{"kind":"session","percent":25},"x",{"kind":"weekly_all","percent":10}]}
+        """)
+        XCTAssertEqual(usage.sessionRemaining, 75)
+        XCTAssertEqual(usage.weeklyRemaining, 90)
+    }
+
+    func testFiveHourOfTheWrongType_besideAWeeklyValue_leavesTheWeeklyAlone() throws {
+        let usage = try RenderStateTests.makeUsage(json: #"{"five_hour":"x","seven_day":{"utilization":40}}"#)
+        XCTAssertFalse(usage.hasSessionLimit, "there is no session number to show")
+        XCTAssertEqual(usage.weeklyRemaining, 60)
     }
 
     // MARK: - Shared resets_at parser reaches UsageLimit (KTD2, #23 matrix)

@@ -402,6 +402,41 @@ final class PopoverStateTests: XCTestCase {
         }
     }
 
+    // MARK: - An answer with no limits in it
+
+    private static let noLimits = "Claude is not reporting usage limits for this account."
+
+    func testNoLimitsReported_showsTheCardInsteadOfTheDials_andKeepsCreditsAccountsAndFooter() async {
+        openPopover()
+        answer(200, Data("""
+        {"five_hour":null,"seven_day":null,"limits":null,
+         "spend":{"enabled":true,"percent":40,"used":{"amount_minor":1200,"currency":"USD","exponent":2}}}
+        """.utf8))
+        await usage.pollUsage()
+        await assertShows(Self.noLimits)
+        XCTAssertEqual(texts.filter { $0.hasPrefix("Session") || $0.hasPrefix("Weekly") }, [], "a dial is still there")
+        XCTAssertTrue(texts.contains("Credits"), "\(texts)")
+        XCTAssertTrue(texts.contains { $0.hasSuffix("40% used") }, "\(texts)")
+        XCTAssertTrue(texts.contains { $0.hasPrefix("Usage updated") }, "\(texts)")
+        assertOffersEveryAccountAndSettings("no limits")
+
+        answer(200, Self.reading)
+        await usage.pollUsage()
+        await assertShowsNumbers("limits are back:")
+        XCTAssertFalse(texts.contains(Self.noLimits), "\(texts)")
+    }
+
+    /// The Models card starts with the weekly value, which here nobody reported.
+    func testOnlyAModelLimitReported_showsItAlone() async {
+        openPopover()
+        answer(200, Data(#"{"limits":[{"kind":"weekly_scoped","percent":97,"scope":{"model":{"display_name":"Sonnet"}}}]}"#.utf8))
+        await usage.pollUsage()
+        await assertShows("Sonnet")
+        XCTAssertFalse(texts.contains("All Models"), "an invented 100%: \(texts)")
+        XCTAssertFalse(texts.contains(Self.noLimits), "one limit is reported: \(texts)")
+        XCTAssertEqual(texts.filter { $0.hasPrefix("Session") || $0.hasPrefix("Weekly") }, [], "a dial is still there")
+    }
+
     // MARK: - Height
 
     /// The popover opens on one state and changes to another. A state that settles for less height than
